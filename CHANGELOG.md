@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ELBv2 — ip target that is a Network Load Balancer's address** — an Application Load Balancer whose target group registers the private addresses of a Network Load Balancer's network interfaces answered 502, because its data plane connected to the interface address itself. The request now goes through that Network Load Balancer's listener on the target's port to a target of its target group, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
