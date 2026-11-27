@@ -4395,6 +4395,13 @@ def main():
             if port != "443" and _port_is_bindable(bind_host, 443):
                 config.bind.append(f"{bind_host}:443")
 
+        # ECS tasks read their credentials from http://169.254.170.2 plus
+        # AWS_CONTAINER_CREDENTIALS_RELATIVE_URI. Serve it when this container has the
+        # address (docker run --link-local-ip 169.254.170.2).
+        if _port_is_bindable("169.254.170.2", 80):
+            # Plain HTTP there, as on ECS, even when USE_SSL serves the gateway over TLS.
+            (config.insecure_bind if _tls.use_ssl_enabled() else config.bind).append("169.254.170.2:80")
+
         try:
             asyncio.run(hypercorn_serve(app, config))
         except OSError:

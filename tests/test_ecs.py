@@ -2821,6 +2821,41 @@ def test_ecs_bridge_task_still_publishes_host_ports(monkeypatch):
     _image, kwargs = fake_containers.calls[0]
     assert kwargs.get("ports") == {"80/tcp": 8080}
 
+
+@pytest.mark.parametrize("task_role", [True, False])
+def test_ecs_task_gets_the_relative_credentials_uri_when_ministack_has_169_254_170_2(monkeypatch, task_role):
+    """Ministack's container was run with --link-local-ip 169.254.170.2. A task with a role
+    then gets AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, as on Fargate, and a link-local
+    address of its own: Docker routes a container to 169.254.170.2 only through one.
+    A task without a role gets neither (Fargate sets no credentials variable for it)."""
+    from ministack.services import ecs as _ecs
+
+    fake_containers, fake_docker = _fake_docker_recorder()
+    me = SimpleNamespace(attrs={"NetworkSettings": {"Networks": {"ms-net": {
+        "IPAddress": "172.18.0.2", "IPAMConfig": {"LinkLocalIPs": ["169.254.170.2"]}}}}})
+    fake_containers.get = lambda _name: me
+    monkeypatch.setattr(_ecs, "_get_docker", lambda: fake_docker)
+
+    family = f"credentials-address-{task_role}"
+    _ecs._register_task_definition({
+        "family": family,
+        "networkMode": "awsvpc",
+        **({"taskRoleArn": "arn:aws:iam::000000000000:role/credentials-address"} if task_role else {}),
+        "containerDefinitions": [{"name": "app", "image": "busybox"}],
+    })
+    _ecs._run_task({"cluster": "credentials-address-c", "taskDefinition": family})
+
+    _wait_until(lambda: fake_containers.calls)
+    _image, kwargs = fake_containers.calls[0]
+    env = kwargs["environment"]
+    if not task_role:
+        assert "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI" not in env and "networking_config" not in kwargs
+        return
+    assert env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"].startswith("/v2/credentials/")
+    assert env["AWS_CONTAINER_CREDENTIALS_FULL_URI"].endswith(env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"])
+    (address,) = kwargs["networking_config"]["ms-net"]["IPAMConfig"]["LinkLocalIPs"]
+    assert address.startswith("169.254.") and not address.startswith("169.254.170.")
+
 def test_ecs_service_registers_tasks_in_target_group(monkeypatch):
     """A service with loadBalancers must register its running tasks as targets.
 

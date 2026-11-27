@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ECS — task credentials at `169.254.170.2`** — a task read its role's credentials only through `AWS_CONTAINER_CREDENTIALS_FULL_URI`, so images that fetch `http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`, such as `nginx/nginx-s3-gateway`, found none. When MiniStack's container has that address (`docker run --link-local-ip 169.254.170.2`), MiniStack now answers on port 80 there, and a task with a role gets `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` and a route to the address. A task without a role gets no credentials variable, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
