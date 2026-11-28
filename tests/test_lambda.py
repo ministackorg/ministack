@@ -6638,6 +6638,307 @@ def test_poll_kinesis_returns_false_when_invoke_fails(esm_poll_state, monkeypatc
     assert _lsvc._poll_kinesis() is False
 
 
+_KINESIS_ITEM_FAILURES_SHARD = "shardId-000000000000"
+
+
+def _kinesis_item_record(i: int) -> dict:
+    return {
+        "SequenceNumber": str(49000 + i),
+        "ApproximateArrivalTimestamp": int(time.time()),
+        "Data": json.dumps({"i": i}).encode(),
+        "PartitionKey": "pk",
+    }
+
+
+def _setup_kinesis_item_failures_esm(lsvc, kin, name, record_count, **esm_fields):
+    """A one-shard stream holding records {"i": 0}..{"i": record_count-1} and a
+    TRIM_HORIZON mapping with BatchSize=10. Returns (esm, shard)."""
+    stream_arn = f"arn:aws:kinesis:us-east-1:000000000000:stream/{name}"
+    function_name = f"{name}-fn"
+    lsvc._functions[function_name] = {
+        "config": {
+            "FunctionName": function_name,
+            "FunctionArn": f"arn:aws:lambda:us-east-1:000000000000:function:{function_name}",
+        },
+        "versions": {},
+        "aliases": {},
+    }
+    stream = _kinesis_stream_record(name, stream_arn)
+    shard = stream["shards"][_KINESIS_ITEM_FAILURES_SHARD]
+    shard["records"] = [_kinesis_item_record(i) for i in range(record_count)]
+    kin._streams[name] = stream
+    esm = {
+        "UUID": name,
+        "EventSourceArn": stream_arn,
+        "FunctionName": function_name,
+        "State": "Enabled",
+        "Enabled": True,
+        "BatchSize": 10,
+        "StartingPosition": "TRIM_HORIZON",
+        **esm_fields,
+    }
+    lsvc._esms[name] = esm
+    return esm, shard
+
+
+def _kinesis_event_items(event) -> list:
+    return [json.loads(base64.b64decode(r["kinesis"]["data"]))["i"] for r in event["Records"]]
+
+
+def _kinesis_seq(event, i) -> str:
+    return next(
+        r["kinesis"]["sequenceNumber"] for r in event["Records"]
+        if json.loads(base64.b64decode(r["kinesis"]["data"]))["i"] == i
+    )
+
+
+def _drain_kinesis(lsvc, passes=20):
+    """Run poll passes, lifting the failure backoff between them so retries happen without sleeping."""
+    for _ in range(passes):
+        lsvc._esm_backoff_until._data.clear()
+        lsvc._poll_kinesis()
+
+
+def test_poll_kinesis_report_batch_item_failures_redelivers_from_lowest_failed_record(esm_poll_state, monkeypatch):
+    """ReportBatchItemFailures (AWS Lambda docs, Kinesis partial batch response):
+    the mapping checkpoints at the lowest reported sequence number and retries
+    from that record, so records 4-9 come back after the first invoke (#2802)."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+    )
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        if len(calls) == 1:
+            # Unordered on purpose: the lowest sequence number wins.
+            return {"error": False, "body": {"batchItemFailures": [
+                {"itemIdentifier": _kinesis_seq(event, 6)},
+                {"itemIdentifier": _kinesis_seq(event, 4)},
+            ]}}
+        return {"error": False, "body": {"batchItemFailures": []}}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    assert _lsvc._poll_kinesis() is True
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 4
+    _drain_kinesis(_lsvc)
+
+    assert calls == [list(range(10)), list(range(4, 10))]
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 10
+    assert _lsvc._esms[name]["LastProcessingResult"] == "OK"
+
+
+def test_poll_kinesis_report_batch_item_failures_json_string_response(esm_poll_state, monkeypatch):
+    """A handler that returns its response already serialized is read the same way."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures-json"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+    )
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, event: {"error": False, "body": json.dumps(
+            {"batchItemFailures": [{"itemIdentifier": _kinesis_seq(event, 7)}]})},
+    )
+
+    _lsvc._poll_kinesis()
+
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 7
+
+
+def test_poll_kinesis_ignores_batch_item_failures_without_report_batch_item_failures(esm_poll_state, monkeypatch):
+    """AWS Lambda docs: partial batch responses are not processed unless
+    ReportBatchItemFailures is turned on for the mapping."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures-off"
+    _setup_kinesis_item_failures_esm(_lsvc, _kin, name, 10)
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, event: {"error": False, "body": {
+            "batchItemFailures": [{"itemIdentifier": _kinesis_seq(event, 4)}]}},
+    )
+
+    assert _lsvc._poll_kinesis() is True
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 10
+
+
+@pytest.mark.parametrize("body", [
+    {"batchItemFailures": []},
+    {"batchItemFailures": None},
+    {},
+    None,
+    '{"batchItemFailures": []}',
+], ids=["empty-list", "null-list", "empty-response", "null-response", "json-empty-list"])
+def test_poll_kinesis_report_batch_item_failures_empty_response_is_success(esm_poll_state, monkeypatch, body):
+    """AWS Lambda docs: an empty or null batchItemFailures list, or an empty or
+    null response, is a complete success."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures-empty"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+    )
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": body})
+
+    assert _lsvc._poll_kinesis() is True
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 10
+    assert _lsvc._esms[name]["LastProcessingResult"] == "OK"
+
+
+@pytest.mark.parametrize("failures", [
+    [{"itemIdentifier": "48999"}],
+    [{"itemIdentifier": ""}],
+    [{"itemIdentifier": None}],
+    [{"itemId": "49004"}],
+    [{"itemIdentifier": "49004"}, {"itemIdentifier": "not-a-sequence-number"}],
+    "49004",
+], ids=["unknown-sequence-number", "empty-identifier", "null-identifier", "bad-key-name",
+        "one-bad-among-good", "not-a-list"])
+def test_poll_kinesis_report_batch_item_failures_malformed_response_fails_batch(
+    esm_poll_state, monkeypatch, failures,
+):
+    """AWS Lambda docs: an empty or null itemIdentifier, or one with a bad key
+    name, is a complete failure; so is a sequence number that was not in the
+    batch. The shard does not move and the whole batch is retried."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures-malformed"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+    )
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        return {"error": False, "body": {"batchItemFailures": failures}}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    assert _lsvc._poll_kinesis() is False
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 0
+    assert _lsvc._esms[name]["LastProcessingResult"] == "PROBLEM: Function call failed"
+    assert _lsvc._esm_backoff_until.get(name, 0) > 0
+    _drain_kinesis(_lsvc, passes=1)
+    assert calls == [list(range(10)), list(range(10))]
+
+
+def test_poll_kinesis_first_record_failure_backs_off(esm_poll_state, monkeypatch):
+    """Reporting the first record as failed moves nothing, so the retry is paced
+    like a failed invoke instead of spinning the poll loop."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-item-failures-first"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+    )
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, event: {"error": False, "body": {
+            "batchItemFailures": [{"itemIdentifier": _kinesis_seq(event, 0)}]}},
+    )
+
+    assert _lsvc._poll_kinesis() is False
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 0
+    assert _lsvc._esm_backoff_until.get(name, 0) > 0
+
+
+def test_poll_kinesis_bisects_batch_on_function_error(esm_poll_state, monkeypatch):
+    """BisectBatchOnFunctionError (AWS Lambda docs): a function error splits the
+    batch in two and each half is retried, until the failing batch is small
+    enough to succeed; then the shard reads full batches again."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-bisect"
+    _esm, shard = _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 10,
+        BisectBatchOnFunctionError=True,
+    )
+    calls = []
+
+    def _invoke(_func, event):
+        items = _kinesis_event_items(event)
+        calls.append(items)
+        if 7 in items and len(items) > 1:
+            return {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}}
+        return {"error": False, "body": None}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    _drain_kinesis(_lsvc)
+
+    assert calls == [
+        list(range(10)),      # fails -> halves of 5 and 5
+        [0, 1, 2, 3, 4],
+        [5, 6, 7, 8, 9],      # fails -> halves of 2 and 3
+        [5, 6],
+        [7, 8, 9],            # fails -> halves of 1 and 2
+        [7],
+        [8, 9],
+    ]
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 10
+    assert not _lsvc._kinesis_retry_segments.get(name)
+
+    # With the bisected batch done, new records are read in full batches again.
+    shard["records"].extend(_kinesis_item_record(i) for i in range(10, 22))
+    _drain_kinesis(_lsvc, passes=1)
+    assert calls[-1] == list(range(10, 20))
+
+
+def test_poll_kinesis_without_bisect_retries_the_full_batch(esm_poll_state, monkeypatch):
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-no-bisect"
+    _setup_kinesis_item_failures_esm(_lsvc, _kin, name, 10)
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        return {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    _drain_kinesis(_lsvc, passes=3)
+
+    assert calls == [list(range(10))] * 3
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 0
+
+
+@pytest.mark.parametrize("bisect, retried", [
+    (True, list(range(4, 10))),
+    (False, list(range(4, 14))),
+], ids=["bisect", "no-bisect"])
+def test_poll_kinesis_partial_failure_with_bisect_retries_only_the_rest_of_the_batch(
+    esm_poll_state, monkeypatch, bisect, retried,
+):
+    """AWS Lambda docs: with both BisectBatchOnFunctionError and
+    ReportBatchItemFailures on, the batch is bisected at the returned sequence
+    number and only the remaining records are retried. Without bisect the
+    retry reads a full batch from the checkpoint."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-partial-bisect"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 15,
+        FunctionResponseTypes=["ReportBatchItemFailures"],
+        BisectBatchOnFunctionError=bisect,
+    )
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        if len(calls) == 1:
+            return {"error": False, "body": {"batchItemFailures": [{"itemIdentifier": _kinesis_seq(event, 4)}]}}
+        return {"error": False, "body": {}}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    _drain_kinesis(_lsvc, passes=2)
+
+    assert calls[:2] == [list(range(10)), retried]
+
+
 def test_ttl_delete_writes_a_service_remove_record(esm_poll_state, monkeypatch):
     """GetRecords keys userIdentity PrincipalId/Type, the Lambda event principalId/type."""
     _lsvc, _sqs, _kin, _ddb = esm_poll_state
