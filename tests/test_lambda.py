@@ -6889,6 +6889,24 @@ def test_poll_kinesis_bisects_batch_on_function_error(esm_poll_state, monkeypatc
     assert calls[-1] == list(range(10, 20))
 
 
+def test_release_esm_poll_state_drops_kinesis_retry_segments(esm_poll_state, monkeypatch):
+    """Deleting a mapping drops its pending bisect halves with its shard positions."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-bisect-release"
+    _setup_kinesis_item_failures_esm(_lsvc, _kin, name, 10, BisectBatchOnFunctionError=True)
+    monkeypatch.setattr(
+        _lsvc, "_execute_function",
+        lambda _func, _event: {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}},
+    )
+    _lsvc._poll_kinesis()
+    assert _lsvc._kinesis_retry_segments[name] == {_KINESIS_ITEM_FAILURES_SHARD: [5, 5]}
+
+    _lsvc._release_esm_poll_state(name)
+
+    assert _lsvc._kinesis_retry_segments.get(name) is None
+    assert _lsvc._kinesis_positions.get(name) is None
+
+
 def test_poll_kinesis_without_bisect_retries_the_full_batch(esm_poll_state, monkeypatch):
     _lsvc, _sqs, _kin, _ddb = esm_poll_state
     name = "esm-kinesis-no-bisect"
