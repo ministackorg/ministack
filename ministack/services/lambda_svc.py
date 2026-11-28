@@ -7895,6 +7895,7 @@ def _release_esm_poll_state(esm_id: str) -> None:
     with _dynamodb_stream_positions_lock:
         _dynamodb_stream_positions.pop(esm_id, None)
     _kinesis_positions.pop(esm_id, None)
+    _kinesis_retry_segments.pop(esm_id, None)
     _esm_backoff_until.pop(esm_id, None)
 
 
@@ -7904,6 +7905,10 @@ def _release_esm_poll_state(esm_id: str) -> None:
 
 # Per-ESM Kinesis iterator tracking: esm_uuid -> {shard_id: position}
 _kinesis_positions = AccountRegionScopedDict()
+# Per-ESM Kinesis batches still to retry after BisectBatchOnFunctionError split a
+# failed batch: esm_uuid -> {shard_id: [record count, ...]}, read from the shard
+# position onwards. Not persisted; a warm boot retries the full batch instead.
+_kinesis_retry_segments = AccountRegionScopedDict()
 # Per-ESM DynamoDB stream tracking: esm_uuid -> {shard_id: position}
 _dynamodb_stream_positions = AccountRegionScopedDict()
 _dynamodb_stream_positions_lock = threading.Lock()
@@ -8224,6 +8229,48 @@ def _cross_account_read_problem(stream_arn, func_rec):
     return _kin.running_mapping_read_problem(stream_arn, role, get_account_id())
 
 
+def _kinesis_batch_item_failure_checkpoint(body, records, raw_records):
+    """Read a ReportBatchItemFailures response for a Kinesis batch.
+
+    Returns how many of ``raw_records`` the batch completed: ``len(raw_records)``
+    for a complete success, the index of the lowest reported sequence number for
+    a partial success, or None when the response makes the whole batch fail.
+
+    Per the AWS Lambda docs, an empty or null ``batchItemFailures`` list (or an
+    empty/null response) is a complete success; an empty or null
+    ``itemIdentifier`` or a bad key name is a complete failure. An identifier
+    that is not the sequence number of a delivered record also fails the batch.
+    """
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return len(raw_records)
+    if not isinstance(body, dict):
+        return len(raw_records)
+    failures = body.get("batchItemFailures")
+    if not failures:
+        return len(raw_records)
+    if not isinstance(failures, list):
+        return None
+    delivered = {r["kinesis"]["sequenceNumber"] for r in records}
+    raw_index = {r["SequenceNumber"]: i for i, r in enumerate(raw_records)}
+    checkpoint = len(raw_records)
+    for failure in failures:
+        item_id = failure.get("itemIdentifier") if isinstance(failure, dict) else None
+        if not isinstance(item_id, str) or item_id not in delivered:
+            return None
+        checkpoint = min(checkpoint, raw_index[item_id])
+    return checkpoint
+
+
+def _kinesis_set_retry_segments(retry_segments, shard_id, segments):
+    if segments:
+        retry_segments[shard_id] = segments
+    else:
+        retry_segments.pop(shard_id, None)
+
+
 def _poll_kinesis():
     """Returns True if any shard advanced past a batch this pass (successfully
     invoked, or filtered out entirely)."""
@@ -8279,6 +8326,13 @@ def _poll_kinesis():
 
             batch_size = esm.get("BatchSize", 100)
             positions = _kinesis_positions[esm_id]
+            bisect_on_error = bool(esm.get("BisectBatchOnFunctionError"))
+            report_item_failures = "ReportBatchItemFailures" in (esm.get("FunctionResponseTypes") or [])
+            if bisect_on_error:
+                retry_segments = _kinesis_retry_segments.setdefault(esm_id, {})
+            else:
+                _kinesis_retry_segments.pop(esm_id, None)
+                retry_segments = {}
 
             for shard_id, shard in stream["shards"].items():
                 if shard_id not in positions:
@@ -8286,7 +8340,10 @@ def _poll_kinesis():
                     continue
 
                 pos = positions[shard_id]
-                raw_records = shard["records"][pos:pos + batch_size]
+                # A bisected batch retries its halves one at a time before the
+                # shard reads full batches again.
+                segments = retry_segments.get(shard_id) or []
+                raw_records = shard["records"][pos:pos + (segments[0] if segments else batch_size)]
                 if not raw_records:
                     continue
 
@@ -8328,29 +8385,68 @@ def _poll_kinesis():
                 records = _apply_filter_criteria(records, esm)
                 if not records:
                     _kinesis_positions[esm_id][shard_id] = pos + len(raw_records)
+                    _kinesis_set_retry_segments(retry_segments, shard_id, segments[1:])
                     processed_any = True
                     continue
 
                 event = {"Records": records}
                 result = _execute_function(func_rec, event)
 
-                if result.get("error"):
-                    err_body = result.get("body") or {}
-                    err_type = err_body.get("errorType") if isinstance(err_body, dict) else None
-                    err_msg = err_body.get("errorMessage") if isinstance(err_body, dict) else None
+                # How many raw records the batch completed; None fails the whole batch.
+                completed = len(raw_records)
+                if not result.get("error") and report_item_failures:
+                    completed = _kinesis_batch_item_failure_checkpoint(result.get("body"), records, raw_records)
+
+                if result.get("error") or completed is None:
+                    if result.get("error"):
+                        err_body = result.get("body") or {}
+                        err_type = err_body.get("errorType") if isinstance(err_body, dict) else None
+                        err_msg = err_body.get("errorMessage") if isinstance(err_body, dict) else None
+                        logger.warning(
+                            "ESM: Lambda %s failed processing Kinesis batch from %s/%s (errorType=%s errorMessage=%s)\n%s",
+                            func_name, stream_name, shard_id, err_type, err_msg, result.get("log", ""),
+                        )
+                    else:
+                        logger.warning(
+                            "ESM: Lambda %s returned an invalid batchItemFailures response for Kinesis batch "
+                            "from %s/%s; retrying the whole batch\n%s",
+                            func_name, stream_name, shard_id, result.get("log", ""),
+                        )
                     esm["LastProcessingResult"] = "PROBLEM: Function call failed"
-                    logger.warning(
-                        "ESM: Lambda %s failed processing Kinesis batch from %s/%s (errorType=%s errorMessage=%s)\n%s",
-                        func_name, stream_name, shard_id, err_type, err_msg, result.get("log", ""),
-                    )
+                    # BisectBatchOnFunctionError: retry the failed batch as two halves.
+                    if bisect_on_error and len(raw_records) > 1:
+                        half = len(raw_records) // 2
+                        retry_segments[shard_id] = [half, len(raw_records) - half] + segments[1:]
                     # Position doesn't advance on failure, so the next pass
                     # would refetch this exact batch — don't report it as
                     # processed.
                     _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
+                elif completed < len(raw_records):
+                    # ReportBatchItemFailures: checkpoint just before the lowest
+                    # failed sequence number and retry from that record. With
+                    # bisect on, only the rest of this batch is retried.
+                    positions[shard_id] = pos + completed
+                    if bisect_on_error:
+                        retry_segments[shard_id] = [len(raw_records) - completed] + segments[1:]
+                    esm["LastProcessingResult"] = "OK"
+                    if completed:
+                        processed_any = True
+                        _esm_backoff_until.pop(esm_id, None)
+                    else:
+                        # The first record failed, so nothing moved; pace the retry.
+                        _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
+                    log_output = result.get("log", "")
+                    if log_output:
+                        logger.info("ESM: Lambda %s output:\n%s", func_name, log_output)
+                    logger.info(
+                        "ESM: Lambda %s processed %d of %d Kinesis records from %s/%s (partial batch failure)",
+                        func_name, completed, len(raw_records), stream_name, shard_id,
+                    )
                 else:
                     processed_any = True
                     _esm_backoff_until.pop(esm_id, None)
                     positions[shard_id] = pos + len(raw_records)
+                    _kinesis_set_retry_segments(retry_segments, shard_id, segments[1:])
                     esm["LastProcessingResult"] = "OK"
                     log_output = result.get("log", "")
                     if log_output:
@@ -8971,6 +9067,7 @@ def reset():
     _esms.clear()
     _function_urls.clear()
     _kinesis_positions.clear()
+    _kinesis_retry_segments.clear()
     _dynamodb_stream_positions.clear()
     _esm_backoff_until.clear()
     _pool_clear_all()

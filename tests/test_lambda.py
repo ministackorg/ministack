@@ -6166,6 +6166,7 @@ def esm_poll_state(tmp_path, monkeypatch):
         lsvc._functions._data.clear()
         lsvc._esms._data.clear()
         lsvc._kinesis_positions._data.clear()
+        lsvc._kinesis_retry_segments._data.clear()
         lsvc._dynamodb_stream_positions._data.clear()
         lsvc._esm_backoff_until._data.clear()
         lsvc._esm_inflight.clear()
