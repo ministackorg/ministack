@@ -6723,9 +6723,13 @@ def test_poll_kinesis_report_batch_item_failures_redelivers_from_lowest_failed_r
         return {"error": False, "body": {"batchItemFailures": []}}
 
     monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+    # An expired cooldown left by an earlier failure is cleared once the shard moves.
+    _lsvc._esm_backoff_until[name] = 0
 
     assert _lsvc._poll_kinesis() is True
     assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 4
+    assert _lsvc._esms[name]["LastProcessingResult"] == "OK"
+    assert _lsvc._esm_backoff_until.get(name) is None
     _drain_kinesis(_lsvc)
 
     assert calls == [list(range(10)), list(range(4, 10))]
@@ -6798,8 +6802,9 @@ def test_poll_kinesis_report_batch_item_failures_empty_response_is_success(esm_p
     [{"itemId": "49004"}],
     [{"itemIdentifier": "49004"}, {"itemIdentifier": "not-a-sequence-number"}],
     "49004",
+    5,
 ], ids=["unknown-sequence-number", "empty-identifier", "null-identifier", "bad-key-name",
-        "one-bad-among-good", "not-a-list"])
+        "one-bad-among-good", "not-a-list", "number"])
 def test_poll_kinesis_report_batch_item_failures_malformed_response_fails_batch(
     esm_poll_state, monkeypatch, failures,
 ):
@@ -6855,7 +6860,7 @@ def test_poll_kinesis_bisects_batch_on_function_error(esm_poll_state, monkeypatc
     _lsvc, _sqs, _kin, _ddb = esm_poll_state
     name = "esm-kinesis-bisect"
     _esm, shard = _setup_kinesis_item_failures_esm(
-        _lsvc, _kin, name, 10,
+        _lsvc, _kin, name, 15,
         BisectBatchOnFunctionError=True,
     )
     calls = []
@@ -6871,6 +6876,7 @@ def test_poll_kinesis_bisects_batch_on_function_error(esm_poll_state, monkeypatc
 
     _drain_kinesis(_lsvc)
 
+    # Each half holds its own records: later records wait until the bisected batch is done.
     assert calls == [
         list(range(10)),      # fails -> halves of 5 and 5
         [0, 1, 2, 3, 4],
@@ -6879,14 +6885,85 @@ def test_poll_kinesis_bisects_batch_on_function_error(esm_poll_state, monkeypatc
         [7, 8, 9],            # fails -> halves of 1 and 2
         [7],
         [8, 9],
+        [10, 11, 12, 13, 14],
     ]
-    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 10
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 15
     assert not _lsvc._kinesis_retry_segments.get(name)
 
     # With the bisected batch done, new records are read in full batches again.
-    shard["records"].extend(_kinesis_item_record(i) for i in range(10, 22))
+    shard["records"].extend(_kinesis_item_record(i) for i in range(15, 27))
     _drain_kinesis(_lsvc, passes=1)
-    assert calls[-1] == list(range(10, 20))
+    assert calls[-1] == list(range(15, 25))
+
+
+def test_poll_kinesis_bisect_skips_a_half_that_filter_criteria_drops(esm_poll_state, monkeypatch):
+    """A bisected half whose records all fail FilterCriteria counts as done, and
+    the next half follows; then the shard reads full batches again."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-bisect-filter"
+    _setup_kinesis_item_failures_esm(
+        _lsvc, _kin, name, 25,
+        BisectBatchOnFunctionError=True,
+        FilterCriteria={"Filters": [{"Pattern": json.dumps({"data": {"i": [{"numeric": [">=", 5]}]}})}]},
+    )
+    calls = []
+
+    def _invoke(_func, event):
+        items = _kinesis_event_items(event)
+        calls.append(items)
+        if len(calls) == 1:
+            return {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}}
+        return {"error": False, "body": None}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    _drain_kinesis(_lsvc)
+
+    # Records 0-4 (the first half) are all filtered out, so no invoke for them.
+    assert calls == [[5, 6, 7, 8, 9], [5, 6, 7, 8, 9], list(range(10, 20)), list(range(20, 25))]
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 25
+
+
+def test_poll_kinesis_bisect_retries_a_single_failing_record(esm_poll_state, monkeypatch):
+    """A one-record batch cannot be split; it is retried as it is."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-bisect-single"
+    _setup_kinesis_item_failures_esm(_lsvc, _kin, name, 1, BisectBatchOnFunctionError=True)
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        if len(calls) < 3:
+            return {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}}
+        return {"error": False, "body": None}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+
+    _drain_kinesis(_lsvc, passes=5)
+
+    assert calls == [[0], [0], [0]]
+    assert _lsvc._kinesis_positions[name][_KINESIS_ITEM_FAILURES_SHARD] == 1
+
+
+def test_poll_kinesis_turning_bisect_off_drops_pending_halves(esm_poll_state, monkeypatch):
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    name = "esm-kinesis-bisect-off"
+    esm, _shard = _setup_kinesis_item_failures_esm(_lsvc, _kin, name, 10, BisectBatchOnFunctionError=True)
+    calls = []
+
+    def _invoke(_func, event):
+        calls.append(_kinesis_event_items(event))
+        if len(calls) == 1:
+            return {"error": True, "body": {"errorType": "Error", "errorMessage": "poison"}}
+        return {"error": False, "body": None}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", _invoke)
+    _drain_kinesis(_lsvc, passes=1)
+    esm["BisectBatchOnFunctionError"] = False
+    _drain_kinesis(_lsvc, passes=1)
+
+    assert calls == [list(range(10)), list(range(10))]
+    assert _lsvc._kinesis_retry_segments.get(name) is None
 
 
 def test_release_esm_poll_state_drops_kinesis_retry_segments(esm_poll_state, monkeypatch):
