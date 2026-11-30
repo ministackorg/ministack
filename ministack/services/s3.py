@@ -6462,6 +6462,23 @@ def _replication_destination(bucket_name: str, key: str, rule: dict, role: str):
     return dest_name, dest_account, dest_bucket
 
 
+def _replica_kms_key(obj: dict, rule: dict) -> tuple[str | None, bool]:
+    """The key an SSE-KMS source's replica is encrypted under, as ``(ReplicaKmsKeyID | None, usable)``.
+    ``usable`` is False when KMS refuses the key as disabled, pending deletion or pending import, looked up in
+    the key's own account and Region (recorded on AWS, us-east-2: the replica's key is the rule's ReplicaKmsKeyID,
+    and a disabled or pending-deletion key turns the source FAILED with no replica written)."""
+    key_ref = ((rule.get("Destination") or {}).get("EncryptionConfiguration") or {}).get("ReplicaKmsKeyID")
+    sse = _stored_sse_headers(obj).get("x-amz-server-side-encryption")
+    if not key_ref or sse != "aws:kms":
+        return None, True
+    from ministack.services.kms import resolve_key_for_s3
+
+    spec = parse_arn(key_ref)  # PutBucketReplication stores only a KMS key or alias ARN
+    with request_scope(spec.account_id, spec.region):
+        err = resolve_key_for_s3(key_ref)[1]
+    return key_ref, not err or err[0] not in ("KMS.DisabledException", "KMS.KMSInvalidStateException")
+
+
 def _maybe_replicate_delete_marker(bucket_name: str, key: str) -> None:
     """Replicate a delete marker the way AWS does: always for a V1 rule (no
     ``Filter``), and for a V2 rule only with ``DeleteMarkerReplication`` Enabled
@@ -6500,14 +6517,16 @@ def _maybe_replicate(bucket_name: str, key: str, obj: dict, data, tags: dict | N
     source FAILED, which is how AWS reports a replica it could not write.
     A destination owned by another account also requires the destination's
     bucket policy to grant the replication role; otherwise AWS fails the
-    replica the same way. ``tags`` are the tags the write stores, matched
-    against tag-filtered rules.
+    replica the same way. An SSE-KMS source fails too when KMS refuses the
+    rule's ``ReplicaKmsKeyID`` (disabled or pending deletion). ``tags`` are
+    the tags the write stores, matched against tag-filtered rules.
     """
     rule, role = _replication_rule_for(bucket_name, key, tags)
     if rule is None:
         return
     target = _replication_destination(bucket_name, key, rule, role)
-    if target is None:
+    replica_key, key_usable = _replica_kms_key(obj, rule)
+    if target is None or not key_usable:
         obj["replication_status"] = "FAILED"
         return
     dest_name, dest_account, dest_bucket = target
@@ -6517,6 +6536,9 @@ def _maybe_replicate(bucket_name: str, key: str, obj: dict, data, tags: dict | N
     replica["replication_status"] = "REPLICA"
     replica.pop("version_id", None)
     replica.pop("_replica", None)
+    # An SSE-KMS replica is encrypted with the rule's ReplicaKmsKeyID, not the source object's key.
+    if replica_key:
+        replica["preserved_headers"][_SSE_KMS_KEY_HEADER] = replica_key
     if dest.get("StorageClass"):
         replica["storage_class"] = dest["StorageClass"]
     prior = dest_bucket["objects"].get(key)
