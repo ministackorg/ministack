@@ -6204,7 +6204,7 @@ def esm_poll_state(tmp_path, monkeypatch):
         lsvc._functions._data.clear()
         lsvc._esms._data.clear()
         lsvc._kinesis_positions._data.clear()
-        lsvc._kinesis_bisect._data.clear()
+        lsvc._kinesis_retry_segments._data.clear()
         lsvc._dynamodb_stream_positions._data.clear()
         lsvc._esm_backoff_until._data.clear()
         lsvc._sqs_esm_pending._data.clear()
@@ -6309,6 +6309,10 @@ def test_poll_kinesis_returns_true_when_batch_processed(esm_poll_state, monkeypa
 
 
 @pytest.mark.parametrize("ids,esm_extra,respond,expected", [
+    # AWS capture: with more records waiting, the retry holds only the rest of the failed batch.
+    (list(range(15)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[4]}]} if ids[0] == 0 else {},
+     [list(range(10)), list(range(4, 10)), list(range(10, 15))]),
     # AWS capture: failures reported on 7 and 4 retry from 4.
     (list(range(10)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
      lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[7]}, {"itemIdentifier": seq[4]}]}

@@ -12,7 +12,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **RDS — `RemoveFromGlobalCluster` for a missing cluster in another region** — A missing cluster's ARN in another region answered `404 DBClusterNotFoundFault`. It now answers `400 InvalidParameterValue` "Cluster <arn> is not found in global cluster <id>", as for the request's own region. Terraform's `force_destroy` needs this answer. Contributed by @kharabasz.
 - **EventBridge — `PutEvents` on a bus whose KMS key is disabled** — About 100 s after `DisableKey` on the bus key, each entry now fails with `KMSEncryptionException` "<key arn> is disabled.". Until then the event still goes to the bus dead-letter queue. Reported by @kharabasz.
 - **Lambda — SQS event source batching window** — An SQS mapping delivered at most 10 records per invoke and ignored `MaximumBatchingWindowInSeconds`. It now gathers records until `BatchSize`, the window's end or 6 MB. Reported by @itay-rro.
-- **Lambda — Kinesis partial batch failures and bisect** — `ReportBatchItemFailures` now retries from the lowest reported sequence number, and an empty, missing or unknown `itemIdentifier` fails the whole batch. `BisectBatchOnFunctionError` splits a failed batch into halves. Reported by @itay-rro.
+- **Lambda — Kinesis partial batch failures and bisect** — `ReportBatchItemFailures` now retries the rest of the batch from the lowest reported sequence number, and an empty, missing or unknown `itemIdentifier` fails the whole batch. `BisectBatchOnFunctionError` splits a failed batch into halves. Reported by @itay-rro.
 
 ## [1.5.45] — 2026-11-26
 

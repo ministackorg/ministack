@@ -7925,7 +7925,7 @@ def _release_esm_poll_state(esm_id: str) -> None:
     with _dynamodb_stream_positions_lock:
         _dynamodb_stream_positions.pop(esm_id, None)
     _kinesis_positions.pop(esm_id, None)
-    _kinesis_bisect.pop(esm_id, None)
+    _kinesis_retry_segments.pop(esm_id, None)
     _esm_backoff_until.pop(esm_id, None)
     _sqs_esm_pending.pop(esm_id, None)
 
@@ -7936,8 +7936,9 @@ def _release_esm_poll_state(esm_id: str) -> None:
 
 # Per-ESM Kinesis iterator tracking: esm_uuid -> {shard_id: position}
 _kinesis_positions = AccountRegionScopedDict()
-# BisectBatchOnFunctionError: esm_uuid -> {shard_id: [sizes of the halves still to deliver, in order]}
-_kinesis_bisect = AccountRegionScopedDict()
+# Failed Kinesis batches still being retried (bisect halves, partial-failure rest):
+# esm_uuid -> {shard_id: [sizes of the pieces still to deliver, in order]}
+_kinesis_retry_segments = AccountRegionScopedDict()
 # Per-ESM DynamoDB stream tracking: esm_uuid -> {shard_id: position}
 _dynamodb_stream_positions = AccountRegionScopedDict()
 _dynamodb_stream_positions_lock = threading.Lock()
@@ -8348,7 +8349,7 @@ def _poll_kinesis():
                     continue
 
                 pos = positions[shard_id]
-                halves = _kinesis_bisect.get(esm_id, {}).get(shard_id)
+                halves = _kinesis_retry_segments.get(esm_id, {}).get(shard_id)
                 raw_records = shard["records"][pos:pos + (halves[0] if halves else batch_size)]
                 if not raw_records:
                     continue
@@ -8391,7 +8392,7 @@ def _poll_kinesis():
                 records = _apply_filter_criteria(records, esm)
                 if not records:
                     _kinesis_positions[esm_id][shard_id] = pos + len(raw_records)
-                    _kinesis_bisect_done(esm_id, shard_id)
+                    _kinesis_retry_done(esm_id, shard_id)
                     processed_any = True
                     continue
 
@@ -8402,8 +8403,11 @@ def _poll_kinesis():
                     failed = _batch_item_failures(esm, result)
                     seqs = [r["SequenceNumber"] for r in raw_records]
                     if failed and all(f in seqs for f in failed):
-                        positions[shard_id] = pos + min(seqs.index(f) for f in failed)
-                        _kinesis_bisect.get(esm_id, {}).pop(shard_id, None)
+                        first = min(seqs.index(f) for f in failed)
+                        positions[shard_id] = pos + first
+                        # AWS capture: the retry holds only the rest of this batch, bisect on or off.
+                        _kinesis_retry_segments.setdefault(esm_id, {})[shard_id] = (
+                            [len(raw_records) - first] + (halves or [])[1:])
                         _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
                         esm["LastProcessingResult"] = "OK"
                         processed_any = True
@@ -8414,7 +8418,7 @@ def _poll_kinesis():
                 if result.get("error"):
                     if esm.get("BisectBatchOnFunctionError") and len(raw_records) > 1:
                         n = len(raw_records)
-                        _kinesis_bisect.setdefault(esm_id, {})[shard_id] = [n // 2, n - n // 2] + (halves or [])[1:]
+                        _kinesis_retry_segments.setdefault(esm_id, {})[shard_id] = [n // 2, n - n // 2] + (halves or [])[1:]
                     err_body = result.get("body") or {}
                     err_type = err_body.get("errorType") if isinstance(err_body, dict) else None
                     err_msg = err_body.get("errorMessage") if isinstance(err_body, dict) else None
@@ -8431,7 +8435,7 @@ def _poll_kinesis():
                     processed_any = True
                     _esm_backoff_until.pop(esm_id, None)
                     positions[shard_id] = pos + len(raw_records)
-                    _kinesis_bisect_done(esm_id, shard_id)
+                    _kinesis_retry_done(esm_id, shard_id)
                     esm["LastProcessingResult"] = "OK"
                     log_output = result.get("log", "")
                     if log_output:
@@ -8447,13 +8451,13 @@ def _poll_kinesis():
     return processed_any
 
 
-def _kinesis_bisect_done(esm_id, shard_id):
-    """Drop the half a bisected Kinesis batch just finished; the next half is fetched next."""
-    halves = _kinesis_bisect.get(esm_id, {}).get(shard_id)
+def _kinesis_retry_done(esm_id, shard_id):
+    """Drop the retry piece a Kinesis shard just finished; the next piece is fetched next."""
+    halves = _kinesis_retry_segments.get(esm_id, {}).get(shard_id)
     if halves:
         halves.pop(0)
         if not halves:
-            _kinesis_bisect[esm_id].pop(shard_id, None)
+            _kinesis_retry_segments[esm_id].pop(shard_id, None)
 
 
 def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, condition):
@@ -9061,7 +9065,7 @@ def reset():
     _esms.clear()
     _function_urls.clear()
     _kinesis_positions.clear()
-    _kinesis_bisect.clear()
+    _kinesis_retry_segments.clear()
     _dynamodb_stream_positions.clear()
     _esm_backoff_until.clear()
     _sqs_esm_pending.clear()
