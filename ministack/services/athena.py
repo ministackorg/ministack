@@ -1564,7 +1564,7 @@ def _get_workgroup(data):
     wg = _workgroups.get(name)
     if not wg:
         return error_response_json(
-            "InvalidRequestException", f"WorkGroup {name} not found", 400
+            "InvalidRequestException", "WorkGroup is not found.", 400
         )
     return json_response({"WorkGroup": to_output_shape("athena", "WorkGroup", wg)})
 
