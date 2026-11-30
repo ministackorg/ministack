@@ -1540,6 +1540,26 @@ def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
 
     lam.delete_event_source_mapping(UUID=resp["UUID"])
 
+def test_lambda_sqs_esm_refused_when_visibility_timeout_is_below_function_timeout(lam, sqs):
+    """AWS (Lambda SQS docs, real-AWS check in aws-emulator-evaluation-suite): the queue visibility timeout
+    must be at least the function timeout."""
+    name = f"esm-vis-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(e, c):\n    return {}\n")}, Timeout=5)
+    url = sqs.create_queue(QueueName=name, Attributes={"VisibilityTimeout": "2"})["QueueUrl"]
+    arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(EventSourceArn=arn, FunctionName=name, BatchSize=1)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Queue visibility timeout: 2 seconds is less than Function timeout: 5 seconds")
+        assert lam.list_event_source_mappings(FunctionName=name)["EventSourceMappings"] == []
+    finally:
+        lam.delete_function(FunctionName=name)
+        sqs.delete_queue(QueueUrl=url)
+
+
 def test_lambda_esm_batch_size_out_of_range_rejected(lam, sqs):
     """As captured on AWS: BatchSize outside 1 to 10000 is refused on create and update, and the mapping keeps
     its value; an SQS mapping over 10 records needs a batching window."""
@@ -1813,6 +1833,7 @@ def test_lambda_esm_sqs_report_batch_item_failures(lam, sqs):
         Role=_LAMBDA_ROLE,
         Handler="index.handler",
         Code={"ZipFile": _make_zip(code)},
+        Timeout=1,
     )
 
     # DLQ + main queue with maxReceiveCount=1
@@ -6204,8 +6225,10 @@ def esm_poll_state(tmp_path, monkeypatch):
         lsvc._functions._data.clear()
         lsvc._esms._data.clear()
         lsvc._kinesis_positions._data.clear()
+        lsvc._kinesis_retry_segments._data.clear()
         lsvc._dynamodb_stream_positions._data.clear()
         lsvc._esm_backoff_until._data.clear()
+        lsvc._sqs_esm_pending._data.clear()
         lsvc._esm_inflight.clear()
         _sqs._queues._data.clear()
         _kin._streams._data.clear()
@@ -6304,6 +6327,55 @@ def test_poll_kinesis_returns_true_when_batch_processed(esm_poll_state, monkeypa
     monkeypatch.setattr(_lsvc, "_execute_function", lambda _func, _event: {"error": False, "body": {}})
 
     assert _lsvc._poll_kinesis() is True
+
+
+@pytest.mark.parametrize("ids,esm_extra,respond,expected", [
+    # AWS capture: with more records waiting, the retry holds only the rest of the failed batch.
+    (list(range(15)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[4]}]} if ids[0] == 0 else {},
+     [list(range(10)), list(range(4, 10)), list(range(10, 15))]),
+    # AWS capture: failures reported on 7 and 4 retry from 4.
+    (list(range(10)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": seq[7]}, {"itemIdentifier": seq[4]}]}
+     if ids[0] == 0 else {}, [list(range(10)), list(range(4, 10))]),
+    # AWS capture: an identifier that is not in the batch fails the whole batch.
+    (list(range(10)), {"FunctionResponseTypes": ["ReportBatchItemFailures"]},
+     lambda ids, seq: {"batchItemFailures": [{"itemIdentifier": "1"}]}, [list(range(10))] * 3),
+    # AWS capture: a failed batch of 3 splits into 1 then 2, the 2 into 1 then 1.
+    ([0, 4, 5], {"BisectBatchOnFunctionError": True},
+     lambda ids, seq: None if 4 in ids else {}, [[0, 4, 5], [0], [4, 5], [4]]),
+])
+def test_poll_kinesis_item_failures_and_bisect(esm_poll_state, monkeypatch, ids, esm_extra, respond, expected):
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    stream_arn = "arn:aws:kinesis:us-east-1:000000000000:stream/esm-kin-retry"
+    _lsvc._functions["esm-kin-retry-fn"] = {
+        "config": {"FunctionName": "esm-kin-retry-fn",
+                   "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:esm-kin-retry-fn"},
+        "versions": {}, "aliases": {},
+    }
+    stream = _kinesis_stream_record("esm-kin-retry", stream_arn)
+    stream["shards"]["shardId-000000000000"]["records"] = [{
+        "SequenceNumber": f"10{i}", "ApproximateArrivalTimestamp": int(time.time()),
+        "Data": json.dumps({"i": i}).encode(), "PartitionKey": "pk"} for i in ids]
+    _kin._streams["esm-kin-retry"] = stream
+    _lsvc._esms["esm-kin-retry"] = {
+        "UUID": "esm-kin-retry", "EventSourceArn": stream_arn, "FunctionName": "esm-kin-retry-fn",
+        "State": "Enabled", "Enabled": True, "BatchSize": 10, "StartingPosition": "TRIM_HORIZON", **esm_extra,
+    }
+    seen = []
+
+    def fake_execute(_func, event):
+        got = [json.loads(base64.b64decode(r["kinesis"]["data"]))["i"] for r in event["Records"]]
+        seen.append(got)
+        body = respond(got, {i: r["kinesis"]["sequenceNumber"] for i, r in zip(got, event["Records"])})
+        return {"error": True, "body": {}} if body is None else {"body": body}
+
+    monkeypatch.setattr(_lsvc, "_execute_function", fake_execute)
+    monkeypatch.setattr(_lsvc, "_ESM_BACKOFF_SECONDS", 0)
+    for _ in expected:
+        _lsvc._esm_backoff_until.pop("esm-kin-retry", None)
+        _lsvc._poll_kinesis()
+    assert seen == expected
 
 
 def test_poll_dynamodb_streams_returns_true_when_batch_processed(esm_poll_state, monkeypatch):
@@ -6909,6 +6981,25 @@ def test_poll_sqs_slow_handler_does_not_block_other_esms(esm_threaded_dispatch, 
 
     assert _lsvc._poll_sqs() is True
     assert fast_done.wait(5), "fast ESM waited on the slow ESM's handler"
+
+
+def test_poll_sqs_batching_window_gathers_past_ten_records(esm_poll_state, monkeypatch):
+    """Lambda SQS batching: with a window the mapping receives 10 at a time and invokes once the
+    batch is full or the window ends, not on every receive."""
+    _lsvc, _sqs, _kin, _ddb = esm_poll_state
+    _sqs_esm_fixture(_lsvc, _sqs, "esm-window", messages=25,
+                     esm_extra={"BatchSize": 50, "MaximumBatchingWindowInSeconds": 1})
+    _sqs_esm_fixture(_lsvc, _sqs, "esm-full", messages=30,
+                     esm_extra={"BatchSize": 20, "MaximumBatchingWindowInSeconds": 60})
+    sizes = {}
+    monkeypatch.setattr(_lsvc, "_execute_function", lambda func, event: (
+        sizes.setdefault(func["config"]["FunctionName"], []).append(len(event["Records"])), {"body": {}})[1])
+
+    _lsvc._poll_sqs()
+    assert sizes == {"esm-full-fn": [20]}
+    time.sleep(1.1)
+    _lsvc._poll_sqs()
+    assert sizes == {"esm-full-fn": [20], "esm-window-fn": [25]}
 
 
 @pytest.mark.parametrize("esm_extra,func_extra,expected", [

@@ -1275,6 +1275,11 @@ def _put_events(data, allow_aws_source=False):
                 results.append({"ErrorCode": code, "ErrorMessage": message})
                 failed += 1
                 continue
+        key_error = owner == get_account_id() and _bus_key_entry_error(bus_name)
+        if key_error:
+            results.append(key_error)
+            failed += 1
+            continue
         source = entry.get("Source")
         if not allow_aws_source and isinstance(source, str) and source.startswith("aws."):
             results.append({
@@ -1328,6 +1333,19 @@ def _archive_event(event, view=None):
                 continue
         archive.setdefault("Events", []).append(event)
         archive["EventCount"] = archive.get("EventCount", 0) + 1
+
+
+# AWS capture: PutEvents accepted entries 86 s after DisableKey on the bus key and failed them 108 s after.
+_BUS_KEY_DISABLED_REFUSE_AFTER = 100
+
+
+def _bus_key_entry_error(bus_name):
+    """The KMSEncryptionException entry error once the bus's customer managed key has been disabled long enough."""
+    from ministack.services import kms
+    key = (_event_buses.get(bus_name) or {}).get("KmsKeyIdentifier")
+    if not key or (kms.held_key_disabled_for(key) or 0) < _BUS_KEY_DISABLED_REFUSE_AFTER:
+        return None
+    return {"ErrorCode": "KMSEncryptionException", "ErrorMessage": kms.held_key_state_error(key)[1]}
 
 
 def _bus_key_refusal(bus_name, view):
