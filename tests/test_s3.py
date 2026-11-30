@@ -4525,6 +4525,41 @@ def test_s3_multipart_list_parts(s3):
         },
     )
 
+def test_s3_list_parts_next_part_number_marker_on_every_page(s3):
+    """As captured on AWS: NextPartNumberMarker is the last part on the page, or 0 for an empty page."""
+    bucket = f"qa-s3-lp-marker-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    uid = s3.create_multipart_upload(Bucket=bucket, Key="k")["UploadId"]
+    try:
+        for n in (1, 2, 3):
+            s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=n, Body=b"x")
+        cases = [({"MaxParts": 2}, 2, True), ({"MaxParts": 2, "PartNumberMarker": 2}, 3, False),
+                 ({"PartNumberMarker": 10}, 0, False), ({}, 3, False)]
+        for kwargs, marker, truncated in cases:
+            r = s3.list_parts(Bucket=bucket, Key="k", UploadId=uid, **kwargs)
+            assert (r["NextPartNumberMarker"], r["IsTruncated"]) == (marker, truncated), kwargs
+    finally:
+        s3.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_complete_multipart_upload_applies_the_upload_acl(s3):
+    """As captured on AWS: the ACL CreateMultipartUpload names is the completed object's ACL."""
+    bucket = f"qa-s3-mpu-acl-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket, ObjectOwnership="BucketOwnerPreferred")
+    try:
+        log_delivery = "http://acs.amazonaws.com/groups/s3/LogDelivery"
+        uid = s3.create_multipart_upload(Bucket=bucket, Key="k", GrantRead=f'uri="{log_delivery}"')["UploadId"]
+        etag = s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"content")["ETag"]
+        s3.complete_multipart_upload(Bucket=bucket, Key="k", UploadId=uid,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]})
+        grants = s3.get_object_acl(Bucket=bucket, Key="k")["Grants"]
+        assert [(g["Grantee"].get("URI"), g["Permission"]) for g in grants] == [(log_delivery, "READ")]
+    finally:
+        s3.delete_object(Bucket=bucket, Key="k")
+        s3.delete_bucket(Bucket=bucket)
+
+
 def test_s3_list_multipart_uploads(s3):
     """ListMultipartUploads returns in-progress uploads."""
     s3.create_bucket(Bucket="qa-s3-list-mpu")
