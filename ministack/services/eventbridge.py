@@ -2663,7 +2663,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
     except _TargetDeliveryError as failure:
         logger.warning("EventBridge: target %s not delivered: %s %s", arn, failure.code, failure.message)
         if from_rule:
-            _send_to_target_dlq(target, json.dumps(view.event_with_detail()), rule, failure)
+            # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
+            _send_to_target_dlq(target, event_payload, rule, failure)
     except Exception as e:
         logger.error("EventBridge target dispatch error for %s: %s", arn, e)
 
