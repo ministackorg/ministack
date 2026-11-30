@@ -1559,13 +1559,19 @@ def _delete_workgroup(data):
     return json_response({})
 
 
+def _workgroup_not_found():
+    return error_response_json(
+        "InvalidRequestException", "WorkGroup is not found.", 400,
+        extra={"AthenaErrorCode": "INVALID_INPUT", "ErrorCode": "INVALID_INPUT"},
+        message_key="Message", content_type="application/x-amz-json-1.1",
+    )
+
+
 def _get_workgroup(data):
     name = data.get("WorkGroup")
     wg = _workgroups.get(name)
     if not wg:
-        return error_response_json(
-            "InvalidRequestException", "WorkGroup is not found.", 400
-        )
+        return _workgroup_not_found()
     return json_response({"WorkGroup": to_output_shape("athena", "WorkGroup", wg)})
 
 
@@ -1589,9 +1595,7 @@ def _update_workgroup(data):
     name = data.get("WorkGroup")
     wg = _workgroups.get(name)
     if not wg:
-        return error_response_json(
-            "InvalidRequestException", f"WorkGroup {name} not found", 400
-        )
+        return _workgroup_not_found()
     if "ConfigurationUpdates" in data:
         updates = data["ConfigurationUpdates"]
         config = wg.setdefault("Configuration", {})
