@@ -7721,6 +7721,29 @@ def _validate_esm_batch_size(data: dict):
     )
 
 
+def _sqs_visibility_error(source_arn, func_name, qualifier):
+    """Lambda refuses an SQS mapping whose queue visibility timeout is below the function timeout."""
+    from ministack.services import sqs as _sqs
+    try:
+        spec = parse_arn(source_arn or "")
+    except ArnParseError:
+        return None
+    queue_name = _sqs_queue_name_from_arn_spec(spec)
+    if not queue_name or spec.account_id != get_account_id() or spec.region != get_region():
+        return None
+    queue = _sqs._queues.get(_sqs._queue_url(queue_name))
+    _rec, cfg = _get_func_record_for_qualifier(func_name, qualifier)
+    if not queue or not cfg:
+        return None
+    visibility = int(queue["attributes"].get("VisibilityTimeout", "30"))
+    timeout = int(cfg.get("Timeout", 3))
+    if visibility >= timeout:
+        return None
+    return error_response_json(
+        "InvalidParameterValueException",
+        f"Queue visibility timeout: {visibility} seconds is less than Function timeout: {timeout} seconds", 400)
+
+
 def _create_esm(data: dict):
     err = _validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
     if err:
@@ -7751,6 +7774,10 @@ def _create_esm(data: dict):
             return err
 
     is_sqs = event_source_spec.service == "sqs"
+    if is_sqs:
+        err = _sqs_visibility_error(event_source_arn, func_name, qualifier)
+        if err:
+            return err
     for other in _esms.values():
         if other["EventSourceArn"] == event_source_arn and other["FunctionName"] == func_name:
             message = (
@@ -7859,7 +7886,8 @@ def _update_esm(esm_id: str, data: dict):
             f"Event source mapping not found: {esm_id}",
             404,
         )
-    err = _validate_scaling_config(data, esm.get("EventSourceArn", ""))
+    err = (_validate_scaling_config(data, esm.get("EventSourceArn", ""))
+           or _sqs_visibility_error(esm.get("EventSourceArn"), esm["FunctionName"], esm.get("Qualifier")))
     if err:
         return err
     for key in (
@@ -7925,7 +7953,9 @@ def _release_esm_poll_state(esm_id: str) -> None:
     with _dynamodb_stream_positions_lock:
         _dynamodb_stream_positions.pop(esm_id, None)
     _kinesis_positions.pop(esm_id, None)
+    _kinesis_retry_segments.pop(esm_id, None)
     _esm_backoff_until.pop(esm_id, None)
+    _sqs_esm_pending.pop(esm_id, None)
 
 
 # ---------------------------------------------------------------------------
@@ -7934,6 +7964,9 @@ def _release_esm_poll_state(esm_id: str) -> None:
 
 # Per-ESM Kinesis iterator tracking: esm_uuid -> {shard_id: position}
 _kinesis_positions = AccountRegionScopedDict()
+# Failed Kinesis batches still being retried (bisect halves, partial-failure rest):
+# esm_uuid -> {shard_id: [sizes of the pieces still to deliver, in order]}
+_kinesis_retry_segments = AccountRegionScopedDict()
 # Per-ESM DynamoDB stream tracking: esm_uuid -> {shard_id: position}
 _dynamodb_stream_positions = AccountRegionScopedDict()
 _dynamodb_stream_positions_lock = threading.Lock()
@@ -7943,6 +7976,11 @@ _dynamodb_stream_positions_lock = threading.Lock()
 # persisted — a warm boot simply starts with no cooldowns in effect.
 _esm_backoff_until = AccountRegionScopedDict()
 _ESM_BACKOFF_SECONDS = 1.0
+# SQS records an ESM has received and holds until its batch is full, its
+# MaximumBatchingWindowInSeconds ends or the payload reaches 6 MB (Lambda SQS
+# batching docs): esm_uuid -> {"started": time, "msgs": [...]}.
+_sqs_esm_pending = AccountRegionScopedDict()
+_ESM_PAYLOAD_LIMIT = 6 * 1024 * 1024
 
 # SQS batches run off the poll thread so a slow handler can't stall other ESMs.
 # Per-ESM limit is ScalingConfig.MaximumConcurrency, else this default.
@@ -8121,10 +8159,16 @@ def _poll_sqs():
                 continue
 
             batch_size = esm.get("BatchSize", 10)
+            window = esm.get("MaximumBatchingWindowInSeconds") or 0
             now = time.time()
 
-            batch = _sqs._receive_messages_for_esm(queue_url, batch_size)
+            pending = _sqs_esm_pending.pop(esm_id, None) or {"started": now, "msgs": []}
+            batch = _fill_sqs_esm_batch(_sqs, queue_url, pending["msgs"], batch_size)
             if not batch:
+                continue
+            if (window and len(batch) < batch_size and _sqs_batch_bytes(batch) < _ESM_PAYLOAD_LIMIT
+                    and now - pending["started"] < window):
+                _sqs_esm_pending[esm_id] = {"started": pending["started"], "msgs": batch}
                 continue
 
             records = []
@@ -8186,6 +8230,41 @@ def _poll_sqs():
     return processed_any
 
 
+def _sqs_batch_bytes(batch):
+    return sum(len(m.get("body") or "") for m in batch)
+
+
+def _fill_sqs_esm_batch(_sqs, queue_url, batch, batch_size):
+    """Receive into ``batch``, 10 at a time, until it holds batch_size records, the queue has none
+    to hand out, or the payload reaches 6 MB. A held record received again keeps its newest copy."""
+    batch = list(batch)
+    while len(batch) < batch_size and _sqs_batch_bytes(batch) < _ESM_PAYLOAD_LIMIT:
+        got = _sqs._receive_messages_for_esm(queue_url, min(10, batch_size - len(batch)))
+        fresh = {m["id"] for m in got}
+        held = {m["id"] for m in batch}
+        batch = [m for m in batch if m["id"] not in fresh] + got
+        if not fresh - held:
+            break
+    return batch
+
+
+def _batch_item_failures(esm, result):
+    """The itemIdentifier values of a ReportBatchItemFailures response, as returned (None for a
+    missing or misnamed key). Empty when the mapping doesn't report item failures."""
+    if "ReportBatchItemFailures" not in esm.get("FunctionResponseTypes", []):
+        return []
+    body = result.get("body")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except json.JSONDecodeError:
+            return []
+    failures = body.get("batchItemFailures") if isinstance(body, dict) else None
+    if not isinstance(failures, list):
+        return []
+    return [f.get("itemIdentifier") if isinstance(f, dict) else None for f in failures]
+
+
 def _run_sqs_batch(esm, func_rec, event, batch, queue_url, queue_name):
     from ministack.services import sqs as _sqs
 
@@ -8207,24 +8286,7 @@ def _run_sqs_batch(esm, func_rec, event, batch, queue_url, queue_name):
         return
 
     _esm_backoff_until.pop(esm_id, None)
-    # Check for ReportBatchItemFailures — partial batch response
-    failed_ids = set()
-    if "ReportBatchItemFailures" in esm.get("FunctionResponseTypes", []):
-        body = result.get("body")
-        if isinstance(body, dict):
-            for failure in body.get("batchItemFailures", []):
-                fid = failure.get("itemIdentifier", "")
-                if fid:
-                    failed_ids.add(fid)
-        elif isinstance(body, str):
-            try:
-                parsed = json.loads(body)
-                for failure in parsed.get("batchItemFailures", []):
-                    fid = failure.get("itemIdentifier", "")
-                    if fid:
-                        failed_ids.add(fid)
-            except (json.JSONDecodeError, AttributeError):
-                pass
+    failed_ids = {fid for fid in _batch_item_failures(esm, result) if fid}
 
     # Delete only the messages that succeeded (not in failed_ids)
     succeeded = [msg for msg in batch if msg["id"] not in failed_ids]
@@ -8316,7 +8378,8 @@ def _poll_kinesis():
                     continue
 
                 pos = positions[shard_id]
-                raw_records = shard["records"][pos:pos + batch_size]
+                halves = _kinesis_retry_segments.get(esm_id, {}).get(shard_id)
+                raw_records = shard["records"][pos:pos + (halves[0] if halves else batch_size)]
                 if not raw_records:
                     continue
 
@@ -8358,13 +8421,33 @@ def _poll_kinesis():
                 records = _apply_filter_criteria(records, esm)
                 if not records:
                     _kinesis_positions[esm_id][shard_id] = pos + len(raw_records)
+                    _kinesis_retry_done(esm_id, shard_id)
                     processed_any = True
                     continue
 
                 event = {"Records": records}
                 result = _execute_function(func_rec, event)
 
+                if not result.get("error"):
+                    failed = _batch_item_failures(esm, result)
+                    seqs = [r["SequenceNumber"] for r in raw_records]
+                    if failed and all(f in seqs for f in failed):
+                        first = min(seqs.index(f) for f in failed)
+                        positions[shard_id] = pos + first
+                        # AWS capture: the retry holds only the rest of this batch, bisect on or off.
+                        _kinesis_retry_segments.setdefault(esm_id, {})[shard_id] = (
+                            [len(raw_records) - first] + (halves or [])[1:])
+                        _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
+                        esm["LastProcessingResult"] = "OK"
+                        processed_any = True
+                        continue
+                    if failed:
+                        result = {**result, "error": True}
+
                 if result.get("error"):
+                    if esm.get("BisectBatchOnFunctionError") and len(raw_records) > 1:
+                        n = len(raw_records)
+                        _kinesis_retry_segments.setdefault(esm_id, {})[shard_id] = [n // 2, n - n // 2] + (halves or [])[1:]
                     err_body = result.get("body") or {}
                     err_type = err_body.get("errorType") if isinstance(err_body, dict) else None
                     err_msg = err_body.get("errorMessage") if isinstance(err_body, dict) else None
@@ -8381,6 +8464,7 @@ def _poll_kinesis():
                     processed_any = True
                     _esm_backoff_until.pop(esm_id, None)
                     positions[shard_id] = pos + len(raw_records)
+                    _kinesis_retry_done(esm_id, shard_id)
                     esm["LastProcessingResult"] = "OK"
                     log_output = result.get("log", "")
                     if log_output:
@@ -8394,6 +8478,15 @@ def _poll_kinesis():
             _request_region.reset(region_token)
 
     return processed_any
+
+
+def _kinesis_retry_done(esm_id, shard_id):
+    """Drop the retry piece a Kinesis shard just finished; the next piece is fetched next."""
+    halves = _kinesis_retry_segments.get(esm_id, {}).get(shard_id)
+    if halves:
+        halves.pop(0)
+        if not halves:
+            _kinesis_retry_segments[esm_id].pop(shard_id, None)
 
 
 def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, condition):
@@ -9001,8 +9094,10 @@ def reset():
     _esms.clear()
     _function_urls.clear()
     _kinesis_positions.clear()
+    _kinesis_retry_segments.clear()
     _dynamodb_stream_positions.clear()
     _esm_backoff_until.clear()
+    _sqs_esm_pending.clear()
     _pool_clear_all()
     # A binfmt/qemu handler installed since takes effect from here.
     _unrunnable_docker_platforms.clear()

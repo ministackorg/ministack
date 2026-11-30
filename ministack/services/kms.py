@@ -624,6 +624,14 @@ def held_key_state(key_ref):
     return rec["KeyState"] if rec else None
 
 
+def held_key_disabled_for(key_ref):
+    """Seconds since DisableKey on the held key *key_ref*, or None when it is not disabled by DisableKey."""
+    rec = _resolve_key(key_ref)
+    if not rec or rec["KeyState"] != "Disabled" or "DisabledAt" not in rec:
+        return None
+    return time.time() - rec["DisabledAt"]
+
+
 def held_key_state_error(key_ref):
     """``(error code, message)`` KMS answers a cryptographic call on the held key *key_ref* in this state, or None."""
     rec = _resolve_key(key_ref)
@@ -2177,6 +2185,7 @@ def _enable_key(data):
         return _key_not_found(data.get('KeyId', ''))
     rec["Enabled"] = True
     rec["KeyState"] = "Enabled"
+    rec.pop("DisabledAt", None)
     return json_response({})
 
 
@@ -2186,6 +2195,7 @@ def _disable_key(data):
         return _key_not_found(data.get('KeyId', ''))
     rec["Enabled"] = False
     rec["KeyState"] = "Disabled"
+    rec.setdefault("DisabledAt", time.time())
     return json_response({})
 
 

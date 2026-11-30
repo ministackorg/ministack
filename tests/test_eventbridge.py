@@ -6923,3 +6923,24 @@ def test_rule_to_log_group_target_needs_a_resource_policy(auth_enabled):
     assert put(1) == ([] if auth_enabled else [1])
     _allow_events_to_write(logs, f"eb-logs-{suffix}", arn)
     assert put(2) == ([2] if auth_enabled else [1, 2])
+
+
+def test_eventbridge_put_events_refuses_entries_once_the_bus_key_is_disabled(monkeypatch):
+    """AWS capture: PutEvents keeps accepting entries for a while after DisableKey on the bus key, then
+    fails each one with KMSEncryptionException "<key arn> is disabled."."""
+    from ministack.core.responses import get_account_id
+    from ministack.services import eventbridge as _eb
+    from ministack.services import kms as _kms
+
+    arn = f"arn:aws:kms:us-east-1:{get_account_id()}:key/k"
+    monkeypatch.setitem(_eb._event_buses, "kms-bus", {"Name": "kms-bus", "KmsKeyIdentifier": arn})
+    monkeypatch.setattr(_kms, "held_key_state_error", lambda key: ("DisabledException", f"{key} is disabled."))
+    disabled_for = {"s": 60}
+    monkeypatch.setattr(_kms, "held_key_disabled_for", lambda key: disabled_for["s"])
+
+    assert _eb._bus_key_entry_error("kms-bus") is None
+    disabled_for["s"] = 120
+    assert _eb._bus_key_entry_error("kms-bus") == {
+        "ErrorCode": "KMSEncryptionException", "ErrorMessage": f"{arn} is disabled."}
+    disabled_for["s"] = None
+    assert _eb._bus_key_entry_error("kms-bus") is None
