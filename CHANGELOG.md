@@ -7,14 +7,23 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.46] — 2026-11-30
+
+### Added
+- **SQS — `ListDeadLetterSourceQueues`** — it was not implemented. It lists the queues whose `RedrivePolicy` names the queue as their dead-letter queue, with `MaxResults` and `NextToken`. Reported by @DaviReisVieira.
+
 ### Fixed
 - **Secrets Manager — `CreateSecret` without a value and the KMS key state** — `CreateSecret` with no `SecretString` or `SecretBinary` succeeded while the secret's key was disabled, pending deletion or pending import. It now answers `InvalidParameterException` (disabled) or `PreconditionNotMetException` (pending deletion, pending import), as it does with a value. Contributed by @kharabasz.
-- **RDS — `RemoveFromGlobalCluster` for a missing cluster in another region** — `RemoveFromGlobalCluster` with the ARN of a cluster that does not exist answered `404 DBClusterNotFoundFault` when the ARN named a region other than the request's. It now answers `400 InvalidParameterValue` "Cluster <arn> is not found in global cluster <id>", as it already did for the request's own region. Matches real AWS (us-east-2). The Terraform AWS provider accepts only this answer when it deletes an `aws_rds_global_cluster` with `force_destroy = true` after its member clusters are gone. Contributed by @kharabasz.
-- **Athena — `GetWorkGroup` for a missing workgroup** — `GetWorkGroup` for a workgroup that does not exist answered `InvalidRequestException` "WorkGroup <name> not found". It now answers "WorkGroup is not found.", as real AWS does (us-east-2). The Terraform AWS provider treats a workgroup as gone only when the message contains "is not found", so after an out-of-band delete `terraform apply` failed at refresh instead of re-creating the `aws_athena_workgroup`. Contributed by @kharabasz.
-- **RDS — `RemoveFromGlobalCluster` for a missing cluster in another region** — A missing cluster's ARN in another region answered `404 DBClusterNotFoundFault`. It now answers `400 InvalidParameterValue` "Cluster <arn> is not found in global cluster <id>", as for the request's own region. Terraform's `force_destroy` needs this answer. Contributed by @kharabasz.
-- **EventBridge — `PutEvents` on a bus whose KMS key is disabled** — About 100 s after `DisableKey` on the bus key, each entry now fails with `KMSEncryptionException` "<key arn> is disabled.". Until then the event still goes to the bus dead-letter queue. Reported by @kharabasz.
-- **Lambda — SQS event source batching window** — An SQS mapping delivered at most 10 records per invoke and ignored `MaximumBatchingWindowInSeconds`. It now gathers records until `BatchSize`, the window's end or 6 MB. Reported by @itay-rro.
+- **RDS — `RemoveFromGlobalCluster` for a missing cluster in another region** — a missing cluster's ARN in another region answered `404 DBClusterNotFoundFault`. It now answers `400 InvalidParameterValue` "Cluster <arn> is not found in global cluster <id>", as for the request's own region. Terraform's `force_destroy` needs this answer. Contributed by @kharabasz.
+- **Athena — a missing workgroup** — `GetWorkGroup` and `UpdateWorkGroup` answered "WorkGroup <name> not found". They now answer `400 InvalidRequestException` "WorkGroup is not found." with `AthenaErrorCode` `INVALID_INPUT`, so Terraform re-creates a workgroup deleted out of band. Contributed by @kharabasz.
+- **EventBridge — `PutEvents` on a bus whose KMS key is disabled** — about 100 s after `DisableKey` on the bus key, each entry now fails with `KMSEncryptionException` "<key arn> is disabled.". Until then the event still goes to the bus dead-letter queue. Reported by @kharabasz.
+- **Lambda — SQS event source batching window** — an SQS mapping delivered at most 10 records per invoke and ignored `MaximumBatchingWindowInSeconds`. It now gathers records until `BatchSize`, the window's end or 6 MB. Reported by @itay-rro.
 - **Lambda — Kinesis partial batch failures and bisect** — `ReportBatchItemFailures` now retries the rest of the batch from the lowest reported sequence number, and an empty, missing or unknown `itemIdentifier` fails the whole batch. `BisectBatchOnFunctionError` splits a failed batch into halves. Reported by @itay-rro.
+- **Lambda — event source mapping `BatchSize`** — `BatchSize` 0 was accepted and the mapping processed nothing. Outside 1 to 10000 it now answers `ValidationException`, and an SQS mapping over 10 without `MaximumBatchingWindowInSeconds` answers `InvalidParameterValueException` "Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10". Reported by @cupidchan.
+- **Lambda — SQS queue visibility timeout** — an SQS mapping whose queue `VisibilityTimeout` is below the function `Timeout` now answers `InvalidParameterValueException` "Queue visibility timeout: <v> seconds is less than Function timeout: <t> seconds".
+- **S3 — `ListParts` on the last page** — `NextPartNumberMarker` was left out when the listing was not truncated. It is now always sent, naming the page's last part. Reported by @gaul.
+- **S3 — ACL of a multipart upload** — `CompleteMultipartUpload` dropped the `x-amz-acl` or `x-amz-grant-*` given to `CreateMultipartUpload`. The completed object now carries it. Reported by @gaul.
+- **SES v2 — `SendEmail` authorization** — with `AUTH=true`, `SendEmail` was checked against `*`. It is now checked against the sender identity, and in the sandbox against each recipient first. A templated send is `ses:SendTemplatedEmail`. Reported by @cupidchan.
 
 ## [1.5.45] — 2026-11-26
 

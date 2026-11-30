@@ -164,14 +164,19 @@ def test_athena_workgroup_v2(athena):
         athena.get_work_group(WorkGroup="ath-wg-v2")
 
 
-def test_athena_get_missing_workgroup_is_not_found(athena):
-    # The Terraform AWS provider treats a workgroup as gone only when the message contains "is not found".
+@pytest.mark.parametrize("call", [
+    lambda a: a.get_work_group(WorkGroup="ath-wg-does-not-exist"),
+    lambda a: a.update_work_group(WorkGroup="ath-wg-does-not-exist",
+                                  ConfigurationUpdates={"BytesScannedCutoffPerQuery": 10000000}),
+])
+def test_athena_missing_workgroup_is_not_found(athena, call):
     with pytest.raises(ClientError) as exc:
-        athena.get_work_group(WorkGroup="ath-wg-does-not-exist")
-    err = exc.value.response["Error"]
-    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
-    assert err["Code"] == "InvalidRequestException"
-    assert err["Message"] == "WorkGroup is not found."
+        call(athena)
+    resp = exc.value.response
+    assert resp["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert resp["Error"]["Code"] == "InvalidRequestException"
+    assert resp["Error"]["Message"] == "WorkGroup is not found."
+    assert resp["AthenaErrorCode"] == "INVALID_INPUT"
 
 
 def test_athena_named_resources_are_region_scoped():
