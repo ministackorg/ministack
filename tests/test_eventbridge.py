@@ -6948,6 +6948,10 @@ def test_eventbridge_put_events_refuses_entries_once_the_bus_key_is_disabled(mon
 
 @pytest.mark.parametrize("answers, retries, calls, dlq", [
     ([(400, "no")], 2, 1, ("INVALID_PARAMETER", "ApiDestination returned HTTP status 400 with payload: no", None)),
+    ([(302, "moved")], 2, 1, ("SDK_CLIENT_ERROR", "ApiDestination returned HTTP status 302 with payload: moved", None)),
+    ([(401, "no")], 2, 1, ("SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because "
+                           "the credentials included for the connection are not authorized for the API destination.",
+                           None)),
     ([(500, "no")], 0, 1, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
                            {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "0"})),
     ([(500, "no")] * 3, 2, 3, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",

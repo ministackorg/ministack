@@ -3413,10 +3413,15 @@ def _api_destination_attempt(request: dict, conn: dict, token_key):
             "socket closed.")
     if 200 <= status < 300:
         return None, None
+    oauth = conn.get("AuthorizationType") == "OAUTH_CLIENT_CREDENTIALS"
+    if status in (401, 407) and not oauth:
+        return False, _TargetDeliveryError(
+            "SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because the credentials "
+            "included for the connection are not authorized for the API destination.")
     message = f"ApiDestination returned HTTP status {status} with payload: {payload}"
     if status in (401, 407, 409, 429) or status >= 500:
         return True, _TargetDeliveryError("UNKNOWN", message)
-    return False, _TargetDeliveryError("INVALID_PARAMETER", message)
+    return False, _TargetDeliveryError("INVALID_PARAMETER" if status == 400 else "SDK_CLIENT_ERROR", message)
 
 
 def _deliver_to_api_destination(name: str, request: dict, conn: dict, token_key, target, rule, event_json):
@@ -3465,15 +3470,6 @@ def _dispatch_to_api_destination(spec, payload, target, rule=None, event_json=No
     if not dest:
         logger.warning("EventBridge → API destination: %s not found", name)
         return
-    if dest.get("ApiDestinationState") != "ACTIVE":
-        # Real EventBridge does not invoke INACTIVE destinations; the delivery
-        # fails into the retry pipeline instead. Log-and-drop, as above.
-        logger.warning(
-            "EventBridge → API destination %s: state %s; not invoked",
-            name,
-            dest.get("ApiDestinationState"),
-        )
-        return
     conn_name = (dest.get("ConnectionArn") or "").rsplit("/", 1)[-1]
     conn = _connections.get(conn_name) if conn_name else None
     if conn is None:
@@ -3481,16 +3477,11 @@ def _dispatch_to_api_destination(spec, payload, target, rule=None, event_json=No
             "EventBridge → API destination %s: connection %s not found", name, conn_name or "<unset>"
         )
         return
-    if conn.get("ConnectionState") != "AUTHORIZED":
-        # The mirror of the ApiDestinationState check above. DeauthorizeConnection
-        # already clears the stored credentials, but a connection restored from
-        # persisted state can be DEAUTHORIZED with parameters still attached — and
-        # delivering unauthenticated is not a better outcome than not delivering.
-        logger.warning(
-            "EventBridge → API destination %s: connection %s is %s; not invoked",
-            name, conn_name, conn.get("ConnectionState"),
-        )
-        return
+    if dest.get("ApiDestinationState") != "ACTIVE" or conn.get("ConnectionState") != "AUTHORIZED":
+        # AWS capture: not invoked, and the event goes to the target's dead-letter queue without a retry.
+        raise _TargetDeliveryError(
+            "SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because the specified "
+            "API destination is in an INACTIVE state.")
     # InvocationRateLimitPerSecond is not paced: on AWS ten events at a limit of 1 arrived within 0.1 s.
     request = _build_api_destination_request(dest, conn, target.get("HttpParameters") or {}, payload)
     token_key = (get_account_id(), get_region(), conn_name)

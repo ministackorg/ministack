@@ -8,7 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
-- **EventBridge — API destination retries and dead-letter queue** — a failed call was logged and the event dropped. A timeout or `401`, `407`, `409`, `429` or `5xx` is now retried with doubling backoff within the target's `RetryPolicy`, then the event goes to its `DeadLetterConfig` queue with `ERROR_CODE` `UNKNOWN`, `EXHAUSTED_RETRY_CONDITION` and `RETRY_ATTEMPTS`. Any other status goes there at once with `INVALID_PARAMETER`. Reported by @hchan-varicent.
+- **EventBridge — API destination retries and dead-letter queue** — a failed call was logged and the event dropped. A timeout, `409`, `429` or `5xx` is now retried with doubling backoff within the target's `RetryPolicy`, then the event goes to its `DeadLetterConfig` queue with `ERROR_CODE` `UNKNOWN`, `EXHAUSTED_RETRY_CONDITION` and `RETRY_ATTEMPTS`. A `400` goes there at once with `INVALID_PARAMETER`, and any other status, a `401` on an API key or basic connection, or an inactive destination with `SDK_CLIENT_ERROR`. Reported by @hchan-varicent.
 
 ## [1.5.46] — 2026-11-30
 
