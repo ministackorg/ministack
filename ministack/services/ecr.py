@@ -327,6 +327,11 @@ def _put_image(data):
     if tag and repo.get("imageTagMutability") == "IMMUTABLE":
         for img in _images[name]:
             if tag in img.get("imageTags", []):
+                if img["imageDigest"] == digest:
+                    # AWS capture: a repeat of the same manifest under the same tag
+                    return error_response_json("ImageAlreadyExistsException",
+                                               f"Image with digest '{digest}' and tag '{tag}' already exists in the "
+                                               f"repository with name '{name}' in registry with id '{_registry_id()}'", 400)
                 return error_response_json("ImageTagAlreadyExistsException",
                                            f"The image tag '{tag}' already exists", 400)
 
