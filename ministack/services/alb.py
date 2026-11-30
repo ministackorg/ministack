@@ -1580,6 +1580,14 @@ def _load_balancer_missing(arn):
     return bool(m) and f"{m.group(1)}loadbalancer/{m.group(2)}" not in _lbs
 
 
+def _priority_in_use(l_arn, priority, moved=None, own_arn=None):
+    """Whether a rule on the listener other than ``own_arn`` holds ``priority``,
+    once the rules in ``moved`` (rule ARN -> new priority) have theirs."""
+    moved = moved or {}
+    return any(arn != own_arn and r.get("ListenerArn") == l_arn and moved.get(arn, r["Priority"]) == priority
+               for arn, r in _rules.items())
+
+
 def _create_rule(params):
     l_arn = _p(params, "ListenerArn")
     transforms = _parse_transforms(params) or []
@@ -1598,6 +1606,9 @@ def _create_rule(params):
     err = _cognito_action_error(actions, listener.get("Protocol"))
     if err:
         return err
+    priority = _p(params, "Priority", "1")
+    if _priority_in_use(l_arn, priority):
+        return _error("PriorityInUse", f"Priority '{priority}' is currently in use")
     lb_arn = listener["LoadBalancerArn"]
     lb_name = _lbs[lb_arn]["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
@@ -1607,7 +1618,7 @@ def _create_rule(params):
                 f":listener-rule/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{l_id}/{rule_id}")
     rule = {
         "RuleArn": rule_arn, "ListenerArn": l_arn,
-        "Priority": _p(params, "Priority", "1"),
+        "Priority": priority,
         "Conditions": _parse_conditions(params),
         "Actions": actions,
         "IsDefault": False,
@@ -1678,16 +1689,26 @@ def _delete_rule(params):
 
 
 def _set_rule_priorities(params):
-    updated, i = [], 1
+    moved, i = {}, 1
     while True:
         arn = _p(params, f"RulePriorities.member.{i}.RuleArn")
         if not arn:
             break
-        priority = _p(params, f"RulePriorities.member.{i}.Priority")
         if arn in _rules:
-            _rules[arn]["Priority"] = priority
-            updated.append(_rules[arn])
+            moved[arn] = _p(params, f"RulePriorities.member.{i}.Priority")
         i += 1
+    priorities = list(moved.values())
+    for priority in priorities:
+        if priorities.count(priority) > 1:
+            return _error("ValidationError", f"Priority '{priority}' was provided multiple times")
+    for arn, priority in moved.items():
+        if _priority_in_use(_rules[arn].get("ListenerArn"), priority, moved, arn):
+            # AWS's message for a priority in use, as captured.
+            return _error("PriorityInUse", "One or more priorities not found")
+    updated = []
+    for arn, priority in moved.items():
+        _rules[arn]["Priority"] = priority
+        updated.append(_rules[arn])
     return _xml(200, "SetRulePriorities",
                 f"<Rules>{''.join(_rule_xml(r, with_transforms=False) for r in updated)}</Rules>")
 
