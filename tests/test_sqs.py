@@ -612,6 +612,50 @@ def test_sqs_fifo_dedup_scope_message_group(sqs):
     msgs = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10)
     assert len(msgs.get("Messages", [])) == 2
 
+def test_sqs_list_dead_letter_source_queues(sqs):
+    """As captured on AWS: paging, MaxResults 0 counts as absent, the refusals, an empty answer is {}."""
+    tag = _uuid_mod.uuid4().hex[:8]
+    raw = boto3.client("sqs", endpoint_url=sqs.meta.endpoint_url, region_name=REGION,
+                       aws_access_key_id="test", aws_secret_access_key="test",
+                       config=Config(parameter_validation=False))
+    dlq = sqs.create_queue(QueueName=f"lds-{tag}-dlq")["QueueUrl"]
+    dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    lonely = sqs.create_queue(QueueName=f"lds-{tag}-lonely")["QueueUrl"]
+    policy = json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": "5"})
+    srcs = [sqs.create_queue(QueueName=f"lds-{tag}-src{i}", Attributes={"RedrivePolicy": policy})["QueueUrl"]
+            for i in range(3)]
+    try:
+        r = sqs.list_dead_letter_source_queues(QueueUrl=lonely)
+        assert "queueUrls" not in r and "NextToken" not in r
+        assert sqs.list_dead_letter_source_queues(QueueUrl=dlq)["queueUrls"] == srcs
+        assert "NextToken" not in raw.list_dead_letter_source_queues(QueueUrl=dlq, MaxResults=0)
+        seen, kw = [], {}
+        for _ in range(3):
+            page = sqs.list_dead_letter_source_queues(QueueUrl=dlq, MaxResults=1, **kw)
+            seen += page["queueUrls"]
+            kw = {"NextToken": page.get("NextToken")}
+        assert seen == srcs and kw == {"NextToken": None}
+        refusals = [
+            ({"NextToken": "x"}, "MaxResults is a mandatory parameter when you provide a value for NextToken."),
+            ({"MaxResults": 1, "NextToken": "garbage"}, "Invalid or expired next token."),
+            ({"MaxResults": 1001},
+             "Value for parameter MaxResults is invalid. Reason: MaxResults must be an integer between 1 and 1000."),
+        ]
+        for kwargs, message in refusals:
+            with pytest.raises(ClientError) as exc:
+                raw.list_dead_letter_source_queues(QueueUrl=dlq, **kwargs)
+            assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+            assert exc.value.response["Error"]["Message"] == message
+        with pytest.raises(ClientError) as exc:
+            sqs.list_dead_letter_source_queues(QueueUrl=dlq.rsplit("/", 1)[0] + f"/lds-{tag}-missing")
+        assert exc.value.response["Error"]["Code"] == "AWS.SimpleQueueService.NonExistentQueue"
+        sqs.set_queue_attributes(QueueUrl=srcs[0], Attributes={"RedrivePolicy": ""})
+        assert sqs.list_dead_letter_source_queues(QueueUrl=dlq)["queueUrls"] == srcs[1:]
+    finally:
+        for u in [dlq, lonely, *srcs]:
+            sqs.delete_queue(QueueUrl=u)
+
+
 def test_sqs_dlq(sqs):
     dlq_url = sqs.create_queue(QueueName="intg-sqs-dlq-target")["QueueUrl"]
     dlq_arn = sqs.get_queue_attributes(

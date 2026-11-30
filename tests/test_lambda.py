@@ -1540,6 +1540,44 @@ def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
 
     lam.delete_event_source_mapping(UUID=resp["UUID"])
 
+def test_lambda_esm_batch_size_out_of_range_rejected(lam, sqs):
+    """As captured on AWS: BatchSize outside 1 to 10000 is refused on create and update, and the mapping keeps
+    its value; an SQS mapping over 10 records needs a batching window."""
+    raw = boto3.client("lambda", endpoint_url=lam.meta.endpoint_url, region_name=lam.meta.region_name,
+                       aws_access_key_id="test", aws_secret_access_key="test",
+                       config=Config(parameter_validation=False))
+    fname = f"esm-batchsize-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(event, context):\n    return {}\n")})
+    q_url = sqs.create_queue(QueueName=fname)["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    uuid = None
+    try:
+        for size, constraint in ((0, "greater than or equal to 1"), (-1, "greater than or equal to 1"),
+                                 (10001, "less than or equal to 10000")):
+            message = (f"1 validation error detected: Value '{size}' at 'batchSize' failed to satisfy constraint: "
+                       f"Member must have value {constraint}")
+            with pytest.raises(ClientError) as exc:
+                raw.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=size)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "ValidationException", message)
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=11)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10")
+        uuid = lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fname, BatchSize=5)["UUID"]
+        with pytest.raises(ClientError) as exc:
+            raw.update_event_source_mapping(UUID=uuid, BatchSize=0)
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert lam.get_event_source_mapping(UUID=uuid)["BatchSize"] == 5
+    finally:
+        if uuid:
+            lam.delete_event_source_mapping(UUID=uuid)
+        lam.delete_function(FunctionName=fname)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
 @pytest.mark.parametrize("bad_value", [1, 1001])
 def test_lambda_esm_scaling_config_out_of_range_rejected(lam, sqs, bad_value):
     import urllib.error

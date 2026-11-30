@@ -7702,10 +7702,37 @@ def _cross_account_stream_read_error(stream_arn: str, func_name: str, qualifier:
     return None
 
 
+def _validate_esm_batch_size(data: dict):
+    """As captured on AWS: BatchSize outside the model's 1 to 10000, on create and update."""
+    size = data.get("BatchSize")
+    if isinstance(size, bool) or not isinstance(size, int):
+        return None
+    if size < 1:
+        constraint = "greater than or equal to 1"
+    elif size > 10000:
+        constraint = "less than or equal to 10000"
+    else:
+        return None
+    return error_response_json(
+        "ValidationException",
+        f"1 validation error detected: Value '{size}' at 'batchSize' failed to satisfy constraint: "
+        f"Member must have value {constraint}",
+        400,
+    )
+
+
 def _create_esm(data: dict):
-    err = _validate_scaling_config(data, data.get("EventSourceArn", ""))
+    err = _validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
     if err:
         return err
+    # As captured on AWS: an SQS mapping over 10 records needs a batching window.
+    if (":sqs:" in (data.get("EventSourceArn") or "") and isinstance(data.get("BatchSize"), int)
+            and data["BatchSize"] > 10 and not data.get("MaximumBatchingWindowInSeconds")):
+        return error_response_json(
+            "InvalidParameterValueException",
+            "Maximum batch window in seconds must be greater than 0 if maximum batch size is greater than 10",
+            400,
+        )
     esm_id = new_uuid()
     # Preserve the alias/version qualifier if the caller supplied one so
     # poller invocations route to the correct target (#407).
@@ -7822,6 +7849,9 @@ def _list_esms(query_params: dict):
 
 
 def _update_esm(esm_id: str, data: dict):
+    err = _validate_esm_batch_size(data)
+    if err:
+        return err
     esm = _esms.get(esm_id)
     if not esm:
         return error_response_json(

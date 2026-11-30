@@ -634,6 +634,48 @@ def _act_list_queues(data: dict, _u: str) -> dict:
     return resp
 
 
+def _dlq_target(q: dict) -> str:
+    try:
+        rp = json.loads(q["attributes"].get("RedrivePolicy") or "{}")
+    except (TypeError, ValueError):
+        return ""
+    return rp.get("deadLetterTargetArn", "") if isinstance(rp, dict) else ""
+
+
+def _act_list_dead_letter_source_queues(data: dict, qurl: str) -> dict:
+    url = data.get("QueueUrl", qurl)
+    dlq = _get_q(url, "sqs:ListDeadLetterSourceQueues")
+    dlq_arn = dlq["attributes"].get("QueueArn", "")
+    urls = [u for u, q in _queues.items() if dlq_arn and _dlq_target(q) == dlq_arn]
+    # As captured on AWS: MaxResults 0 counts as absent, and without it there is no NextToken.
+    max_results = data.get("MaxResults")
+    try:
+        max_results = int(max_results) if max_results not in (None, "") else 0
+    except (TypeError, ValueError):
+        max_results = -1
+    token = data.get("NextToken")
+    if token and not max_results:
+        raise _Err("InvalidParameterValueException",
+                   "MaxResults is a mandatory parameter when you provide a value for NextToken.")
+    if not 0 <= max_results <= 1000:
+        raise _Err("InvalidParameterValueException",
+                   "Value for parameter MaxResults is invalid. Reason: MaxResults must be an integer between 1 and 1000.")
+    if not max_results:
+        return {"queueUrls": urls[:1000]} if urls else {}
+    start = 0
+    if token:
+        try:
+            start = int(base64.urlsafe_b64decode(token).decode())
+            if start < 0:
+                raise ValueError(token)
+        except (ValueError, UnicodeDecodeError):
+            raise _Err("InvalidParameterValueException", "Invalid or expired next token.") from None
+    resp: dict = {"queueUrls": urls[start:start + max_results]}
+    if start + max_results < len(urls):
+        resp["NextToken"] = base64.urlsafe_b64encode(str(start + max_results).encode()).decode()
+    return resp if resp["queueUrls"] else {}
+
+
 _MSG_NO_QUEUE_OR_ACCESS = "The specified queue does not exist or you do not have access to it."
 
 
@@ -1483,6 +1525,7 @@ _HANDLERS.update({
     "SendMessageBatch":             _act_send_message_batch,
     "DeleteMessageBatch":           _act_delete_message_batch,
     "ListQueueTags":                _act_list_queue_tags,
+    "ListDeadLetterSourceQueues":   _act_list_dead_letter_source_queues,
     "TagQueue":                     _act_tag_queue,
     "UntagQueue":                   _act_untag_queue,
     "StartMessageMoveTask":         _act_start_message_move_task,
@@ -2008,6 +2051,13 @@ def _to_xml(action: str, result: dict) -> tuple:
         inner += _batch_errors_xml(result.get("Failed", []))
         return _xml_resp(200, "DeleteMessageBatchResponse",
                          f'<DeleteMessageBatchResult>{inner}</DeleteMessageBatchResult>')
+
+    if action == "ListDeadLetterSourceQueues":
+        members = "".join(f"<QueueUrl>{_esc(u)}</QueueUrl>" for u in result.get("queueUrls", []))
+        if "NextToken" in result:
+            members += f"<NextToken>{_esc(result['NextToken'])}</NextToken>"
+        return _xml_resp(200, "ListDeadLetterSourceQueuesResponse",
+                         f"<ListDeadLetterSourceQueuesResult>{members}</ListDeadLetterSourceQueuesResult>")
 
     if action == "ListQueueTags":
         tx = "".join(

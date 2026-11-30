@@ -9009,6 +9009,12 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     lock_err = _object_lock_header_error(bucket_name, headers)
     if lock_err:
         return lock_err
+    canned_acl = headers.get("x-amz-acl")
+    if canned_acl and canned_acl not in _CANNED_OBJECT_ACLS:
+        return _error("InvalidArgument", f"Invalid x-amz-acl value: {canned_acl}", 400)
+    grant_acl, err = _grant_headers_acl(headers, _bucket_owner_enforced(bucket))
+    if err:
+        return err
     if _bucket_owner_enforced(bucket) and (err := _acls_disabled_error(headers)):
         return err
     refused = _public_acl_refused(bucket_name, headers)
@@ -9061,6 +9067,8 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
         "checksum_algorithm": checksum_algorithm,
         "tags": tags,
         "lock_headers": {h: headers[h] for h in _OBJECT_LOCK_HEADERS if headers.get(h)},
+        "canned_acl": canned_acl,
+        "grant_acl": grant_acl,
         "created": now_iso(),
     }
 
@@ -9450,6 +9458,14 @@ def _complete_multipart_upload(
                 _persist_version_state(dest_name, key, _buckets[dest_name])
     else:
         _object_tags.pop((bucket_name, key, obj.get("version_id")), None)
+    if upload.get("canned_acl"):
+        _object_acl[(bucket_name, key, obj.get("version_id"))] = _canned_acl_policy_xml(
+            upload["canned_acl"], _canonical_owner_id()
+        )
+    elif upload.get("grant_acl"):
+        _object_acl[(bucket_name, key, obj.get("version_id"))] = upload["grant_acl"]
+    else:
+        _object_acl.pop((bucket_name, key, obj.get("version_id")), None)
 
     # Persist only after the versioning block: the .meta.json sidecar must
     # carry the version_id assigned above (#1058), and the tags.
@@ -9624,8 +9640,8 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
         for alg, value in (part.get("checksums") or {}).items():
             SubElement(p, f"Checksum{alg}").text = value
 
-    if is_truncated and sorted_parts:
-        SubElement(root, "NextPartNumberMarker").text = str(sorted_parts[max_parts - 1])
+    page = sorted_parts[:max_parts]
+    SubElement(root, "NextPartNumberMarker").text = str(page[-1] if page else 0)
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 

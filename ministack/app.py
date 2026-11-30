@@ -2726,10 +2726,59 @@ def _enforce_ses_v2(method: str, path: str, headers: dict, body: bytes, query_pa
     iam_action = extract_iam_action("ses", method, path, headers, body, query_params)
     if iam_action is None:
         return _authenticate_only("sesv2", headers, query_params, request_id)
+    if iam_action == "ses:SendEmail" and path.rstrip("/") == f"{_SES_V2_PREFIX}/outbound-emails":
+        return _enforce_ses_v2_send(headers, body, query_params, request_id)
     resource_arn = extract_resource_arn("ses", method, path, headers, body, query_params,
                                         extract_region(headers, query_params), get_account_id())
     return _enforce_data_plane("sesv2", iam_action, headers, query_params, request_id, resource_arn=resource_arn,
                                named_resource=resource_arn)
+
+
+def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request_id: str):
+    """SendEmail, as captured on AWS: a templated send is ses:SendTemplatedEmail; in the sandbox each To, Cc and
+    Bcc address is checked first, then the sender (FromEmailAddressIdentityArn, else the From address), then the
+    feedback forwarding address. The configuration set, template and reply-to addresses are not checked."""
+    from email.utils import parseaddr
+
+    from ministack.core.iam_evaluator import AuthError, enforce
+    from ministack.core.responses import get_account_id
+    from ministack.services import ses
+
+    data = _safe_json(body)
+    data = data if isinstance(data, dict) else {}
+    content = data.get("Content") if isinstance(data.get("Content"), dict) else {}
+    iam_action = "ses:SendTemplatedEmail" if content.get("Template") else "ses:SendEmail"
+    region = extract_region(headers, query_params)
+
+    def identity(value):
+        address = parseaddr(value)[1] if isinstance(value, str) else ""
+        return f"arn:aws:ses:{region}:{get_account_id()}:identity/{address or value}"
+
+    checks = []
+    if not ses._production_access_enabled():
+        destination = data.get("Destination") if isinstance(data.get("Destination"), dict) else {}
+        for field in ("ToAddresses", "CcAddresses", "BccAddresses"):
+            addresses = destination.get(field)
+            checks += [identity(a) for a in addresses if isinstance(a, str)] if isinstance(addresses, list) else []
+    sender_arn = data.get("FromEmailAddressIdentityArn")
+    if isinstance(sender_arn, str) and sender_arn:
+        checks.append(sender_arn)
+    elif isinstance(data.get("FromEmailAddress"), str):
+        checks.append(identity(data["FromEmailAddress"]))
+    feedback = data.get("FeedbackForwardingEmailAddress")
+    if isinstance(feedback, str) and feedback:
+        checks.append(identity(feedback))
+    access_key = extract_access_key_id(headers, query_params)
+    for resource_arn in checks or ["*"]:
+        denied = enforce(access_key, iam_action, "sesv2", region, resource_arn=resource_arn)
+        if isinstance(denied, AuthError):
+            return _credential_failure("sesv2", iam_action, request_id, denied, headers)
+        if denied:
+            message = (f"User '{denied.principal_arn}' is not authorized to perform '{iam_action}' "
+                       f"on resource '{resource_arn}'")
+            return 403, {"Content-Type": "application/json", "x-amzn-errortype": "AccessDeniedException"}, \
+                json.dumps({"message": message}).encode()
+    return None
 
 
 def _iceberg_json_failure(failure):
