@@ -4273,6 +4273,89 @@ def test_ssm_parameter_tag_actions_enforce_exact_resource_and_preserve_denied_ta
             ssm_svc._tags.pop_scoped(account, region, arn, None)
 
 
+def test_ses_v2_send_email_is_authorized_on_the_identities_it_names(monkeypatch):
+    """As captured on AWS (sandbox account): recipients, then the sender address or FromEmailAddressIdentityArn,
+    then the feedback address; a templated send is ses:SendTemplatedEmail; configuration set and template are
+    not checked. Out of the sandbox only the sender and feedback address are."""
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    from ministack import app as app_mod
+    from ministack.services import iam as iam_svc
+    from ministack.services import ses as ses_svc
+
+    monkeypatch.setattr(app_mod, "AUTH", True)
+    account, region = "123456789012", "us-east-1"
+    key, user = "AKIASESV2SENDCASE", "ses-v2-send-case"
+    arn = lambda name: f"arn:aws:ses:{region}:{account}:identity/{name}"  # noqa: E731
+    iam_svc._users.set_scoped(account, None, user, {"UserName": user, "AttachedPolicies": []})
+    iam_svc._access_keys.set_scoped(account, None, key, {
+        "AccessKeyId": key, "SecretAccessKey": "test-secret", "Status": "Active", "UserName": user,
+    })
+
+    def allow(resources, actions=("ses:SendEmail", "ses:SendTemplatedEmail")):
+        iam_svc._user_inline_policies.set_scoped(account, None, user, {"send": {
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Action": list(actions), "Resource": resources}]}})
+
+    def send(**extra):
+        payload = {"FromEmailAddress": "Sender <a@example.com>", "Destination": {"ToAddresses": ["b@example.com"]},
+                   "Content": {"Simple": {"Subject": {"Data": "s"}, "Body": {"Text": {"Data": "t"}}}}, **extra}
+        body = json.dumps(payload).encode()
+        sent = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send_(message):
+            sent.append(message)
+
+        url = f"https://email.{region}.amazonaws.com/v2/email/outbound-emails"
+        request = AWSRequest(method="POST", url=url, data=body, headers={"content-type": "application/json"})
+        SigV4Auth(Credentials(key, "test-secret"), "ses", region).add_auth(request)
+        scope = {"type": "http", "method": "POST", "path": "/v2/email/outbound-emails", "query_string": b"",
+                 "headers": [(b"host", f"email.{region}.amazonaws.com".encode())] + [
+                     (name.lower().encode(), value.encode()) for name, value in request.headers.items()]}
+        asyncio.run(app_mod.app(scope, receive, send_))
+        status = sent[0]["status"]
+        return status, json.loads(sent[1]["body"]).get("message") if status == 403 else None
+
+    def denial(action, resource):
+        return 403, (f"User 'arn:aws:iam::{account}:user/{user}' is not authorized to perform '{action}' "
+                     f"on resource '{resource}'")
+
+    template = {"Template": {"TemplateName": "t", "TemplateData": "{}"}}
+    try:
+        ses_svc._account_details.set_scoped(account, region, "account", {"ProductionAccessEnabled": False})
+        allow([arn("a@example.com")])
+        assert send() == denial("ses:SendEmail", arn("b@example.com"))
+        assert send(Content=template) == denial("ses:SendTemplatedEmail", arn("b@example.com"))
+        allow([arn("b@example.com"), arn("example.com")])
+        assert send() == denial("ses:SendEmail", arn("a@example.com"))
+        assert send(Destination={"ToAddresses": ["b@example.com"], "CcAddresses": ["c@other.example"]}) == (
+            denial("ses:SendEmail", arn("c@other.example")))
+        assert send(FromEmailAddressIdentityArn=arn("example.com"))[0] != 403
+        allow([arn("b@example.com"), arn("a@example.com")])
+        assert send(ConfigurationSetName="cs")[0] != 403
+        assert send(Content=template)[0] != 403
+        assert send(ReplyToAddresses=["e@example.com"])[0] != 403
+        assert send(FeedbackForwardingEmailAddress="d@example.com") == denial("ses:SendEmail", arn("d@example.com"))
+        allow([arn("b@example.com"), arn("a@example.com")], actions=("ses:SendEmail",))
+        assert send(Content=template) == denial("ses:SendTemplatedEmail", arn("b@example.com"))
+
+        ses_svc._account_details.set_scoped(account, region, "account", {"ProductionAccessEnabled": True})
+        allow([arn("a@example.com")])
+        assert send()[0] != 403
+        allow([arn("example.com")])
+        assert send() == denial("ses:SendEmail", arn("a@example.com"))
+    finally:
+        ses_svc._account_details.pop_scoped(account, region, "account", None)
+        iam_svc._user_inline_policies.pop_scoped(account, None, user, None)
+        iam_svc._access_keys.pop_scoped(account, None, key, None)
+        iam_svc._users.pop_scoped(account, None, user, None)
+
+
 def test_ssm_parameter_tag_authorization_is_scoped_to_request_account_and_region(monkeypatch):
     from botocore.auth import SigV4Auth
     from botocore.awsrequest import AWSRequest
