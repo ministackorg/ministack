@@ -1540,6 +1540,26 @@ def test_lambda_esm_no_scaling_config_omits_field(lam, sqs):
 
     lam.delete_event_source_mapping(UUID=resp["UUID"])
 
+def test_lambda_sqs_esm_refused_when_visibility_timeout_is_below_function_timeout(lam, sqs):
+    """AWS (Lambda SQS docs, real-AWS check in aws-emulator-evaluation-suite): the queue visibility timeout
+    must be at least the function timeout."""
+    name = f"esm-vis-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(e, c):\n    return {}\n")}, Timeout=5)
+    url = sqs.create_queue(QueueName=name, Attributes={"VisibilityTimeout": "2"})["QueueUrl"]
+    arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            lam.create_event_source_mapping(EventSourceArn=arn, FunctionName=name, BatchSize=1)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Queue visibility timeout: 2 seconds is less than Function timeout: 5 seconds")
+        assert lam.list_event_source_mappings(FunctionName=name)["EventSourceMappings"] == []
+    finally:
+        lam.delete_function(FunctionName=name)
+        sqs.delete_queue(QueueUrl=url)
+
+
 def test_lambda_esm_batch_size_out_of_range_rejected(lam, sqs):
     """As captured on AWS: BatchSize outside 1 to 10000 is refused on create and update, and the mapping keeps
     its value; an SQS mapping over 10 records needs a batching window."""
@@ -1813,6 +1833,7 @@ def test_lambda_esm_sqs_report_batch_item_failures(lam, sqs):
         Role=_LAMBDA_ROLE,
         Handler="index.handler",
         Code={"ZipFile": _make_zip(code)},
+        Timeout=1,
     )
 
     # DLQ + main queue with maxReceiveCount=1

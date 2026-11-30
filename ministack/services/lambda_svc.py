@@ -7721,6 +7721,29 @@ def _validate_esm_batch_size(data: dict):
     )
 
 
+def _sqs_visibility_error(source_arn, func_name, qualifier):
+    """Lambda refuses an SQS mapping whose queue visibility timeout is below the function timeout."""
+    from ministack.services import sqs as _sqs
+    try:
+        spec = parse_arn(source_arn or "")
+    except ArnParseError:
+        return None
+    queue_name = _sqs_queue_name_from_arn_spec(spec)
+    if not queue_name or spec.account_id != get_account_id() or spec.region != get_region():
+        return None
+    queue = _sqs._queues.get(_sqs._queue_url(queue_name))
+    _rec, cfg = _get_func_record_for_qualifier(func_name, qualifier)
+    if not queue or not cfg:
+        return None
+    visibility = int(queue["attributes"].get("VisibilityTimeout", "30"))
+    timeout = int(cfg.get("Timeout", 3))
+    if visibility >= timeout:
+        return None
+    return error_response_json(
+        "InvalidParameterValueException",
+        f"Queue visibility timeout: {visibility} seconds is less than Function timeout: {timeout} seconds", 400)
+
+
 def _create_esm(data: dict):
     err = _validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
     if err:
@@ -7751,6 +7774,10 @@ def _create_esm(data: dict):
             return err
 
     is_sqs = event_source_spec.service == "sqs"
+    if is_sqs:
+        err = _sqs_visibility_error(event_source_arn, func_name, qualifier)
+        if err:
+            return err
     for other in _esms.values():
         if other["EventSourceArn"] == event_source_arn and other["FunctionName"] == func_name:
             message = (
@@ -7859,7 +7886,8 @@ def _update_esm(esm_id: str, data: dict):
             f"Event source mapping not found: {esm_id}",
             404,
         )
-    err = _validate_scaling_config(data, esm.get("EventSourceArn", ""))
+    err = (_validate_scaling_config(data, esm.get("EventSourceArn", ""))
+           or _sqs_visibility_error(esm.get("EventSourceArn"), esm["FunctionName"], esm.get("Qualifier")))
     if err:
         return err
     for key in (
@@ -8212,10 +8240,11 @@ def _fill_sqs_esm_batch(_sqs, queue_url, batch, batch_size):
     batch = list(batch)
     while len(batch) < batch_size and _sqs_batch_bytes(batch) < _ESM_PAYLOAD_LIMIT:
         got = _sqs._receive_messages_for_esm(queue_url, min(10, batch_size - len(batch)))
-        if not got:
-            break
         fresh = {m["id"] for m in got}
+        held = {m["id"] for m in batch}
         batch = [m for m in batch if m["id"] not in fresh] + got
+        if not fresh - held:
+            break
     return batch
 
 
