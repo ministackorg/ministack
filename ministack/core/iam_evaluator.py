@@ -234,6 +234,8 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
         # role conditions its S3 grant on this key, so leaving it unresolved
         # denied every `cdk deploy` under AUTH=true.
         return _account_from_arn(ctx.resource_arn) or ctx.principal_account
+    if k == "aws:principalisawsservice" and ctx.principal_type == "Service":
+        return "true"
     if k in ctx.principal_keys:
         return ctx.principal_keys[k]
     if k in ctx.service_context:
@@ -633,12 +635,30 @@ _request_caller_arn: contextvars.ContextVar[str] = contextvars.ContextVar(
     "ministack_request_caller_arn", default="")
 
 
+_request_policy_keys: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "ministack_request_policy_keys", default=None)
+
+
 def pin_request_caller(headers: dict, query_params: dict | None = None) -> None:
     """Remember the caller's principal ARN for this request's policy checks."""
     from ministack.app import AUTH
     if not AUTH:
         return
     _request_caller_arn.set(request_caller_arn(headers, query_params))
+
+
+def request_policy_context(action: str, resource_arn: str) -> EvalContext:
+    """The request's caller and condition keys, for a service's own check of a resource policy."""
+    from ministack.core.responses import get_account_id, get_region
+
+    pinned = _request_policy_keys.get()
+    if pinned is not None and pinned[0] == caller_arn():
+        arn, principal_type, account, principal_keys, context = pinned
+        return EvalContext(principal_arn=arn, principal_type=principal_type, principal_account=account,
+                           action=action, resource_arn=resource_arn, region=get_region(),
+                           service_context=dict(context), principal_keys=principal_keys)
+    return EvalContext(principal_arn=caller_arn(), principal_type="Root", principal_account=get_account_id(),
+                       action=action, resource_arn=resource_arn, region=get_region())
 
 
 def pin_request_origin(source_ip: str, secure_transport: bool) -> None:
@@ -1704,6 +1724,7 @@ def enforce(access_key_id: str, iam_action: str, service: str,
     context = {key.lower(): value for key, value in (service_context or {}).items()}
     # A request that names no tags has no aws:TagKeys.
     context.setdefault("aws:tagkeys", None)
+    _request_policy_keys.set((principal.arn, principal.type, principal.account, principal.keys, context))
 
     # Root principal: no identity policy limits it, but an explicit Deny in a bucket policy does,
     # except on the bucket policy itself for the bucket owner's root (captured on AWS).
@@ -1783,6 +1804,8 @@ def enforce(access_key_id: str, iam_action: str, service: str,
         found = None  # Only item calls reach another account's table by its ARN.
     if found is not None and service == "s3" and "MultiRegionAccessPoint" in iam_action:
         found = None  # The MRAP policy governs data requests, not S3 Control's MRAP calls.
+    if found is not None and service == "sns" and context.get("ministack:subscriptionowner") == principal.account:
+        found = None  # The subscription's owner needs only its identity policy, even on another account's topic.
     if found is None and service == "s3" and context.get("ministack:s3foreignstep") == "bucket":
         # The owner's bucket policy, for a PutObject through the owner's access point.
         from ministack.services.s3 import bucket_policy_for_owner

@@ -377,13 +377,13 @@ def _apply_current_promotion(secret, new_vid):
         _schedule_rotation(secret)
 
 
-def _publish_new_version(secret, secret_string=None, secret_binary=None):
+def _publish_new_version(secret, secret_string=None, secret_binary=None, version_id=None):
     """Add a new version to *secret* and promote it to AWSCURRENT.
 
     Shared by ``UpdateSecret`` and the in-process seam so stage promotion and
     replica sync cannot drift between the two paths. Returns the version id.
     """
-    vid = new_uuid()
+    vid = version_id or new_uuid()
     now = int(time.time())
     secret["Versions"][vid] = {
         "SecretString": secret_string,
@@ -685,13 +685,14 @@ def _kms_value_error(kms_key_id, operation):
 
 def _store_new_secret(name, secret_string=None, secret_binary=None, description="",
                       tags=None, kms_key_id=None, rotation_lambda_arn=None,
-                      rotation_rules=None):
+                      rotation_rules=None, version_id=None):
     """Store a brand-new secret; the caller must have checked *name* is free.
 
-    Returns ``(arn, version_id)`` of the created secret.
+    Returns ``(arn, version_id)`` of the created secret; without a value there is no version (None).
     """
     arn = f"arn:aws:secretsmanager:{get_region()}:{get_account_id()}:secret:{name}-{new_uuid()[:6]}"
-    vid = new_uuid()
+    has_value = secret_string is not None or secret_binary is not None
+    vid = (version_id or new_uuid()) if has_value else None
     now = int(time.time())
 
     _secrets[name] = {
@@ -708,27 +709,53 @@ def _store_new_secret(name, secret_string=None, secret_binary=None, description=
         "RotationRules": rotation_rules,
         "KmsKeyId": kms_key_id,
         "ReplicationStatus": [],
-        "Versions": {
-            vid: {
-                "SecretString": secret_string,
-                "SecretBinary": secret_binary,
-                "CreatedDate": now,
-                "Stages": ["AWSCURRENT"],
-            }
-        },
+        "Versions": {vid: {
+            "SecretString": secret_string,
+            "SecretBinary": secret_binary,
+            "CreatedDate": now,
+            "Stages": ["AWSCURRENT"],
+        }} if has_value else {},
+        "CreateRequestToken": version_id,
     }
     return arn, vid
+
+
+def _token_in_use(secret, token, data):
+    """The refusal for a ClientRequestToken that already names a version of *secret* with other values, else None."""
+    version = secret["Versions"].get(token)
+    if version is None or (version.get("SecretString"), version.get("SecretBinary")) == (
+            data.get("SecretString"), data.get("SecretBinary")):
+        return None
+    return error_response_json(
+        "ResourceExistsException",
+        f"You can't use ClientRequestToken {token} because that value is already in use "
+        f"for a version of secret {secret['ARN']}.", 400,
+    )
 
 
 def _create_secret(data):
     name = data.get("Name")
     if not name:
         return error_response_json("InvalidParameterException", "Name is required.", 400)
+    token = data.get("ClientRequestToken")
     if name in _secrets:
-        return error_response_json(
-            "ResourceExistsException",
-            f"The operation failed because the secret {name} already exists.", 400,
-        )
+        existing = _secrets[name]
+        if not token or existing.get("DeletedDate") or (
+                token not in existing["Versions"] and token != existing.get("CreateRequestToken")):
+            return error_response_json(
+                "ResourceExistsException",
+                f"The operation failed because the secret {name} already exists.", 400,
+            )
+        refused = _token_in_use(existing, token, data)
+        if refused:
+            return refused
+        if token not in existing["Versions"] and (
+                data.get("SecretString") is not None or data.get("SecretBinary") is not None):
+            _publish_new_version(existing, data.get("SecretString"), data.get("SecretBinary"), version_id=token)
+        result = {"ARN": existing["ARN"], "Name": name}
+        if token in existing["Versions"]:
+            result["VersionId"] = token
+        return json_response(result)
     kms_error = _kms_value_error(data.get("KmsKeyId"), "create")
     if kms_error:
         return kms_error
@@ -742,8 +769,11 @@ def _create_secret(data):
         kms_key_id=data.get("KmsKeyId"),
         rotation_lambda_arn=data.get("RotationLambdaARN"),
         rotation_rules=data.get("RotationRules"),
+        version_id=token,
     )
-    result = {"ARN": arn, "Name": name, "VersionId": vid}
+    result = {"ARN": arn, "Name": name}
+    if vid:
+        result["VersionId"] = vid
     if data.get("AddReplicaRegions"):
         replicated = _replicate_secret_to_regions({
             "SecretId": arn,
@@ -1133,7 +1163,13 @@ def _put_secret_value(data):
     if kms_error:
         return kms_error
 
-    vid = data.get("ClientRequestToken", new_uuid())
+    vid = data.get("ClientRequestToken") or new_uuid()
+    if vid in secret["Versions"]:
+        refused = _token_in_use(secret, vid, data)
+        if refused:
+            return refused
+        return json_response({"ARN": secret["ARN"], "Name": secret["Name"], "VersionId": vid,
+                              "VersionStages": list(secret["Versions"][vid]["Stages"])})
     stages = data.get("VersionStages", ["AWSCURRENT"])
     now = int(time.time())
 

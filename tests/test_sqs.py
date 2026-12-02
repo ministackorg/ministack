@@ -3292,3 +3292,30 @@ def test_sqs_missing_queue_message_per_protocol():
     assert status == 400 and json.loads(body)["message"] == "The specified queue does not exist."
     status, body = _sqs_query_raw({"Action": "SendMessage", "QueueUrl": url, "MessageBody": "x"})
     assert status == 400 and "<Message>The specified queue does not exist for this wsdl version.</Message>" in body
+
+
+@pytest.mark.auth_contract
+def test_sqs_queue_policy_sees_the_role_arn_of_a_session(auth_enabled):
+    """aws:PrincipalArn of a role session is the role ARN in the queue policy, here and across accounts (AWS capture, #2838)."""
+    from test_sns import _auth_call, _auth_client, _role_sessions
+
+    suffix = uuid.uuid4().hex[:8]
+    roles, sessions = _role_sessions(suffix, ["sqs:SendMessage"])
+
+    def queue(owner, name, statement):
+        client = _auth_client("sqs", owner)
+        url = client.create_queue(QueueName=f"{name}-{suffix}")["QueueUrl"]
+        arn = f"arn:aws:sqs:us-east-1:{owner}:{name}-{suffix}"
+        client.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps({"Version": "2012-10-17", "Statement": [
+            dict(statement, Principal="*", Action="sqs:SendMessage", Resource=arn)]})})
+        return url
+
+    refused = "AccessDenied" if auth_enabled else "OK"
+    here = queue("000000000000", "role-deny", {"Effect": "Deny",
+                                               "Condition": {"ArnNotEquals": {"aws:PrincipalArn": roles["app"]}}})
+    there = queue("444455556666", "role-allow", {"Effect": "Allow",
+                                                 "Condition": {"ArnEquals": {"aws:PrincipalArn": roles["app"]}}})
+    for url in (here, there):
+        assert _auth_call(_auth_client("sqs", *sessions["app"]).send_message, QueueUrl=url, MessageBody="x") == "OK"
+        assert _auth_call(_auth_client("sqs", *sessions["other"]).send_message, QueueUrl=url,
+                          MessageBody="x") == refused

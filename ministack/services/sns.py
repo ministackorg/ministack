@@ -97,21 +97,10 @@ def _enforce_topic_policy(topic: dict, iam_action: str):
     from ministack.app import AUTH
     if not AUTH:
         return None
-    from ministack.core.iam_evaluator import (
-        EvalContext,
-        caller_arn,
-        resource_policy_allows,
-    )
+    from ministack.core.iam_evaluator import request_policy_context, resource_policy_allows
 
     topic_arn = topic.get("arn", "")
-    ctx = EvalContext(
-        principal_arn=caller_arn(),
-        principal_type="Root",
-        principal_account=get_account_id(),
-        action=iam_action,
-        resource_arn=topic_arn or "*",
-        region=get_region(),
-    )
+    ctx = request_policy_context(iam_action, topic_arn or "*")
     if resource_policy_allows(topic.get("attributes", {}).get("Policy") or "", ctx,
                               _topic_owner(topic) == get_account_id()):
         return None
@@ -126,6 +115,15 @@ def topic_policy_for_arn(topic_arn: str) -> tuple[str, str] | None:
     if topic is None:
         return None
     return topic.get("attributes", {}).get("Policy") or "", _topic_owner(topic)
+
+
+def subscription_owner(sub_arn) -> str | None:
+    """The account that owns a subscription, for the identity check."""
+    if not isinstance(sub_arn, str) or sub_arn.count(":") < 6:
+        return None
+    topic = _topic_by_arn_any_scope(_normalize_arn(sub_arn.rsplit(":", 1)[0]))
+    sub = next((s for s in (topic or {}).get("subscriptions", []) if s["arn"] == sub_arn), None)
+    return sub.get("owner") if sub else None
 
 
 def _get_topic(topic_arn: str, action: str | None = None):
@@ -386,6 +384,9 @@ def _create_topic(params):
         explicit_attrs["FifoTopic"] = "true"
 
     is_fifo = explicit_attrs.get("FifoTopic") == "true"
+    if "Policy" in explicit_attrs and _duplicate_sid(explicit_attrs["Policy"]):
+        return _error("InvalidParameter",
+                      "Invalid parameter: Attributes Reason: Every policy statement must have a unique ID", 400)
 
     # Default ContentBasedDeduplication to "false" for FIFO topics
     if is_fifo and "ContentBasedDeduplication" not in explicit_attrs:
@@ -506,9 +507,41 @@ def _set_topic_attributes(params):
         return err
     attr_name = _p(params, "AttributeName")
     attr_val = _p(params, "AttributeValue")
+    if attr_name == "Policy" and (bad := _topic_policy_error(attr_val)):
+        return bad
     if attr_name:
         topic["attributes"][attr_name] = attr_val
     return _xml(200, "SetTopicAttributesResponse", "")
+
+
+_SUBSCRIPTION_ACTIONS = frozenset({"sns:getsubscriptionattributes", "sns:setsubscriptionattributes",
+                                   "sns:unsubscribe"})
+
+
+def _policy_statements(policy) -> list:
+    try:
+        statements = json.loads(policy or "{}").get("Statement", [])
+    except (ValueError, AttributeError):
+        return []
+    return [s for s in (statements if isinstance(statements, list) else [statements]) if isinstance(s, dict)]
+
+
+def _duplicate_sid(policy) -> bool:
+    sids = [s.get("Sid", "") for s in _policy_statements(policy)]
+    return len(set(sids)) < len(sids)
+
+
+def _topic_policy_error(policy):
+    """The InvalidParameter a topic policy draws, or None."""
+    statements = _policy_statements(policy)
+    if _duplicate_sid(policy):
+        return _error("InvalidParameter", "Invalid parameter: Every policy statement must have a unique ID", 400)
+    for stmt in statements:
+        actions = stmt.get("Action", [])
+        if any(isinstance(a, str) and a.lower() in _SUBSCRIPTION_ACTIONS
+               for a in ([actions] if isinstance(actions, str) else actions)):
+            return _error("InvalidParameter", "Invalid parameter: Policy statement action out of service scope!", 400)
+    return None
 
 
 def _member_list(params, key: str) -> list:
