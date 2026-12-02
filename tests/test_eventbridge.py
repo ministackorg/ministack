@@ -6944,3 +6944,43 @@ def test_eventbridge_put_events_refuses_entries_once_the_bus_key_is_disabled(mon
         "ErrorCode": "KMSEncryptionException", "ErrorMessage": f"{arn} is disabled."}
     disabled_for["s"] = None
     assert _eb._bus_key_entry_error("kms-bus") is None
+
+
+@pytest.mark.parametrize("answers, retries, calls, dlq", [
+    ([(400, "no")], 2, 1, ("INVALID_PARAMETER", "ApiDestination returned HTTP status 400 with payload: no", None)),
+    ([(302, "moved")], 2, 1, ("SDK_CLIENT_ERROR", "ApiDestination returned HTTP status 302 with payload: moved", None)),
+    ([(401, "no")], 2, 1, ("SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because "
+                           "the credentials included for the connection are not authorized for the API destination.",
+                           None)),
+    ([(500, "no")], 0, 1, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                           {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "0"})),
+    ([(500, "no")] * 3, 2, 3, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                               {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "2"})),
+    ([TimeoutError()] * 2, 1, 2, ("UNKNOWN", "Unable to invoke ApiDestination endpoint: Timeout calling endpoint "
+                                  "for API Destination: socket closed.",
+                                  {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "1"})),
+    ([(503, "busy"), (503, "busy"), (200, "ok")], 5, 3, None),
+])
+def test_eventbridge_api_destination_retries_then_dead_letter_queue(monkeypatch, answers, retries, calls, dlq):
+    """AWS capture: retryable failures are retried within the RetryPolicy, then go to the target's DLQ with the
+    retry attributes; a 400 goes there at once."""
+    from ministack.services import eventbridge as _eb
+
+    pending, sent = list(answers), []
+
+    def send(request, auth_headers):
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(_eb, "_api_destination_send_sync", send)
+    monkeypatch.setattr(_eb, "_connection_auth_headers", lambda *a, **k: {})
+    monkeypatch.setattr(_eb, "_API_DEST_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(_eb, "_send_to_target_dlq", lambda target, event, rule, failure, retry=None:
+                        sent.append((failure.code, failure.message, retry)))
+    target = {"Arn": "arn", "RetryPolicy": {"MaximumRetryAttempts": retries}}
+    _eb._deliver_to_api_destination("d", {}, {"AuthorizationType": "API_KEY"}, None, target, {}, "{}")
+
+    assert len(answers) - len(pending) == calls
+    assert sent == ([dlq] if dlq else [])
