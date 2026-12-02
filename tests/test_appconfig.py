@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+import uuid
 
 import boto3
 import pytest
@@ -2747,13 +2748,14 @@ def test_cross_account_secret_that_cannot_be_read_is_not_found(secret_target, ac
 def test_version_left_by_a_valueless_create_is_not_found_before_the_key_check(secret_target, kms_client):
     """r8 NOVAL.create / NOVAL.list-versions (AWS makes no version for a secret
     created without a value) with r3 O1, O9 (a missing version is reported before
-    the key check). MiniStack's Secrets Manager returns a VersionId for it."""
+    the key check). The create's token names no version."""
     t = secret_target
     key = kms_client.create_key(Description=t.name)["KeyMetadata"]["Arn"]
-    s = t.secret("late-value", KmsKeyId=key)
+    token = str(uuid.uuid4())
+    s = t.secret("late-value", KmsKeyId=key, ClientRequestToken=token)
     t.sm.put_secret_value(SecretId=s["arn"], SecretString="{}")
     env, profile = t.env(), t.profile(s["arn"])
-    assert t.deploy_error(env, profile, s["v1"]) == (
+    assert t.deploy_error(env, profile, token) == (
         404, "ResourceNotFoundException", f"Secret {s['arn']} not found")
 
 

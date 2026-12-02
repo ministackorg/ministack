@@ -2492,3 +2492,177 @@ def test_sns_tag_and_subscription_actions_check_the_topic_contract(auth_enabled)
                 403, "AuthorizationError",
                 f"User: arn:aws:iam::000000000000:user/{name} is not authorized to perform: SNS:{action} on resource: "
                 f"{topic} because no identity-based policy allows the SNS:{action} action")
+
+
+def _auth_client(svc, key="test", secret="test", token=None):
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                        aws_secret_access_key=secret, aws_session_token=token)
+
+
+def _auth_call(fn, **kwargs):
+    try:
+        fn(**kwargs)
+        return "OK"
+    except ClientError as exc:
+        return exc.response["Error"]["Code"]
+
+
+def _role_sessions(suffix, actions):
+    """Two role sessions at path /my/path/ with the same identity policy (app, other)."""
+    iam = _auth_client("iam")
+    user = f"assumer-{suffix}"
+    iam.create_user(UserName=user)
+    iam.put_user_policy(UserName=user, PolicyName="p", PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "sts:AssumeRole", "Resource": "*"}]}))
+    key = iam.create_access_key(UserName=user)["AccessKey"]
+    sts = _auth_client("sts", key["AccessKeyId"], key["SecretAccessKey"])
+    roles, sessions = {}, {}
+    for tag in ("app", "other"):
+        name = f"{tag}-{suffix}"
+        roles[tag] = iam.create_role(RoleName=name, Path="/my/path/", AssumeRolePolicyDocument=json.dumps(
+            {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole",
+                                                     "Principal": {"AWS": f"arn:aws:iam::000000000000:user/{user}"}}]}))["Role"]["Arn"]
+        iam.put_role_policy(RoleName=name, PolicyName="p", PolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": actions, "Resource": "*"}]}))
+        creds = sts.assume_role(RoleArn=roles[tag], RoleSessionName="my-session")["Credentials"]
+        sessions[tag] = (creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"])
+    return roles, sessions
+
+
+@pytest.mark.auth_contract
+def test_sns_delivery_to_sqs_is_made_by_an_aws_service(auth_enabled):
+    """aws:PrincipalIsAWSService is true for SNS's delivery and false for an IAM user (AWS capture, #2837)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    sns, sqs, iam = _auth_client("sns"), _auth_client("sqs"), _auth_client("iam")
+    topic = sns.create_topic(Name=f"svc-topic-{suffix}")["TopicArn"]
+    iam.create_user(UserName=f"svc-user-{suffix}")
+    iam.put_user_policy(UserName=f"svc-user-{suffix}", PolicyName="p", PolicyDocument=json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["sns:Publish", "sqs:SendMessage"],
+                                                 "Resource": "*"}]}))
+    key = iam.create_access_key(UserName=f"svc-user-{suffix}")["AccessKey"]
+    cases = [  # (Deny condition, delivered under AUTH=true, direct SendMessage under AUTH=true)
+        ({"Bool": {"aws:PrincipalIsAWSService": "false"}}, True, "AccessDenied"),
+        ({"BoolIfExists": {"aws:PrincipalIsAWSService": "false"}}, True, "AccessDenied"),
+        ({"Bool": {"aws:PrincipalIsAWSService": "true"}}, False, "OK"),
+    ]
+    urls = []
+    for i, (condition, _delivered, _direct) in enumerate(cases):
+        name = f"svc-q{i}-{suffix}"
+        url = sqs.create_queue(QueueName=name)["QueueUrl"]
+        arn = f"arn:aws:sqs:us-east-1:000000000000:{name}"
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Principal": {"Service": "sns.amazonaws.com"}, "Action": "sqs:SendMessage",
+             "Resource": arn, "Condition": {"ArnEquals": {"aws:SourceArn": topic}}},
+            {"Effect": "Deny", "Principal": "*", "Action": "sqs:SendMessage", "Resource": arn, "Condition": condition}]})})
+        sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=arn, Attributes={"RawMessageDelivery": "true"})
+        urls.append(url)
+    _auth_client("sns", key["AccessKeyId"], key["SecretAccessKey"]).publish(TopicArn=topic, Message="m")
+    sender = _auth_client("sqs", key["AccessKeyId"], key["SecretAccessKey"])
+    for url, (condition, delivered, direct) in zip(urls, cases):
+        got = bool(sqs.receive_message(QueueUrl=url, WaitTimeSeconds=2).get("Messages"))
+        assert got == (delivered if auth_enabled else True), condition
+        assert _auth_call(sender.send_message, QueueUrl=url, MessageBody="d") == (direct if auth_enabled else "OK")
+
+
+@pytest.mark.auth_contract
+def test_sns_topic_policy_sees_the_request_condition_keys(auth_enabled):
+    """aws:PrincipalArn of a role session, sns:Protocol and sns:Endpoint reach the topic policy (AWS capture, #2838)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    sns, sqs = _auth_client("sns"), _auth_client("sqs")
+    roles, sessions = _role_sessions(suffix, ["sns:Publish", "sns:Subscribe"])
+
+    def topic(name, action, condition):
+        arn = sns.create_topic(Name=f"{name}-{suffix}")["TopicArn"]
+        sns.set_topic_attributes(TopicArn=arn, AttributeName="Policy", AttributeValue=json.dumps(
+            {"Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": "*", "Action": action,
+                                                     "Resource": arn, "Condition": condition}]}))
+        return arn
+
+    sqs.create_queue(QueueName=f"keys-mine-{suffix}")
+    sqs.create_queue(QueueName=f"keys-yours-{suffix}")
+    mine = f"arn:aws:sqs:us-east-1:000000000000:keys-mine-{suffix}"
+    yours = f"arn:aws:sqs:us-east-1:000000000000:keys-yours-{suffix}"
+    refused = "AuthorizationError" if auth_enabled else "OK"
+    published = topic("keys-publish", "sns:Publish", {"ArnNotEquals": {"aws:PrincipalArn": roles["app"]}})
+    assert _auth_call(_auth_client("sns", *sessions["app"]).publish, TopicArn=published, Message="x") == "OK"
+    assert _auth_call(_auth_client("sns", *sessions["other"]).publish, TopicArn=published, Message="x") == refused
+    app = _auth_client("sns", *sessions["app"])
+    protocol = topic("keys-protocol", "sns:Subscribe", {"StringNotEquals": {"sns:Protocol": "sqs"}})
+    assert _auth_call(app.subscribe, TopicArn=protocol, Protocol="sqs", Endpoint=mine) == "OK"
+    assert _auth_call(app.subscribe, TopicArn=protocol, Protocol="https", Endpoint="https://example.com/h") == refused
+    endpoint = topic("keys-endpoint", "sns:Subscribe",
+                     {"ArnNotLike": {"sns:Endpoint": "arn:aws:sqs:us-east-1:000000000000:keys-mine-*"}})
+    assert _auth_call(app.subscribe, TopicArn=endpoint, Protocol="sqs", Endpoint=mine) == "OK"
+    assert _auth_call(app.subscribe, TopicArn=endpoint, Protocol="sqs", Endpoint=yours) == refused
+
+
+@pytest.mark.auth_contract
+def test_sns_subscription_owner_in_another_account_needs_only_its_identity_policy(auth_enabled):
+    """The owner of a subscription to another account's topic manages it by identity policy alone (AWS capture, #2839)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    other = "444455556666"
+    sns_a, iam_b = _auth_client("sns"), _auth_client("iam", other)
+    topic = sns_a.create_topic(Name=f"owner-topic-{suffix}")["TopicArn"]
+    owner = iam_b.create_user(UserName=f"owner-{suffix}")["User"]["Arn"]
+    iam_b.put_user_policy(UserName=f"owner-{suffix}", PolicyName="p", PolicyDocument=json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Resource": [topic, f"{topic}:*"], "Action": [
+            "sns:Subscribe", "sns:GetSubscriptionAttributes", "sns:SetSubscriptionAttributes", "sns:Unsubscribe",
+            "sns:ListSubscriptionsByTopic"]}]}))
+    key = iam_b.create_access_key(UserName=f"owner-{suffix}")["AccessKey"]
+    iam_b.create_user(UserName=f"none-{suffix}")
+    none_key = iam_b.create_access_key(UserName=f"none-{suffix}")["AccessKey"]
+    sns_a.set_topic_attributes(TopicArn=topic, AttributeName="Policy", AttributeValue=json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": owner},
+                                                 "Action": "sns:Subscribe", "Resource": topic}]}))
+    _auth_client("sqs", other).create_queue(QueueName=f"owner-q-{suffix}")
+    sns = _auth_client("sns", key["AccessKeyId"], key["SecretAccessKey"])
+    nobody = _auth_client("sns", none_key["AccessKeyId"], none_key["SecretAccessKey"])
+    sub = sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=f"arn:aws:sqs:us-east-1:{other}:owner-q-{suffix}",
+                        ReturnSubscriptionArn=True)["SubscriptionArn"]
+    refused = "AuthorizationError" if auth_enabled else "OK"
+    assert _auth_call(sns.get_subscription_attributes, SubscriptionArn=sub) == "OK"
+    assert _auth_call(sns.set_subscription_attributes, SubscriptionArn=sub, AttributeName="RawMessageDelivery",
+                      AttributeValue="true") == "OK"
+    assert _auth_call(sns.list_subscriptions_by_topic, TopicArn=topic) == refused
+    assert _auth_call(nobody.get_subscription_attributes, SubscriptionArn=sub) == refused
+    if auth_enabled:
+        assert _auth_call(nobody.unsubscribe, SubscriptionArn=sub) == refused
+    assert _auth_call(sns.unsubscribe, SubscriptionArn=sub) == "OK"
+    assert sns_a.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"] == []
+
+
+
+def test_sns_topic_policy_cannot_name_subscription_actions(sns):
+    """SetTopicAttributes refuses a policy naming an action on subscriptions (AWS capture, #2839)."""
+    topic = sns.create_topic(Name=f"scope-{_uuid_mod.uuid4().hex[:8]}")["TopicArn"]
+    for action in ("sns:GetSubscriptionAttributes", "sns:SetSubscriptionAttributes", "sns:Unsubscribe"):
+        with pytest.raises(ClientError) as exc:
+            sns.set_topic_attributes(TopicArn=topic, AttributeName="Policy", AttributeValue=json.dumps(
+                {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"},
+                                                         "Action": action, "Resource": topic}]}))
+        error = exc.value.response
+        assert (error["ResponseMetadata"]["HTTPStatusCode"], error["Error"]["Code"], error["Error"]["Message"]) == (
+            400, "InvalidParameter", "Invalid parameter: Policy statement action out of service scope!")
+
+
+def test_sns_topic_policy_statement_ids_must_be_unique(sns):
+    """A missing Sid counts as '' and Sids compare case-sensitively (AWS capture)."""
+    topic = sns.create_topic(Name=f"sid-{_uuid_mod.uuid4().hex[:8]}")["TopicArn"]
+
+    def policy(*sids):
+        return json.dumps({"Version": "2012-10-17", "Statement": [
+            dict({"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "SNS:Publish", "Resource": topic},
+                 **({} if sid is None else {"Sid": sid})) for sid in sids]})
+
+    for sids in ((None,), ("A", None), ("A", "a"), ("A", "B")):
+        sns.set_topic_attributes(TopicArn=topic, AttributeName="Policy", AttributeValue=policy(*sids))
+    for sids in ((None, None), ("A", "A"), ("", ""), ("", None)):
+        with pytest.raises(ClientError) as exc:
+            sns.set_topic_attributes(TopicArn=topic, AttributeName="Policy", AttributeValue=policy(*sids))
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+            "InvalidParameter", "Invalid parameter: Every policy statement must have a unique ID")
+    with pytest.raises(ClientError) as exc:
+        sns.create_topic(Name=f"sidc-{_uuid_mod.uuid4().hex[:8]}", Attributes={"Policy": policy("A", "A")})
+    assert exc.value.response["Error"]["Message"] == (
+        "Invalid parameter: Attributes Reason: Every policy statement must have a unique ID")

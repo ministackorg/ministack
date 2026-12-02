@@ -127,23 +127,12 @@ def _enforce_queue_policy(q: dict, iam_action: str) -> None:
     from ministack.app import AUTH
     if not AUTH:
         return
-    from ministack.core.iam_evaluator import (
-        EvalContext,
-        caller_arn,
-        resource_policy_allows,
-    )
+    from ministack.core.iam_evaluator import request_policy_context, resource_policy_allows
 
     queue_arn = q["attributes"].get("QueueArn", "")
     owner, _region = _owner_from_queue_arn(queue_arn)
     caller = get_account_id()
-    ctx = EvalContext(
-        principal_arn=caller_arn(),
-        principal_type="Root",
-        principal_account=caller,
-        action=iam_action,
-        resource_arn=queue_arn or "*",
-        region=get_region(),
-    )
+    ctx = request_policy_context(iam_action, queue_arn or "*")
     if not resource_policy_allows(q["attributes"].get("Policy") or "", ctx,
                                   owner is None or owner == caller):
         raise _Err("AccessDenied",

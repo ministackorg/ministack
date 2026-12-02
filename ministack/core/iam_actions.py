@@ -2506,6 +2506,12 @@ def request_field_context(service: str, iam_action: str, body: bytes, params: di
             for field in ("Protocol", "Endpoint"):
                 if _query_param(params, field):
                     context[f"sns:{field}"] = _query_param(params, field)
+        elif action in ("GetSubscriptionAttributes", "SetSubscriptionAttributes", "Unsubscribe"):
+            from ministack.services.sns import subscription_owner
+
+            owner = subscription_owner(_query_param(params, "SubscriptionArn"))
+            if owner:
+                context["ministack:subscriptionowner"] = owner
     elif service == "ec2":
         context["ec2:Region"] = region
     elif service == "iam":

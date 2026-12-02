@@ -1780,6 +1780,15 @@ def _policy_target_missing(action):
         "InvalidParameterException", f"{action} request must contain policy name or resource arn.", 400)
 
 
+def _names_any_principal(document) -> bool:
+    try:
+        statements = json.loads(document).get("Statement", [])
+    except (ValueError, AttributeError):
+        return False
+    return any(isinstance(st, dict) and st.get("Principal") == "*"
+               for st in (statements if isinstance(statements, list) else [statements]))
+
+
 def _put_resource_policy(data):
     name = data.get("policyName")
     document = data.get("policyDocument")
@@ -1791,6 +1800,13 @@ def _put_resource_policy(data):
             "InvalidParameterException",
             "policyName and policyDocument are required.", 400,
         )
+    if name and resource_arn:
+        return error_response_json(
+            "InvalidParameterException", "Both policy name and resource arn cannot be specified at the same time.", 400)
+    if _names_any_principal(document):
+        return error_response_json(
+            "InvalidParameterException",
+            "Principal '*' is not permitted for the Actions specified in the resource policy.", 400)
     expected_revision = data.get("expectedRevisionId")
     policy = {
         "policyName": name,

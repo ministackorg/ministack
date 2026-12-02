@@ -1116,16 +1116,16 @@ def test_logs_resource_scoped_policy_lives_on_its_log_group(logs):
     arn = logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"][0]["arn"]
     try:
         with pytest.raises(ClientError) as exc:
-            logs.put_resource_policy(policyName="p", policyDocument="{}",
+            logs.put_resource_policy(policyDocument="{}",
                                      resourceArn=arn.replace(uid, "missing"))
         assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
 
-        first = logs.put_resource_policy(policyName="p", policyDocument="{}", resourceArn=arn)
+        first = logs.put_resource_policy(policyDocument="{}", resourceArn=arn)
         assert first["resourcePolicy"]["policyScope"] == "RESOURCE"
         with pytest.raises(ClientError) as exc:  # a second write needs the current revision
-            logs.put_resource_policy(policyName="p", policyDocument="{}", resourceArn=arn)
+            logs.put_resource_policy(policyDocument="{}", resourceArn=arn)
         assert exc.value.response["Error"]["Code"] == "OperationAbortedException"
-        second = logs.put_resource_policy(policyName="p", policyDocument="{}", resourceArn=arn,
+        second = logs.put_resource_policy(policyDocument="{}", resourceArn=arn,
                                           expectedRevisionId=first["revisionId"])
 
         assert all(p["policyScope"] == "ACCOUNT"
@@ -2886,3 +2886,44 @@ def test_get_log_events_end_time_is_exclusive_and_filter_reports_no_searched_str
     response = json.loads(_logs_svc._filter_log_events({"logGroupName": log_group})[2])
     assert response["searchedLogStreams"] == []
 
+
+
+def test_logs_resource_policy_refuses_principal_star(logs):
+    """A policy naming Principal '*' is refused whatever the effect, action or scope; AWS '*' is not (AWS capture)."""
+    from botocore.exceptions import ClientError
+
+    name = f"star-{_uuid_mod.uuid4().hex[:8]}"
+    for principal, effect, action in (("*", "Deny", "logs:PutLogEvents"), ("*", "Allow", "logs:DescribeLogGroups")):
+        with pytest.raises(ClientError) as exc:
+            logs.put_resource_policy(policyName=name, policyDocument=json.dumps({"Statement": [
+                {"Effect": effect, "Principal": principal, "Action": action, "Resource": "*"}]}))
+        assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+            "InvalidParameterException",
+            "Principal '*' is not permitted for the Actions specified in the resource policy.")
+    logs.put_resource_policy(policyName=name, policyDocument=json.dumps({"Statement": [
+        {"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "logs:PutLogEvents", "Resource": "*"}]}))
+    logs.delete_resource_policy(policyName=name)
+    group = f"/star/{_uuid_mod.uuid4().hex[:8]}"
+    logs.create_log_group(logGroupName=group)
+    arn = logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"][0]["arn"].removesuffix(":*")
+    with pytest.raises(ClientError) as exc:
+        logs.put_resource_policy(resourceArn=arn, policyDocument=json.dumps({"Statement": [
+            {"Effect": "Allow", "Principal": "*", "Action": "logs:PutLogEvents", "Resource": "*"}]}))
+    assert exc.value.response["Error"]["Message"] == (
+        "Principal '*' is not permitted for the Actions specified in the resource policy.")
+    logs.delete_log_group(logGroupName=group)
+
+
+def test_logs_resource_policy_refuses_name_with_resource_arn(logs):
+    from botocore.exceptions import ClientError
+
+    group = f"/both/{_uuid_mod.uuid4().hex[:8]}"
+    logs.create_log_group(logGroupName=group)
+    arn = logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"][0]["arn"].removesuffix(":*")
+    with pytest.raises(ClientError) as exc:
+        logs.put_resource_policy(policyName="p", resourceArn=arn, policyDocument=json.dumps({"Statement": [
+            {"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "logs:PutLogEvents",
+             "Resource": "*"}]}))
+    assert exc.value.response["Error"]["Message"] == (
+        "Both policy name and resource arn cannot be specified at the same time.")
+    logs.delete_log_group(logGroupName=group)
