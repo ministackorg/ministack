@@ -6626,7 +6626,7 @@ def _record_reboot_event(instance):
         _events[new_uuid()] = {
             "SourceIdentifier": instance["DBInstanceIdentifier"],
             "SourceType": "db-instance", "SourceArn": instance.get("DBInstanceArn", ""),
-            "Message": "DB instance restarted.", "Date": now,
+            "Message": "DB instance restarted", "Date": now,
             "EventCategories": ["availability"],
         }
 

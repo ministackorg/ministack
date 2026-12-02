@@ -5560,7 +5560,7 @@ def test_rds_reboot_db_instance(rds):
         desc = rds.describe_db_instances(DBInstanceIdentifier="reboot-test")
         assert desc["DBInstances"][0]["DBInstanceStatus"] == "available"
         events = rds.describe_events(SourceIdentifier="reboot-test", SourceType="db-instance")["Events"]
-        assert any(event["Message"] == "DB instance restarted." for event in events)
+        assert any(event["Message"] == "DB instance restarted" for event in events)
     finally:
         rds.delete_db_instance(DBInstanceIdentifier="reboot-test", SkipFinalSnapshot=True)
 
@@ -5856,7 +5856,7 @@ def test_rds_reboot_event_wire_shape_and_filters(clean_rds_events):
     status, result = _describe_rds_events(SourceIdentifier="example", SourceType="db-instance")
     assert status == 200
     event, = result["Events"]
-    assert event["Message"] == "DB instance restarted."
+    assert event["Message"] == "DB instance restarted"
     assert event["EventCategories"] == ["availability"]
     assert event["SourceArn"].endswith(":db:example")
     assert abs(event["Date"].timestamp() - time.time()) < 2
