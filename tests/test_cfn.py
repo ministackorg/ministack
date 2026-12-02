@@ -29406,6 +29406,65 @@ def test_cfn_nested_stack_update_deletes_what_the_child_no_longer_has(
         s3.delete_bucket(Bucket=bucket)
 
 
+@pytest.mark.parametrize("fails, status", [
+    (False, "UPDATE_COMPLETE"),
+    (True, "UPDATE_ROLLBACK_COMPLETE"),
+], ids=["updated", "rolled-back"])
+def test_cfn_nested_stack_update_keeps_an_unchanged_resource_attributes(cfn, s3, ssm, fails, status):
+    """A nested stack's update reads Fn::GetAtt of a child resource it does not change, and so does its rollback."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    bucket = f"cfn-nested-attrs-{suffix}"
+    name = f"/cfn-nested-attrs-{suffix}/RoleArn"
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+
+    def child(description, failing):
+        resources = {
+            "Role": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"},
+                               "Action": "sts:AssumeRole"}]}}},
+            "Param": {"Type": "AWS::SSM::Parameter", "Properties": {
+                "Name": name, "Type": "String", "Description": description,
+                "Value": {"Fn::GetAtt": ["Role", "Arn"]}}},
+        }
+        if failing:
+            resources["Bad"] = {**_FAILING_RESOURCE, "DependsOn": "Param"}
+        return json.dumps({"Resources": resources})
+
+    def parent(key):
+        return json.dumps({
+            "Resources": {"Nested": {
+                "Type": "AWS::CloudFormation::Stack",
+                "Properties": {"TemplateURL": f"{endpoint}/{bucket}/{key}"}}},
+            "Outputs": {"NestedId": {"Value": {"Ref": "Nested"}}},
+        })
+
+    stack_name = f"cfn-nested-attrs-{suffix}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        s3.put_object(Bucket=bucket, Key="v1.json", Body=child("v1", False).encode())
+        s3.put_object(Bucket=bucket, Key="v2.json", Body=child("v2", fails).encode())
+        cfn.create_stack(StackName=stack_name, TemplateBody=parent("v1.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        role_arn = ssm.get_parameter(Name=name)["Parameter"]["Value"]
+        assert role_arn.startswith("arn:aws:iam::")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=parent("v2.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == status, stack.get("StackStatusReason")
+        parameter = ssm.get_parameter(Name=name)["Parameter"]
+        assert parameter["Value"] == role_arn
+        described = ssm.describe_parameters(
+            ParameterFilters=[{"Key": "Name", "Values": [name]}])["Parameters"][0]
+        assert described.get("Description") == ("v1" if fails else "v2")
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        for key in ("v1.json", "v2.json"):
+            s3.delete_object(Bucket=bucket, Key=key)
+        s3.delete_bucket(Bucket=bucket)
+
+
 def test_cfn_nested_stack_update_keeps_a_retained_resource_it_drops(cfn, s3, ssm):
     suffix = _uuid_mod.uuid4().hex[:8]
     bucket = f"cfn-nested-retain-{suffix}"

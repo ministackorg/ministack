@@ -9,6 +9,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **SSM — `GetParametersByPath` on `/` and names without a leading slash** — a parameter whose name has no leading slash, such as `my-param`, was left out of `GetParametersByPath` with `Path` `/`. It is now listed as a root-level parameter, with `Recursive` `true` or `false`. Contributed by @ThiagoCampos-OS.
+- **CloudFormation — a nested stack update keeps the attributes of the resources it does not change** — the child stack passed no previous attributes for an unchanged resource, so it was recorded without them, and a sibling's `Fn::GetAtt` (a Lambda function reading its role's `Arn`) failed with `Requested attribute Arn does not exist in schema for AWS::IAM::Role`. The rollback took the same path and failed too, leaving the root stack in `UPDATE_ROLLBACK_FAILED`. The update and its rollback now read the attributes the resource already has, as the top-level update does.
 - **EventBridge — API destination retries and dead-letter queue** — a failed call was logged and the event dropped. A timeout, `409`, `429` or `5xx` is now retried with doubling backoff within the target's `RetryPolicy`, then the event goes to its `DeadLetterConfig` queue with `ERROR_CODE` `UNKNOWN`, `EXHAUSTED_RETRY_CONDITION` and `RETRY_ATTEMPTS`. A `400` goes there at once with `INVALID_PARAMETER`, and any other status, a `401` on an API key or basic connection, or an inactive destination with `SDK_CLIENT_ERROR`. Reported by @hchan-varicent.
 
 ## [1.5.46] — 2026-11-30
