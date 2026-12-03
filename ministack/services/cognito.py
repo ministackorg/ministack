@@ -2174,7 +2174,7 @@ def _continue_custom_auth_after_define(
                 "Incorrect username or password", 400)
     if define_resp.get("issueTokens"):
         del _challenge_sessions[token]
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             session["pool_id"], session["client_id"], user,
             client_metadata=client_metadata,
         )})
@@ -5624,7 +5624,7 @@ def _password_auth_result(pool: dict, pid: str, cid: str, user: dict, username: 
         })
     if mfa_challenge:
         return json_response(mfa_challenge)
-    return json_response({"AuthenticationResult": _build_auth_result(
+    return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
         pid, cid, user, client_metadata=client_metadata)})
 
 
@@ -5768,7 +5768,7 @@ def _admin_initiate_auth(data):
         result, err = _refresh_auth_result(pool, pid, cid, refresh_token)
         if err:
             return err
-        return json_response({"AuthenticationResult": result})
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": result})
 
     if auth_flow == "CUSTOM_AUTH":
         # Validate ExplicitAuthFlows
@@ -5840,7 +5840,7 @@ def _mfa_setup_response(pool, pid, cid, data, responses):
         return _hidden_user_error(pool, cid, _err)
     challenge = _mfa_challenge_for_user(pool, user, pid, user["Username"])
     if challenge is None:
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, client_metadata=data.get("ClientMetadata", {}))})
     return json_response(challenge)
 
@@ -5939,7 +5939,7 @@ def _admin_respond_to_auth_challenge(data):
         user["UserStatus"] = "CONFIRMED"
         user["UserLastModifiedDate"] = _now_epoch()
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, trigger_source="TokenGeneration_NewPasswordChallenge",
             client_metadata=client_metadata)})
 
@@ -5949,7 +5949,7 @@ def _admin_respond_to_auth_challenge(data):
         user, _err = _resolve_user(pool, username)
         if _err:
             return _hidden_user_error(pool, cid, _err)
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, client_metadata=client_metadata)})
 
     if challenge_name == "SOFTWARE_TOKEN_MFA":
@@ -5967,7 +5967,7 @@ def _admin_respond_to_auth_challenge(data):
             return error_response_json(
                 "CodeMismatchException", "Invalid code received for user", 400)
         _finish_auth_event(user, data.get("Session"), "Mfa", True)
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, client_metadata=client_metadata)})
 
     if challenge_name == "MFA_SETUP":
@@ -6177,7 +6177,7 @@ def _initiate_auth(data):
         result, err = _refresh_auth_result(pool, pid, cid, auth_params.get("REFRESH_TOKEN", ""))
         if err:
             return err
-        return json_response({"AuthenticationResult": result})
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": result})
 
     if auth_flow == "USER_SRP_AUTH":
         return _initiate_user_srp_auth(pool, pid, cid, auth_params)
@@ -6332,7 +6332,7 @@ def _respond_to_auth_challenge(data):
         user["UserStatus"] = "CONFIRMED"
         user["UserLastModifiedDate"] = _now_epoch()
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, trigger_source="TokenGeneration_NewPasswordChallenge",
             client_metadata=client_metadata)})
 
@@ -6352,7 +6352,7 @@ def _respond_to_auth_challenge(data):
             return error_response_json(
                 "CodeMismatchException", "Invalid code received for user", 400)
         _finish_auth_event(user, data.get("Session"), "Mfa", True)
-        return json_response({"AuthenticationResult": _build_auth_result(
+        return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, client_metadata=client_metadata)})
 
     return error_response_json("InvalidParameterException", f"Unsupported challenge: {challenge_name}", 400)

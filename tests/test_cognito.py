@@ -15658,3 +15658,29 @@ def test_cognito_secret_hash_accepts_every_active_client_secret(monkeypatch):
     assert check(second) is None
     refused = check(first)
     assert refused[0] == 400 and json.loads(refused[2])["message"] == f"Unable to verify secret hash for client {cid}"
+
+
+def test_cognito_token_responses_carry_empty_challenge_parameters(cognito_idp):
+    """Real AWS (aws-2611 capture): ChallengeParameters {} beside AuthenticationResult, but not on GetTokensFromRefreshToken."""
+    pid = cognito_idp.create_user_pool(PoolName="ChallengeParamsPool")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="app",
+        ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_ADMIN_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+    )["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="ada", TemporaryPassword="TempPass1!")
+    params = {"USERNAME": "ada", "PASSWORD": "TempPass1!"}
+    challenge = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters=params)
+    assert challenge["ChallengeName"] == "NEW_PASSWORD_REQUIRED"
+    responded = cognito_idp.respond_to_auth_challenge(
+        ClientId=cid, ChallengeName="NEW_PASSWORD_REQUIRED", Session=challenge["Session"],
+        ChallengeResponses={"USERNAME": "ada", "NEW_PASSWORD": "AdaPass1!"})
+    params["PASSWORD"] = "AdaPass1!"
+    initiated = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters=params)
+    admin = cognito_idp.admin_initiate_auth(UserPoolId=pid, ClientId=cid, AuthFlow="ADMIN_USER_PASSWORD_AUTH",
+                                            AuthParameters=params)
+    refresh = initiated["AuthenticationResult"]["RefreshToken"]
+    refreshed = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="REFRESH_TOKEN_AUTH",
+                                          AuthParameters={"REFRESH_TOKEN": refresh})
+    for resp in (responded, initiated, admin, refreshed):
+        assert resp["ChallengeParameters"] == {} and resp["AuthenticationResult"]["AccessToken"]
+    assert "ChallengeParameters" not in cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=refresh)
