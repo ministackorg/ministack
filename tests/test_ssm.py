@@ -307,6 +307,33 @@ def test_ssm_get_parameters_by_path_root_non_recursive(ssm):
     assert "/nested/deep" not in names
 
 
+def test_ssm_get_parameters_by_path_root_includes_names_without_leading_slash(ssm):
+    suffix = _uuid_mod.uuid4().hex[:8]
+    root_name = f"rootparam-{suffix}"
+    nested_name = f"/app/config/key-{suffix}"
+    ssm.put_parameter(Name=root_name, Value="root", Type="String")
+    ssm.put_parameter(Name=nested_name, Value="nested", Type="String")
+    try:
+        def names_under_root(recursive):
+            paginator = ssm.get_paginator("get_parameters_by_path")
+            pages = paginator.paginate(Path="/", Recursive=recursive)
+            return [p["Name"] for page in pages for p in page["Parameters"]]
+
+        recursive_names = names_under_root(True)
+        assert root_name in recursive_names
+        assert nested_name in recursive_names
+
+        shallow_names = names_under_root(False)
+        assert root_name in shallow_names
+        assert nested_name not in shallow_names
+
+        assert root_name not in [
+            p["Name"] for p in ssm.get_parameters_by_path(Path="/app", Recursive=True)["Parameters"]
+        ]
+    finally:
+        ssm.delete_parameters(Names=[root_name, nested_name])
+
+
 def test_ssm_restore_legacy_parameter_history_uses_parameter_arn_region():
     from ministack.core.responses import AccountScopedDict, set_request_account_id, set_request_region
     from ministack.services import ssm as ssm_service
