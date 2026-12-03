@@ -12718,3 +12718,64 @@ def test_sfn_http_task_compression_json_quirks_jsonata_and_history(sfn, sfn_sync
                 sfn.delete_state_machine(stateMachineArn=sm_arn)
     finally:
         server.shutdown()
+
+
+def test_sfn_aws_sdk_lambda_put_resource_policy_and_get_policy(sfn_sync, lam):
+    """aws-sdk:lambda putResourcePolicy writes the policy getPolicy reads back."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fn = f"sfn-sdk-lambda-policy-{suffix}"
+    function_arn = lam.create_function(
+        FunctionName=fn,
+        Runtime="python3.12",
+        Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _make_zip("def handler(e, c): return {'ok': True}")},
+    )["FunctionArn"]
+    definition = json.dumps({
+        "StartAt": "Build",
+        "States": {
+            "Build": {
+                "Type": "Pass",
+                "Parameters": {
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Sid": "DenyInvocationExceptProvisioner",
+                        "Effect": "Deny",
+                        "Principal": "*",
+                        "Action": ["lambda:InvokeFunction"],
+                        "Resource.$": "States.Array($.arn, States.Format('{}:*', $.arn))",
+                        "Condition": {"ArnNotEquals": {"aws:PrincipalArn": "arn:aws:iam::000000000000:role/provisioner"}},
+                    }],
+                },
+                "ResultPath": "$.policy",
+                "Next": "Put",
+            },
+            "Put": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::aws-sdk:lambda:putResourcePolicy",
+                "Parameters": {"ResourceArn.$": "$.arn", "Policy.$": "States.JsonToString($.policy)"},
+                "ResultPath": None,
+                "Next": "Read",
+            },
+            "Read": {
+                "Type": "Task",
+                "Resource": "arn:aws:states:::aws-sdk:lambda:getPolicy",
+                "Parameters": {"FunctionName.$": "$.arn"},
+                "ResultSelector": {"document.$": "States.StringToJson($.Policy)"},
+                "End": True,
+            },
+        },
+    })
+    sm_arn = sfn_sync.create_state_machine(
+        name=f"sfn-sdk-lambda-policy-{suffix}", definition=definition,
+        roleArn="arn:aws:iam::000000000000:role/sfn-role",
+    )["stateMachineArn"]
+    try:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=sm_arn, input=json.dumps({"arn": function_arn}))
+        assert resp["status"] == "SUCCEEDED", resp
+        statements = json.loads(resp["output"])["document"]["Statement"]
+        assert [s["Sid"] for s in statements] == ["DenyInvocationExceptProvisioner"]
+        assert statements[0]["Resource"] == [function_arn, function_arn + ":*"]
+    finally:
+        sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
+        lam.delete_function(FunctionName=fn)

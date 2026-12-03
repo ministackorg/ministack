@@ -5508,12 +5508,27 @@ def _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data
                 if key not in ("FunctionName", "Name")
             }
         ).encode("utf-8")
+    elif pascal_action == "GetPolicy":
+        function_name = input_data.get("FunctionName", "")
+        path = f"/2015-03-31/functions/{quote(str(function_name), safe=':')}/policy"
+        qualifier = input_data.get("Qualifier")
+        if qualifier is not None:
+            query_params["Qualifier"] = str(qualifier)
+    elif pascal_action in {"GetResourcePolicy", "PutResourcePolicy"}:
+        resource_arn = input_data.get("ResourceArn", "")
+        path = f"/2026-07-09/resource-policy/{quote(str(resource_arn), safe=':')}"
+        if pascal_action == "PutResourcePolicy":
+            method = "PUT"
+            body = json.dumps(
+                {key: value for key, value in input_data.items() if key != "ResourceArn"}
+            ).encode("utf-8")
     else:
         raise _ExecutionError(
             "States.Runtime",
             f"aws-sdk:{service_name}:{action} is not yet implemented in MiniStack "
             "(lambda REST dispatcher covers createFunction, updateFunctionConfiguration, "
-            "updateFunctionCode, createAlias, updateAlias, getAlias, getFunction, and getFunctionConfiguration)",
+            "updateFunctionCode, createAlias, updateAlias, getAlias, getFunction, getFunctionConfiguration, "
+            "getPolicy, getResourcePolicy, and putResourcePolicy)",
         )
 
     # Embed the current SFN execution's account ID as the access-key segment
