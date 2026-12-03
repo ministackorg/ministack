@@ -644,14 +644,13 @@ def _get_parameters_by_path(data):
 
     all_results = []
     for name, param in sorted(_parameters.items()):
-        if name == path:
-            continue
-        if not name.startswith(path_prefix) and not (name.startswith(path) and path == "/"):
+        hierarchy_name = name if name.startswith("/") else f"/{name}"
+        if hierarchy_name == path or not hierarchy_name.startswith(path_prefix):
             continue
         if recursive:
             matches = True
         else:
-            suffix = name[len(path_prefix):]
+            suffix = hierarchy_name[len(path_prefix):]
             matches = "/" not in suffix
         if matches:
             all_results.append(param)

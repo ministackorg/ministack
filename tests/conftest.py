@@ -534,6 +534,9 @@ _SERIAL_TESTS = {
     "tests/test_iot_data.py::test_mtls_reset_rebinds_with_a_device_connected",
     "tests/test_iot_data.py::test_mtls_shutdown_completes_with_a_device_connected",
     "tests/test_iot_data.py::test_mtls_auth_evaluates_iot_connect",
+    # Pages through every parameter under "/"; NextToken is an offset, so
+    # parameters added or deleted by parallel tests can shift a page.
+    "tests/test_ssm.py::test_ssm_get_parameters_by_path_root_includes_names_without_leading_slash",
 }
 
 
