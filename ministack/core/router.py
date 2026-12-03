@@ -132,6 +132,8 @@ SERVICE_PATTERNS = {
         "path_patterns": [
             r"^/2015-03-31/",
             r"^/2018-10-31/layers",
+            # Resource-based policies (PutResourcePolicy and friends).
+            r"^/2026-07-09/resource-policy/",
             # Durable Functions (preview, Dec 2025) — surface lives on the
             # Lambda endpoint under a fresh API-version prefix.
             r"^/2025-12-01/(durable-executions|durable-execution-callbacks|functions)",
