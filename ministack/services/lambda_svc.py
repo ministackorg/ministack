@@ -2221,6 +2221,16 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
         if method == "DELETE" and esm_id:
             return _delete_esm(esm_id)
 
+    # --- Resource-based policy: /2026-07-09/resource-policy/{ResourceArn} ---
+    if len(parts) >= 4 and parts[1] == "2026-07-09" and parts[2] == "resource-policy":
+        resource_arn = "/".join(parts[3:])
+        if method == "GET":
+            return _get_resource_policy(resource_arn)
+        if method == "PUT":
+            return _put_resource_policy(resource_arn, data)
+        if method == "DELETE":
+            return _delete_resource_policy(resource_arn, query_params)
+
     # --- Tags: /2015-03-31/tags/{arn+} ---
     if len(parts) >= 3 and parts[2] == "tags":
         resource_arn = "/".join(parts[3:]) if len(parts) > 3 else ""
@@ -6698,6 +6708,90 @@ def function_policy_for_arn(resource_arn: str) -> tuple[dict, str] | None:
     if func is None:
         return None
     return func["policy"], get_account_id()
+
+
+def _resource_policy_target(resource_arn: str):
+    """Resolve a function ARN (unqualified, version or alias) for the
+    resource-policy operations, which accept only complete ARNs."""
+    _, sep, _ref = resource_arn.partition(":function:")
+    if not sep or not resource_arn.startswith("arn:") or "*" in resource_arn:
+        return None, None, error_response_json(
+            "InvalidParameterValueException",
+            "The resource ARN must be a complete Lambda function ARN.",
+            400,
+        )
+    func_name, qualifier = _resolve_request_scoped_name_and_qualifier(resource_arn)
+    if func_name not in _functions:
+        return None, None, error_response_json(
+            "ResourceNotFoundException",
+            f"Function not found: {resource_arn}",
+            404,
+        )
+    err = _validate_function_qualifier_exists(func_name, qualifier)
+    if err:
+        return None, None, err
+    return func_name, qualifier, None
+
+
+def _get_resource_policy(resource_arn: str):
+    func_name, qualifier, err = _resource_policy_target(resource_arn)
+    if err:
+        return err
+    return _get_policy(func_name, None, qualifier)
+
+
+def _put_resource_policy(resource_arn: str, data: dict):
+    """PutResourcePolicy replaces the whole resource-based policy."""
+    func_name, _qualifier, err = _resource_policy_target(resource_arn)
+    if err:
+        return err
+    raw = data.get("Policy")
+    try:
+        policy = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        policy = None
+    if not isinstance(policy, dict) or not isinstance(policy.get("Statement"), list) or not policy["Statement"]:
+        return error_response_json(
+            "InvalidParameterValueException",
+            "The policy must be a JSON policy document with at least one statement.",
+            400,
+        )
+    func = _functions[func_name]
+    expected = data.get("RevisionId")
+    if expected and expected != func["config"]["RevisionId"]:
+        return error_response_json(
+            "PreconditionFailedException",
+            "The Revision Id provided does not match the latest Revision Id.",
+            412,
+        )
+    func["policy"] = {
+        "Version": policy.get("Version", "2012-10-17"),
+        "Id": policy.get("Id", "default"),
+        "Statement": copy.deepcopy(policy["Statement"]),
+    }
+    func["config"]["RevisionId"] = new_uuid()
+    return json_response(
+        {
+            "Policy": json.dumps(func["policy"]),
+            "RevisionId": func["config"]["RevisionId"],
+        }
+    )
+
+
+def _delete_resource_policy(resource_arn: str, query_params: dict | None = None):
+    func_name, _qualifier, err = _resource_policy_target(resource_arn)
+    if err:
+        return err
+    func = _functions[func_name]
+    if not func["policy"]["Statement"]:
+        return error_response_json(
+            "ResourceNotFoundException",
+            "No policy is associated with the given resource.",
+            404,
+        )
+    func["policy"] = {"Version": "2012-10-17", "Id": "default", "Statement": []}
+    func["config"]["RevisionId"] = new_uuid()
+    return 204, {}, b""
 
 
 def _get_policy(
