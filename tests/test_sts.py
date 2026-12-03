@@ -1165,3 +1165,84 @@ def test_sts_get_caller_identity_resolves_auth_iam_user(monkeypatch, signed_via)
     finally:
         iam_svc._access_keys.pop_scoped(account, None, key, None)
         iam_svc._users.pop_scoped(account, None, user_name, None)
+
+
+def _query_call(service, version, params, accept):
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566") + "/"
+    body = urllib.parse.urlencode({"Version": version, **params})
+    headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+    if accept is not None:
+        headers["Accept"] = accept
+    req = AWSRequest(method="POST", url=endpoint, data=body, headers=headers)
+    SigV4Auth(Credentials("test", "test"), service, "us-east-1").add_auth(req)
+    try:
+        resp = urllib.request.urlopen(urllib.request.Request(endpoint, data=body.encode(), headers=dict(req.headers)))
+        return resp.status, resp.headers.get("Content-Type"), resp.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("Content-Type"), e.read().decode()
+
+
+@pytest.mark.parametrize("accept, as_json", [
+    ("application/json", True), ("application/json, text/plain, */*", True), ("APPLICATION/JSON", True),
+    ("text/json", True), ("application/xml, application/json", True), ("application/json;q=0.9", True),
+    ("application/xml", False), ("*/*", False), ("application/*", False), ("application/x-amz-json-1.0", False),
+    (None, False),
+])
+def test_sts_query_answers_json_when_accept_asks(accept, as_json):
+    status, content_type, body = _query_call("sts", "2011-06-15", {"Action": "GetCallerIdentity"}, accept)
+    assert status == 200
+    if as_json:
+        assert content_type == "application/json"
+        data = json.loads(body)["GetCallerIdentityResponse"]
+        assert list(data) == ["GetCallerIdentityResult", "ResponseMetadata"]
+        assert list(data["GetCallerIdentityResult"]) == ["Account", "Arn", "UserId"]
+        assert data["ResponseMetadata"]["RequestId"]
+    else:
+        assert content_type == "text/xml" and "<GetCallerIdentityResponse" in body
+
+
+def test_query_json_shapes_follow_the_output_model(iam):
+    accept = "application/json"
+    name = f"qj-{os.urandom(4).hex()}"
+    status, _, body = _query_call("sns", "2010-03-31", {
+        "Action": "CreateTopic", "Name": name, "Tags.member.1.Key": "k", "Tags.member.1.Value": "v"}, accept)
+    topic = json.loads(body)["CreateTopicResponse"]["CreateTopicResult"]["TopicArn"]
+    try:
+        _, _, body = _query_call("sns", "2010-03-31", {"Action": "GetTopicAttributes", "TopicArn": topic}, accept)
+        attrs = json.loads(body)["GetTopicAttributesResponse"]["GetTopicAttributesResult"]["Attributes"]
+        assert attrs["TopicArn"] == topic and list(attrs) == sorted(attrs)
+        _, _, body = _query_call("sns", "2010-03-31", {"Action": "ListTagsForResource", "ResourceArn": topic}, accept)
+        assert json.loads(body)["ListTagsForResourceResponse"]["ListTagsForResourceResult"] == {
+            "Tags": [{"Key": "k", "Value": "v"}]}
+        _, _, body = _query_call("sns", "2010-03-31", {"Action": "Publish", "TopicArn": topic, "Message": "m"}, accept)
+        assert json.loads(body)["PublishResponse"]["PublishResult"]["SequenceNumber"] is None
+    finally:
+        status, content_type, body = _query_call("sns", "2010-03-31", {"Action": "DeleteTopic", "TopicArn": topic},
+                                                 accept)
+    assert (status, content_type) == (200, "application/json")
+    assert list(json.loads(body)["DeleteTopicResponse"]) == ["ResponseMetadata"]
+
+    status, content_type, body = _query_call("sns", "2010-03-31", {"Action": "GetTopicAttributes",
+                                                                   "TopicArn": topic}, accept)
+    error = json.loads(body)
+    assert (status, content_type) == (404, "application/json")
+    assert list(error) == ["Error", "RequestId"] and error["Error"]["Code"] == "NotFound"
+    assert error["Error"]["Type"] == "Sender"
+
+    iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": []}))
+    try:
+        _, _, body = _query_call("iam", "2010-05-08", {"Action": "GetRole", "RoleName": name}, accept)
+        role = json.loads(body)["GetRoleResponse"]["GetRoleResult"]["Role"]
+        assert re.fullmatch(r'"CreateDate":[1-9]\.[0-9]+E9', re.search(r'"CreateDate":[^,]+', body).group())
+        assert role["PermissionsBoundary"] is None and role["RoleLastUsed"] is None
+        assert isinstance(role["MaxSessionDuration"], int)
+    finally:
+        iam.delete_role(RoleName=name)

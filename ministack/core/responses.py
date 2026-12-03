@@ -840,6 +840,178 @@ def fix_success_content_type(service: str, status: int, headers: dict) -> None:
         headers["Content-Type"] = expected
 
 
+# A Query-protocol request whose Accept names application/json or text/json is answered in JSON: every member of
+# the output shape, absent ones null, keys sorted, timestamps as epoch seconds printed like a Java double, and
+# errors as {"Error": {"Code", "Message", "Type"}, "RequestId"} at the same status. application/*, */* and the
+# x-amz-json types stay XML, and EC2 never answers JSON (real-AWS capture, eu-north-1, 2026-12-03).
+_QUERY_JSON_ACCEPT = {"application/json", "text/json"}
+_QUERY_MODEL_ALIASES = {"elasticloadbalancing": ("elbv2", "elb")}
+
+
+class _RawJson(str):
+    """A JSON token written as is."""
+
+
+def wants_query_json(headers: dict) -> bool:
+    accept = headers.get("accept", "")
+    return any(r.split(";", 1)[0].strip().lower() in _QUERY_JSON_ACCEPT for r in accept.split(","))
+
+
+def _java_double(value: float) -> _RawJson:
+    """*value* as Java's Double.toString prints it, which is how AWS writes these numbers."""
+    from decimal import Decimal
+
+    if value != value or value in (float("inf"), float("-inf")):
+        return _RawJson("null")
+    if value == 0:
+        return _RawJson("-0.0" if str(value).startswith("-") else "0.0")
+    if 1e-3 <= abs(value) < 1e7:
+        text = repr(float(value))
+        return _RawJson(text if "." in text else text + ".0")
+    sign, digits, exponent = Decimal(repr(float(value))).as_tuple()
+    digits = "".join(map(str, digits))
+    stripped = digits.rstrip("0") or "0"
+    power = len(digits) - 1 + exponent
+    return _RawJson(f"{'-' if sign else ''}{stripped[0]}.{stripped[1:] or '0'}E{power}")
+
+
+def _epoch_seconds(text: str):
+    try:
+        return _java_double(float(text))
+    except ValueError:
+        pass
+    try:
+        return _java_double(datetime.fromisoformat(text.strip().replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return text
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _children(element, name):
+    return [c for c in element if _local(c.tag) == name]
+
+
+def _query_json_value(shape, element):
+    """The JSON value of a Query XML *element* typed by its botocore *shape*."""
+    kind = shape.type_name
+    if kind == "structure":
+        return _query_json_structure(shape, element)
+    if kind == "list":
+        item_name = shape.member.serialization.get("name", "member")
+        return [_query_json_value(shape.member, c) for c in _children(element, item_name)]
+    if kind == "map":
+        return _query_json_map(shape, list(_children(element, "entry")))
+    text = element.text or ""
+    if kind in ("integer", "long"):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    if kind in ("double", "float"):
+        try:
+            return _java_double(float(text))
+        except ValueError:
+            return text
+    if kind == "boolean":
+        return text.strip().lower() == "true"
+    if kind == "timestamp":
+        return _epoch_seconds(text)
+    return text
+
+
+def _query_json_map(shape, entries):
+    key_name = shape.key.serialization.get("name", "key")
+    value_name = shape.value.serialization.get("name", "value")
+    out = {}
+    for entry in entries:
+        keys, values = _children(entry, key_name), _children(entry, value_name)
+        if keys:
+            out[keys[0].text or ""] = _query_json_value(shape.value, values[0]) if values else None
+    return out
+
+
+def _query_json_structure(shape, element):
+    out = {}
+    for name, member in shape.members.items():
+        xml_name = member.serialization.get("name", name)
+        found = _children(element, xml_name) if element is not None else []
+        if member.type_name == "list" and member.serialization.get("flattened"):
+            out[name] = [_query_json_value(member.member, c) for c in found] if found else None
+        elif member.type_name == "map" and member.serialization.get("flattened"):
+            out[name] = _query_json_map(member, found) if found else None
+        else:
+            out[name] = _query_json_value(member, found[0]) if found else None
+    return out
+
+
+def _dump_json(value) -> str:
+    if isinstance(value, _RawJson):
+        return str(value)
+    if isinstance(value, dict):
+        return "{" + ",".join(f"{json.dumps(k, ensure_ascii=False)}:{_dump_json(value[k])}"
+                              for k in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_dump_json(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _query_models(service: str, version: str | None):
+    """The Query-protocol model for *service* at API *version*, or for any version when *version* is None."""
+    for name in _QUERY_MODEL_ALIASES.get(service, (service,)):
+        model = _service_model(name)
+        if model is not None and "query" in (model.metadata.get("protocols") or [model.metadata.get("protocol")]) \
+                and version in (None, model.metadata.get("apiVersion")):
+            return model
+    return None
+
+
+def query_json_response(service: str, params: dict, headers: dict, response: tuple) -> tuple:
+    """*response* in JSON when a Query-protocol request asked for it, else unchanged."""
+    status, resp_headers, body = response
+    if not wants_query_json(headers) or not isinstance(body, (bytes, str)):
+        return response
+    ct = next((v for k, v in resp_headers.items() if k.lower() == "content-type"), "")
+    if ct.split(";", 1)[0].strip().lower() not in _XML_FAMILY:
+        return response
+    if _query_models(service, None) is None:
+        return response
+    from defusedxml.ElementTree import ParseError, fromstring
+
+    try:
+        root = fromstring(body)
+    except (ParseError, ValueError):
+        return response
+    request_ids = [e.text or "" for e in root.iter() if _local(e.tag) == "RequestId"]
+    request_id = request_ids[0] if request_ids else None
+    root_name = _local(root.tag)
+    if root_name == "ErrorResponse":
+        error = next(iter(_children(root, "Error")), None)
+        fields = {k: (next(iter(_children(error, k)), None) if error is not None else None)
+                  for k in ("Code", "Message", "Type")}
+        data = {"Error": {k: (e.text or "") if e is not None else None for k, e in fields.items()},
+                "RequestId": request_id}
+    elif root_name.endswith("Response"):
+        operation = root_name[: -len("Response")]
+        model = _query_models(service, param(params, "Version"))
+        if model is None or operation not in model.operation_names:
+            return response
+        output = model.operation_model(operation).output_shape
+        inner = {"ResponseMetadata": {"RequestId": request_id}}
+        wrapper = output.serialization.get("resultWrapper") if output is not None else None
+        if wrapper:
+            result = next(iter(_children(root, wrapper)), None)
+            inner[wrapper] = _query_json_structure(output, result)
+        data = {root_name: inner}
+    else:
+        return response
+    headers_out = {k: v for k, v in resp_headers.items() if k.lower() not in ("content-type", "content-length")}
+    headers_out["Content-Type"] = "application/json"
+    return status, headers_out, _dump_json(data).encode("utf-8")
+
+
 def now_iso() -> str:
     """Current time in AWS ISO format."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"

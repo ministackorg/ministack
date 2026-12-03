@@ -238,9 +238,11 @@ from ministack.core.responses import (
     _request_account_id,
     fix_error_content_type,
     fix_success_content_type,
+    query_json_response,
     set_request_account_id,
     set_request_client_ip,
     set_request_region,
+    wants_query_json,
 )
 from ministack.core.router import detect_service, extract_access_key_id, extract_region
 from ministack.core.sigv4 import decode_header_value
@@ -3724,6 +3726,10 @@ async def app(scope, receive, send):
     status, resp_headers, resp_body = await _dispatch_service_request(
         method, path, headers, body, query_params, request_id
     )
+    if wants_query_json(headers):
+        params = _routing_params(method, path, headers, body, query_params)
+        status, resp_headers, resp_body = query_json_response(
+            detect_service(method, path, headers, params), params, headers, (status, resp_headers, resp_body))
     if head_path is not None:
         status, resp_headers, resp_body = _get_module("s3").format_head_response(
             head_path, headers, (status, resp_headers, resp_body))
