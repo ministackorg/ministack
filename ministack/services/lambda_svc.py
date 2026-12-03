@@ -87,6 +87,7 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     get_request_client_ip,
+    get_request_id,
     json_response,
     new_uuid,
     to_output_shape,
@@ -2164,8 +2165,8 @@ def _execution_record_for_config(func: dict, config: dict) -> dict:
     return record
 
 
-def _execute_function_with_config_scope(func: dict, event: dict) -> dict:
-    return _run_with_function_config_scope(func, _execute_function, func, event)
+def _execute_function_with_config_scope(func: dict, event: dict, request_id: str | None = None) -> dict:
+    return _run_with_function_config_scope(func, _execute_function, func, event, request_id)
 
 
 def _function_config_scope_mismatch(config: dict) -> bool:
@@ -3307,18 +3308,19 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
             },
         }
 
+    invocation_id = get_request_id() or new_uuid()
     if invocation_type == "Event":
         # AWS async invocation: retry + DLQ routing handled by the shared
         # helper so event-source fan-out (S3, EventBridge, SNS → Lambda, etc.)
         # gets identical semantics.
-        invoke_async_with_retry(exec_record, event)
+        invoke_async_with_retry(exec_record, event, request_id=invocation_id)
         _emit_lambda_metrics(name, duration_ms=0.0, error=False, throttle=False)
         return 202, {"X-Amz-Executed-Version": executed_version}, b""
 
     # RequestResponse — execute in worker thread so nested SDK calls
     # from the Lambda process can still reach this ASGI server.
     _t_start = time.time()
-    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event,
+    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event, invocation_id,
                                  thread_name="ministack-lambda-invoke")
     _duration_ms = (time.time() - _t_start) * 1000.0
     _emit_lambda_metrics(
@@ -3346,7 +3348,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         lambda_durable.record_invocation_completed(
             durable_arn,
             start_ts=(_de_rec or {}).get("StartTimestamp") or time.time(),
-            request_id=new_uuid(),
+            request_id=invocation_id,
             error=(result.get("body") if result.get("error") else None),
         )
         # Inspect the SDK's return value: PENDING → schedule the next wakeup
@@ -3836,7 +3838,7 @@ _LAMBDA_ASYNC_RETRY_BASE_SECONDS = float(os.environ.get("LAMBDA_ASYNC_RETRY_BASE
 _LAMBDA_ASYNC_RETRY_MAX_SECONDS = float(os.environ.get("LAMBDA_ASYNC_RETRY_MAX_SECONDS", "30"))
 
 
-def invoke_async_with_retry(func: dict, event: dict) -> None:
+def invoke_async_with_retry(func: dict, event: dict, request_id: str | None = None) -> None:
     """Fire-and-forget async Lambda invocation matching AWS's Event semantics:
     retries on failure up to `MaximumRetryAttempts` (default 2), with
     exponential backoff between attempts, then routes the final failure to the
@@ -3847,6 +3849,8 @@ def invoke_async_with_retry(func: dict, event: dict) -> None:
     real AWS's async-invocation path. Runs the retry loop in a background
     thread so callers stay non-blocking.
     """
+    invocation_id = request_id or new_uuid()
+
     def _run():
         config = func.get("config") or func
         account_id, region = _account_region_from_function_config(config)
@@ -3875,7 +3879,7 @@ def invoke_async_with_retry(func: dict, event: dict) -> None:
         attempt = 0
         throttles = 0
         while True:
-            last_result = _execute_function(func, event)
+            last_result = _execute_function(func, event, invocation_id)
             if last_result.get("throttle"):
                 # A throttled event goes back on the queue and is retried until it ages out, with a backoff that
                 # grows from the base; throttles do not count against MaximumRetryAttempts (Lambda async docs).
@@ -5560,7 +5564,7 @@ def executions_in_flight() -> tuple[int, dict]:
         return _inflight_total, dict(_inflight)
 
 
-def _execute_function(func: dict, event: dict) -> dict:
+def _execute_function(func: dict, event: dict, request_id: str | None = None) -> dict:
     """Dispatch an invocation to the right executor and emit CloudWatch Logs.
 
     - Image PackageType always uses the unified Docker RIE pool.
@@ -5577,10 +5581,10 @@ def _execute_function(func: dict, event: dict) -> dict:
     if _function_config_scope_mismatch(config):
         # Re-entered below under the right scope; counting here would double-book
         # the slot for a single invocation.
-        return _run_with_function_config_scope(config, _execute_function, func, event)
+        return _run_with_function_config_scope(config, _execute_function, func, event, request_id)
 
     # One invocation identity for the context, Runtime API and platform logs.
-    request_id = new_uuid()
+    request_id = request_id or new_uuid()
     started = time.time()
 
     # Concurrency is accounted here, the one point every executor passes
@@ -9005,7 +9009,7 @@ async def handle_function_url_request(
                                       anonymous=cfg.get("AuthType") == "NONE", trace_root=trace_root)
     event["requestContext"]["requestId"] = request_id
     exec_record = _execution_record_for_config(func_data, func_config)
-    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event,
+    result = await run_reentrant(_execute_function_with_config_scope, exec_record, event, request_id,
                                  thread_name="ministack-lambda-url")
 
     lineage = "%08x" % zlib.crc32(func_config.get("FunctionArn", func_name).encode())
