@@ -3716,10 +3716,8 @@ async def app(scope, receive, send):
         #   ws://<host>[:port]/_aws/execute-api/{apiId}/{stage}[/...]      (LocalStack-compat path)
         ws_headers = {}
         for name, value in scope.get("headers", []):
-            try:
-                ws_headers[name.decode("latin-1").lower()] = value.decode("utf-8")
-            except UnicodeDecodeError:
-                ws_headers[name.decode("latin-1").lower()] = value.decode("latin-1")
+            key, text = name.decode("latin-1").lower(), decode_header_value(value)
+            ws_headers[key] = f"{ws_headers[key]}{'; ' if key == 'cookie' else ', '}{text}" if key in ws_headers else text
         # WebSocket connect URLs are SigV4-presigned (credentials in query
         # params, not the header). Set the request's tenant scope so
         # account/region-scoped lookups resolve under the caller rather than the
@@ -3741,7 +3739,32 @@ async def app(scope, receive, send):
         if not parsed and not appsync_rt_m and not iot_ws_m:
             msg = await receive()
             if msg.get("type") == "websocket.connect":
-                await send({"type": "websocket.close", "code": 1008})
+                set_request_client_ip((scope.get("client") or ("127.0.0.1",))[0])
+                _get_module("alb").websocket_upgrade.set(scope["headers"])
+                response = "upgrade" in ws_headers and await _handle_alb_request(
+                    ws_host, ws_path, "GET", ws_headers, b"", ws_query, scope.get("query_string", b"").decode("utf-8"),
+                    scope["raw_path"].decode("ascii") if scope.get("raw_path") else None)
+                if not response:
+                    await send({"type": "websocket.close", "code": 1008})
+                elif response[0] == 101 and not isinstance(response[2], bytes):
+                    _, resp_headers, session = response
+                    chosen = resp_headers.pop("sec-websocket-protocol", None)
+                    if chosen is not None and chosen not in scope["subprotocols"]:
+                        resp_headers["Sec-WebSocket-Protocol"], chosen = chosen, None
+                    await send({"type": "websocket.accept", "headers": _asgi_header_list(resp_headers),
+                                "subprotocol": chosen})
+                    await session.runner(send, receive)
+                else:
+                    async def send_refusal(message):
+                        more_body = response[0] == 101 or message.get("more_body", False)
+                        await send({**message, "type": f"websocket.{message['type']}", "more_body": more_body})
+
+                    await _send_if_handled(send_refusal, response, receive)
+                    if response[0] == 101:
+                        try:
+                            await asyncio.wait_for(receive(), _get_module("alb").TARGET_IDLE_TIMEOUT)
+                        except asyncio.TimeoutError:
+                            pass
             return
         try:
             if parsed:
