@@ -33,7 +33,7 @@ import string
 import time
 import warnings
 from email.utils import formatdate
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, unquote, urlencode
 from xml.sax.saxutils import escape as _esc
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -718,8 +718,9 @@ def _condition_xml(c):
 
 
 # Rule transforms, stored and returned in the RuleTransform shape. The data
-# plane does not apply them: requests reach targets unrewritten. Codes,
-# messages and check order are as captured against AWS in us-east-1.
+# plane applies url-rewrite to the URL a forward action sends, and does not
+# apply host-header-rewrite. Codes, messages and check order are as captured
+# against AWS in us-east-1.
 _TRANSFORM_CONFIG_KEYS = {
     "url-rewrite": "UrlRewriteConfig",
     "host-header-rewrite": "HostHeaderRewriteConfig",
@@ -2390,8 +2391,21 @@ def _oidc_first(value):
 # Data-plane: action execution
 # ---------------------------------------------------------------------------
 
+def _url_rewritten(transforms, path, raw_path, query_params, raw_query_string):
+    """The path and query string a forward action sends after the rule's url-rewrite transform.
+    The regex runs on the path and query string together; `$1` in Replace is a capture group."""
+    for transform in transforms or []:
+        if transform["Type"] == "url-rewrite":
+            rewrite = transform["UrlRewriteConfig"]["Rewrites"][0]
+            replace = re.sub(r"\$(\d+)", r"\\g<\1>", rewrite["Replace"].replace("\\", "\\\\"))
+            url = (raw_path or path) + (f"?{raw_query_string}" if raw_query_string else "")
+            raw_path, _, raw_query_string = re.sub(rewrite["Regex"], replace, url, count=1).partition("?")
+            return unquote(raw_path), raw_path, parse_qs(raw_query_string, keep_blank_values=True), raw_query_string
+    return path, raw_path, query_params, raw_query_string
+
+
 async def _execute_actions(actions, method, path, headers, body, query_params, listener_port=80,
-                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None):
+                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None, transforms=None):
     """Run a rule's actions in Order until one produces a response.
 
     Authentication actions are gates: they either short-circuit with a redirect
@@ -2420,7 +2434,8 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
                 status, out_headers, out_body = await _execute_actions(
                     [a for a in ordered if int(a.get("Order", 1) or 1) > int(action.get("Order", 1) or 1)],
                     method, path, forwarded, body, query_params, listener_port, lb_arn=lb_arn,
-                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path)
+                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path,
+                    transforms=transforms)
                 out_headers = dict(out_headers or {})
                 existing = out_headers.get("Set-Cookie")
                 out_headers["Set-Cookie"] = ([existing] if isinstance(existing, str) else list(existing or [])) + refreshed
@@ -2428,6 +2443,8 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
             continue
         if atype == "forward":
             action = {**action, "TargetGroupArn": _forward_target_group(action)}
+            path, raw_path, query_params, raw_query_string = _url_rewritten(
+                transforms, path, raw_path, query_params, raw_query_string)
         tg = _tgs.get(action.get("TargetGroupArn", "")) if atype == "forward" else None
         if target_host and tg and tg.get("TargetType", "instance") in ("instance", "ip"):
             # Authentication used the client's Host; an instance or IP target gets the load balancer's.
@@ -2886,7 +2903,8 @@ async def _dispatch_request(lb, method, path, headers, body, query_params, port,
                 response = await _execute_actions(actions, method, path,
                                                   target_headers, body, query_params, port,
                                                   lb_arn=lb.get("LoadBalancerArn", ""), target_host=target_host,
-                                                  raw_query_string=raw_query_string, raw_path=raw_path)
+                                                  raw_query_string=raw_query_string, raw_path=raw_path,
+                                                  transforms=rule.get("Transforms"))
                 return _with_listener_response_headers(l_arn, _with_alb_server(response, l_arn))
 
     return _with_alb_server((502, {"Content-Type": "application/json"},
