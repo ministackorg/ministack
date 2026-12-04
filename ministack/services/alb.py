@@ -971,6 +971,9 @@ def _create_lb(params):
         lb["IpamPools"] = ipam_pools
     _lbs[arn] = lb
     _tags[arn] = _parse_tags(params)
+    if lb_type == "network":
+        from ministack.services import ec2
+        ec2.create_load_balancer_interfaces(f"ELB {prefix}/{name}/{lid}", lb["Subnets"], lb["SecurityGroups"])
     _lb_attrs[arn] = [
         {"Key": "access_logs.s3.enabled", "Value": "false"},
         {"Key": "deletion_protection.enabled", "Value": "false"},
@@ -1008,7 +1011,9 @@ def _describe_lbs(params):
 
 def _delete_lb(params):
     arn = _p(params, "LoadBalancerArn")
-    _lbs.pop(arn, None)
+    if _lbs.pop(arn, None):
+        from ministack.services import ec2
+        ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
     return _empty("DeleteLoadBalancer")
