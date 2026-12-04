@@ -241,6 +241,7 @@ from ministack.core.responses import (
     query_json_response,
     set_request_account_id,
     set_request_client_ip,
+    set_request_id,
     set_request_region,
     wants_query_json,
 )
@@ -3630,6 +3631,7 @@ async def app(scope, receive, send):
                            headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https")
 
     request_id = str(uuid.uuid4())
+    set_request_id(request_id)
 
     # If a /_ministack/reset is in flight, wait for it to finish before
     # serving this request. The lock is uncontended in steady state

@@ -15671,7 +15671,13 @@ def test_invocation_retains_alias_without_mutating_version(monkeypatch, asynchro
     monkeypatch.setattr(svc, "_proxy_url_for", lambda config: None)
     monkeypatch.setattr(svc, "_emit_lambda_logs", lambda *args, **kwargs: None)
     captured = []
-    monkeypatch.setattr(svc, "invoke_async_with_retry", lambda f, e: captured.append(svc._execute_function_with_config_scope(f, e)))
+    monkeypatch.setattr(
+        svc,
+        "invoke_async_with_retry",
+        lambda f, e, request_id=None: captured.append(
+            svc._execute_function_with_config_scope(f, e, request_id)
+        ),
+    )
     try:
         # Alternate aliases sharing one published version, including warm reuse.
         for qualifier in ["worker", "other", "1", "worker", None, "$LATEST"]:
@@ -16404,7 +16410,8 @@ def test_lambda_function_url_event_and_response_follow_aws(lam):
     name = f"fu-aws-{_uuid_mod.uuid4().hex[:10]}"
     code = ("import json\n"
             "def handler(event, context):\n"
-            "    return {'statusCode': 200, 'body': json.dumps(event)}\n")
+            "    return {'statusCode': 200,\n"
+            "            'body': json.dumps({**event, 'aws_request_id': context.aws_request_id})}\n")
     lam.create_function(FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
                         Code={"ZipFile": _make_zip(code)})
     try:
@@ -16421,6 +16428,7 @@ def test_lambda_function_url_event_and_response_follow_aws(lam):
             "203.0.113.9", "443", "https")
         assert event["requestContext"]["accountId"] == "anonymous"
         assert event["requestContext"]["requestId"] == request_id
+        assert event["aws_request_id"] == request_id
         assert trace.startswith(headers["x-amzn-trace-id"] + ";Parent=")
         assert len(resp.headers.get_all("x-amzn-RequestId")) == 1 and resp.headers.get("x-amz-request-id") is None
         assert re.fullmatch(r"Root=1-[0-9a-f]{8}-[0-9a-f]{24};Parent=[0-9a-f]{16};Sampled=0;Lineage=1:[0-9a-f]{8}:0", trace)
@@ -16757,3 +16765,129 @@ def test_lambda_bucket_hosts_only_grow():
     assert f"192.168.65.254\tnew.{h}" in c.hosts and f"fdc4::254\tnew.{h}" in c.hosts
     assert f"192.168.65.254\told.{h}" in c.hosts and "127.0.0.1\tlocalhost" in c.hosts
     assert lambda_svc._write_s3_bucket_hosts(c, h, ["new", "old"]) and c.writes == 1
+
+
+def test_invoke_request_id_matches_context_sync_and_stream(lam):
+    """Direct RequestResponse and InvokeWithResponseStream expose the execution's aws_request_id."""
+    name = f"reqid-sync-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    return {'request_id': context.aws_request_id}\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        seen_ids = []
+        for _ in range(2):
+            resp = lam.invoke(FunctionName=name, InvocationType="RequestResponse", LogType="Tail", Payload=b"{}")
+            req_id = resp["ResponseMetadata"]["RequestId"]
+            body = json.loads(resp["Payload"].read())
+            assert body["request_id"] == req_id
+            log_text = base64.b64decode(resp["LogResult"]).decode("utf-8", errors="replace")
+            assert f"REPORT RequestId: {req_id}" in log_text
+            seen_ids.append(req_id)
+        assert len(set(seen_ids)) == 2
+
+        stream_resp = lam.invoke_with_response_stream(FunctionName=name, Payload=b"{}")
+        stream_req_id = stream_resp["ResponseMetadata"]["RequestId"]
+        chunks = [ev["PayloadChunk"]["Payload"] for ev in stream_resp["EventStream"] if "PayloadChunk" in ev]
+        stream_body = json.loads(b"".join(chunks))
+        assert stream_body["request_id"] == stream_req_id
+        assert stream_req_id not in seen_ids
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_invoke_event_request_id_matches_context_and_concurrent(lam, logs):
+    """Async Event invocations (cold, warm, and concurrent) match ResponseMetadata.RequestId."""
+    name = f"reqid-async-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    print(f\"MARKER={event['id']} REQ_ID={context.aws_request_id}\", flush=True)\n"
+        "    return {'request_id': context.aws_request_id}\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        expected: dict[str, str] = {}
+        for seq in range(2):
+            marker = f"seq-{seq}"
+            resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=json.dumps({"id": marker}).encode())
+            assert resp["StatusCode"] == 202
+            expected[marker] = resp["ResponseMetadata"]["RequestId"]
+
+        def _fire(idx: int) -> tuple[str, str]:
+            marker = f"par-{idx}"
+            resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=json.dumps({"id": marker}).encode())
+            assert resp["StatusCode"] == 202
+            return marker, resp["ResponseMetadata"]["RequestId"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for marker, req_id in pool.map(_fire, range(4)):
+                expected[marker] = req_id
+
+        assert len(set(expected.values())) == len(expected)
+
+        observed: dict[str, str] = {}
+        deadline = time.time() + 15.0
+        while time.time() < deadline and len(observed) < len(expected):
+            try:
+                events = logs.filter_log_events(logGroupName=f"/aws/lambda/{name}", limit=1000).get("events", [])
+            except ClientError:
+                events = []
+            for ev in events:
+                for line in ev.get("message", "").splitlines():
+                    if "MARKER=" in line and "REQ_ID=" in line:
+                        parts = dict(tok.split("=", 1) for tok in line.strip().split() if "=" in tok)
+                        if "MARKER" in parts and "REQ_ID" in parts:
+                            observed[parts["MARKER"]] = parts["REQ_ID"]
+            if len(observed) < len(expected):
+                time.sleep(0.2)
+
+        assert observed == expected
+    finally:
+        lam.delete_function(FunctionName=name)
+
+
+def test_invoke_event_retry_reuses_request_id(lam, logs):
+    """Async Event retries keep the original Invoke RequestId across attempts."""
+    name = f"reqid-retry-{_uuid_mod.uuid4().hex[:8]}"
+    code = (
+        "def handler(event, context):\n"
+        "    print(f'ATTEMPT REQ_ID={context.aws_request_id}', flush=True)\n"
+        "    raise RuntimeError('boom')\n"
+    )
+    lam.create_function(
+        FunctionName=name, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler", Code={"ZipFile": _make_zip(code)}, Timeout=10,
+    )
+    try:
+        lam.put_function_event_invoke_config(FunctionName=name, MaximumRetryAttempts=1)
+        resp = lam.invoke(FunctionName=name, InvocationType="Event", Payload=b"{}")
+        assert resp["StatusCode"] == 202
+        expected_id = resp["ResponseMetadata"]["RequestId"]
+
+        seen_attempts: list[str] = []
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            try:
+                events = logs.filter_log_events(logGroupName=f"/aws/lambda/{name}", limit=1000).get("events", [])
+            except ClientError:
+                events = []
+            seen_attempts = []
+            for ev in events:
+                for line in ev.get("message", "").splitlines():
+                    if "ATTEMPT REQ_ID=" in line:
+                        seen_attempts.append(line.split("ATTEMPT REQ_ID=", 1)[1].strip())
+            if len(seen_attempts) >= 2:
+                break
+            time.sleep(0.2)
+
+        assert len(seen_attempts) == 2
+        assert seen_attempts == [expected_id, expected_id]
+    finally:
+        lam.delete_function(FunctionName=name)
