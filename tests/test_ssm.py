@@ -1659,3 +1659,37 @@ def test_ssm_create_document_refuses_reserved_prefixes(ssm):
         with pytest.raises(ClientError) as exc:
             ssm.create_document(Name=name, DocumentType="Automation", Content=doc)
         assert exc.value.response["Error"]["Code"] == "ValidationException"
+
+
+@pytest.mark.auth_contract
+def test_ssm_get_parameters_is_authorized_on_each_named_parameter(ssm, auth_enabled, iam_user):
+    """GetParameters is authorized on every name in Names, in request order, before any is looked up:
+    the first name the policy does not allow is the resource of the AccessDeniedException, found or not."""
+    prefix = f"/authz-names/{_uuid_mod.uuid4().hex[:8]}"
+    a, b, missing = f"{prefix}/a", f"{prefix}/b", f"{prefix}/does-not-exist"
+    account = boto3.client("sts", endpoint_url=os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566"),
+                           aws_access_key_id="test", aws_secret_access_key="test",
+                           region_name="us-east-1").get_caller_identity()["Account"]
+    arn = lambda name: f"arn:aws:ssm:us-east-1:{account}:parameter{name}"
+    for name in (a, b):
+        ssm.put_parameter(Name=name, Value="v", Type="String")
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Action": "ssm:GetParameters", "Resource": arn(a)}]})
+    client = user.client("ssm")
+    try:
+        if not auth_enabled:
+            got = client.get_parameters(Names=[a, b])
+            assert sorted(p["Name"] for p in got["Parameters"]) == [a, b]
+            return
+        got = client.get_parameters(Names=[a])
+        assert [p["Name"] for p in got["Parameters"]] == [a]
+        assert got["InvalidParameters"] == []
+        for names, denied in (([a, b], b), ([b, a], b), ([b], b), ([a, missing], missing)):
+            with pytest.raises(ClientError) as exc:
+                client.get_parameters(Names=names)
+            error = exc.value.response["Error"]
+            assert error["Code"] == "AccessDeniedException", names
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert f"ssm:GetParameters on resource: {arn(denied)} because" in error["Message"], names
+    finally:
+        ssm.delete_parameters(Names=[a, b])

@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **SSM — `GetParameters` authorization** — with `AUTH=true`, `GetParameters` was checked against `*`, so a policy scoped to parameter ARNs denied it. It is now checked against each name in `Names`, in request order, before any is looked up. The first name the policy does not allow is the resource of the `AccessDeniedException`, whether or not the parameter exists.
 - **SSM — `GetParametersByPath` on `/` and names without a leading slash** — a parameter whose name has no leading slash, such as `my-param`, was left out of `GetParametersByPath` with `Path` `/`. It is now listed as a root-level parameter, with `Recursive` `true` or `false`. Contributed by @ThiagoCampos-OS.
 - **EventBridge — API destination retries and dead-letter queue** — a failed call was logged and the event dropped. A timeout, `409`, `429` or `5xx` is now retried with doubling backoff within the target's `RetryPolicy`, then the event goes to its `DeadLetterConfig` queue with `ERROR_CODE` `UNKNOWN`, `EXHAUSTED_RETRY_CONDITION` and `RETRY_ATTEMPTS`. A `400` goes there at once with `INVALID_PARAMETER`, and any other status, a `401` on an API key or basic connection, or an inactive destination with `SDK_CLIENT_ERROR`. Reported by @hchan-varicent.
 
