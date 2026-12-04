@@ -1034,6 +1034,40 @@ def test_secretsmanager_put_secret_value_stages(sm):
     previous = sm.get_secret_value(SecretId="qa-sm-stages", VersionStage="AWSPREVIOUS")
     assert previous["SecretString"] == "v2"
 
+def test_secretsmanager_first_version_with_custom_stage_is_current(sm):
+    """The first version gets AWSCURRENT even when PutSecretValue names a custom label only (AWS capture, #2851)."""
+    sm.create_secret(Name="qa-sm-first-custom-stage")
+    try:
+        first = sm.put_secret_value(
+            SecretId="qa-sm-first-custom-stage", SecretString="placeholder", VersionStages=["MANAGED_PLACEHOLDER"],
+        )
+        assert first["VersionStages"] == ["AWSCURRENT", "MANAGED_PLACEHOLDER"]
+        current = sm.get_secret_value(SecretId="qa-sm-first-custom-stage")
+        assert current["VersionId"] == first["VersionId"]
+        assert current["SecretString"] == "placeholder"
+
+        second = sm.put_secret_value(
+            SecretId="qa-sm-first-custom-stage", SecretString="other", VersionStages=["OTHER_LABEL"],
+        )
+        assert second["VersionStages"] == ["OTHER_LABEL"]
+        assert sm.get_secret_value(SecretId="qa-sm-first-custom-stage")["SecretString"] == "placeholder"
+    finally:
+        sm.delete_secret(SecretId="qa-sm-first-custom-stage", ForceDeleteWithoutRecovery=True)
+
+def test_secretsmanager_put_secret_value_empty_version_stages(sm):
+    """VersionStages=[] is refused before the secret is looked up (AWS capture, #2851)."""
+    message = ("1 validation error detected: Value '[]' at 'versionStages' failed to satisfy constraint: "
+               "Member must have length greater than or equal to 1")
+    sm.create_secret(Name="qa-sm-empty-stages")
+    try:
+        for secret_id in ("qa-sm-empty-stages", "qa-sm-empty-stages-missing"):
+            with pytest.raises(ClientError) as exc:
+                _unvalidated_sm().put_secret_value(SecretId=secret_id, SecretString="v", VersionStages=[])
+            assert (_code(exc), exc.value.response["Error"]["Message"]) == ("ValidationException", message)
+        assert sm.list_secret_version_ids(SecretId="qa-sm-empty-stages")["Versions"] == []
+    finally:
+        sm.delete_secret(SecretId="qa-sm-empty-stages", ForceDeleteWithoutRecovery=True)
+
 def test_secretsmanager_list_secret_version_ids(sm):
     """ListSecretVersionIds returns all versions."""
     sm.create_secret(Name="qa-sm-versions", SecretString="initial")
