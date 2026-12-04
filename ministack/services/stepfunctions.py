@@ -154,6 +154,8 @@ def _get_mock_response(sm_name: str, test_case: str, state_name: str, attempt: i
 
 _state_machines = AccountRegionScopedDict()
 _executions = AccountRegionScopedDict()
+# The running execution's role, for integrations that act as it (AUTH=true).
+_execution_role_arn: contextvars.ContextVar[str] = contextvars.ContextVar("sfn_execution_role_arn", default="")
 # Continuation tokens are ephemeral, like AWS's 24-hour history tokens. Each
 # token fixes the history length so new events cannot shift reverse-order pages.
 _HISTORY_TOKEN_TTL_SECONDS = 24 * 60 * 60
@@ -1968,6 +1970,7 @@ def _run_execution(exec_arn):
         _fail_execution(execution, "StateMachineDeleted",
                         "State machine no longer exists")
         return
+    _execution_role_arn.set(sm.get("roleArn", ""))
 
     try:
         definition = json.loads(
@@ -6161,6 +6164,7 @@ def _invoke_events_put_events(resource, input_data):
     except ImportError:
         logger.warning("eventbridge module unavailable; returning passthrough")
         return input_data
+    _put_events_denial(input_data)
     status, _, body = eventbridge._put_events(input_data)
     result = json.loads(body) if body else {}
     if status >= 400:
@@ -6169,6 +6173,30 @@ def _invoke_events_put_events(resource, input_data):
             result.get("message", ""),
         )
     return result
+
+
+def _put_events_denial(input_data):
+    """Under AUTH=true, fail the task as AWS does when the execution role's policies deny the put on a bus."""
+    from ministack.app import AUTH
+    role_arn = _execution_role_arn.get()
+    if not AUTH or not role_arn:
+        return
+    from ministack.core.iam_actions import eventbridge_resource_arns, identity_denial_message
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
+
+    account, region = get_account_id(), get_region()
+    role = role_arn.rsplit("/", 1)[-1]
+    principal = f"arn:aws:sts::{account}:assumed-role/{role}/{new_uuid().replace('-', '')}"
+    policies = _gather_role_policies(role, account)
+    for bus_arn in eventbridge_resource_arns(json.dumps(input_data).encode(), region, account):
+        ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
+                          action="events:PutEvents", resource_arn=bus_arn, region=region)
+        if evaluate(ctx, policies).decision == "Deny":
+            raise _ExecutionError(
+                "EventBridge.AmazonEventBridgeException",
+                identity_denial_message("events:PutEvents", principal, bus_arn, True)
+                + f" (Service: AmazonEventBridge; Status Code: 400; Error Code: AccessDeniedException; "
+                f"Request ID: {new_uuid()}; Proxy: null)")
 
 
 _HTTP_TASK_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS")
