@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 import uuid
 import uuid as _uuid_mod
+import zlib
 from datetime import datetime
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit
 from xml.etree import ElementTree
@@ -4540,6 +4541,32 @@ def test_s3_list_parts_next_part_number_marker_on_every_page(s3):
             assert (r["NextPartNumberMarker"], r["IsTruncated"]) == (marker, truncated), kwargs
     finally:
         s3.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_list_parts_checksums_follow_the_upload_algorithm(s3):
+    """As captured on AWS (issue #2869): ListParts lists no part checksums for an upload created without a
+    checksum algorithm, and answers ChecksumAlgorithm and ChecksumType for one created with an algorithm."""
+    bucket = f"qa-s3-lp-checksum-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    body = b"x" * 1024
+    crc32 = base64.b64encode(zlib.crc32(body).to_bytes(4, "big")).decode()
+    try:
+        plain = s3.create_multipart_upload(Bucket=bucket, Key="plain")["UploadId"]
+        part = s3.upload_part(Bucket=bucket, Key="plain", UploadId=plain, PartNumber=1, Body=body, ChecksumCRC32=crc32)
+        assert part["ChecksumCRC32"] == crc32
+        listed = s3.list_parts(Bucket=bucket, Key="plain", UploadId=plain)
+        assert "ChecksumAlgorithm" not in listed and "ChecksumType" not in listed
+        assert "ChecksumCRC32" not in listed["Parts"][0]
+        s3.abort_multipart_upload(Bucket=bucket, Key="plain", UploadId=plain)
+
+        with_alg = s3.create_multipart_upload(Bucket=bucket, Key="alg", ChecksumAlgorithm="CRC32")["UploadId"]
+        s3.upload_part(Bucket=bucket, Key="alg", UploadId=with_alg, PartNumber=1, Body=body, ChecksumCRC32=crc32)
+        listed = s3.list_parts(Bucket=bucket, Key="alg", UploadId=with_alg)
+        assert (listed["ChecksumAlgorithm"], listed["ChecksumType"]) == ("CRC32", "COMPOSITE")
+        assert listed["Parts"][0]["ChecksumCRC32"] == crc32
+        s3.abort_multipart_upload(Bucket=bucket, Key="alg", UploadId=with_alg)
+    finally:
         s3.delete_bucket(Bucket=bucket)
 
 

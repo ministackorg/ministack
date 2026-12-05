@@ -9623,6 +9623,12 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
     SubElement(owner, "ID").text = _canonical_owner_id()
     SubElement(owner, "DisplayName").text = "ministack"
     SubElement(root, "StorageClass").text = upload.get("storage_class") or "STANDARD"
+    # S3 reports part checksums, ChecksumAlgorithm and ChecksumType only for an
+    # upload created with a checksum algorithm.
+    upload_algorithm = upload.get("checksum_algorithm")
+    if upload_algorithm:
+        SubElement(root, "ChecksumAlgorithm").text = upload_algorithm
+        SubElement(root, "ChecksumType").text = upload.get("checksum_type") or "COMPOSITE"
     SubElement(root, "PartNumberMarker").text = str(part_marker)
     SubElement(root, "MaxParts").text = str(max_parts)
 
@@ -9637,8 +9643,9 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
         SubElement(p, "LastModified").text = part.get("last_modified", now_iso())
         SubElement(p, "ETag").text = part["etag"]
         SubElement(p, "Size").text = str(part["size"])
-        for alg, value in (part.get("checksums") or {}).items():
-            SubElement(p, f"Checksum{alg}").text = value
+        part_checksum = (part.get("checksums") or {}).get(upload_algorithm) if upload_algorithm else None
+        if part_checksum:
+            SubElement(p, f"Checksum{upload_algorithm}").text = part_checksum
 
     page = sorted_parts[:max_parts]
     SubElement(root, "NextPartNumberMarker").text = str(page[-1] if page else 0)
