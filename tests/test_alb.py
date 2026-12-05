@@ -3858,3 +3858,32 @@ def test_elbv2_dataplane_applies_a_rules_url_rewrite(elbv2):
         elbv2.delete_rule(RuleArn=query_rule_arn)
         _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
         _stop_server(server)
+
+
+def test_elbv2_load_balancer_network_interfaces(elbv2, ec2):
+    """A network load balancer keeps one network interface per subnet, with its security groups, found by
+    description and subnet (AWS capture, #2854)."""
+    vpc = ec2.create_vpc(CidrBlock="10.77.0.0/16")["Vpc"]["VpcId"]
+    subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.77.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+    sg = ec2.create_security_group(GroupName="eni-nlb", Description="nlb", VpcId=vpc)["GroupId"]
+    lb_arn = elbv2.create_load_balancer(Name="eni-nlb", Type="network", Scheme="internal", Subnets=subnets,
+                                        SecurityGroups=[sg])["LoadBalancers"][0]["LoadBalancerArn"]
+    by_description = {"Name": "description", "Values": ["ELB " + lb_arn.split(":loadbalancer/")[1]]}
+    try:
+        for i, subnet in enumerate(subnets):
+            (eni,) = ec2.describe_network_interfaces(
+                Filters=[by_description, {"Name": "subnet-id", "Values": [subnet]}])["NetworkInterfaces"]
+            assert eni["SubnetId"] == subnet
+            assert eni["InterfaceType"] == "network_load_balancer"
+            assert eni["Status"] == "in-use"
+            assert eni["SourceDestCheck"] is False
+            assert eni["Groups"] == [{"GroupId": sg, "GroupName": "eni-nlb"}]
+            assert eni["PrivateIpAddress"].startswith(f"10.77.{i}.")
+    finally:
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        left = ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"]
+        ec2.delete_security_group(GroupId=sg)
+        for subnet in subnets:
+            ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)
+    assert left == []
