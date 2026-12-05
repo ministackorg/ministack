@@ -2534,6 +2534,37 @@ def _resolve_multipart_checksum_algorithm(headers: dict):
     return algorithm, None
 
 
+def _resolve_multipart_checksum_type(headers: dict, algorithm: str | None):
+    """Read the checksum type CreateMultipartUpload names for its parts.
+
+    Returns ``(type_or_None, error_response_or_None)``.  AWS honours the
+    requested type: a FULL_OBJECT upload's checksum is the checksum of the
+    whole object, not the digest-of-digests.  CRC64NVME has no composite
+    form, so it defaults to FULL_OBJECT when no type is given and refuses
+    an explicit COMPOSITE.  Every other algorithm defaults to COMPOSITE.
+    The type is meaningless without an algorithm, so it is ignored then.
+    """
+    if not algorithm:
+        return None, None
+    raw = headers.get("x-amz-checksum-type")
+    if not raw:
+        return "FULL_OBJECT" if algorithm == "CRC64NVME" else "COMPOSITE", None
+    checksum_type = raw.upper()
+    if checksum_type not in ("COMPOSITE", "FULL_OBJECT"):
+        return None, _error(
+            "InvalidRequest",
+            f"Invalid checksum type: {raw}. Valid values are COMPOSITE and FULL_OBJECT.",
+            400,
+        )
+    if checksum_type == "COMPOSITE" and algorithm == "CRC64NVME":
+        return None, _error(
+            "InvalidRequest",
+            "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.",
+            400,
+        )
+    return checksum_type, None
+
+
 def _resolve_part_checksums(body: bytes, headers: dict, upload: dict):
     """Build a part's checksum dict, validating whatever the caller supplied.
 
@@ -2628,8 +2659,8 @@ def _object_response_headers(obj: dict, bucket_name: str = "", key: str = "", in
         for alg, val in stored.items():
             h[f"x-amz-checksum-{alg.lower()}"] = val
         if stored:
-            # A single PutObject hashes the whole body; a completed multipart
-            # object hashes its parts' digests, which AWS names COMPOSITE.
+            # The stored type names how the checksum was built: FULL_OBJECT
+            # hashes the whole body, COMPOSITE hashes the parts' digests.
             h["x-amz-checksum-type"] = obj.get("checksum_type") or "FULL_OBJECT"
     return h
 
@@ -6086,6 +6117,7 @@ def _get_object_attributes(bucket_name: str, key: str, headers: dict, query_para
                     "last_modified": v["last_modified"],
                     "storage_class": v.get("storage_class") or "STANDARD",
                     "checksums": v.get("checksums") or {},
+                    "checksum_type": v.get("checksum_type"),
                     "parts": v.get("parts"),
                 }
                 break
@@ -6114,7 +6146,12 @@ def _get_object_attributes(bucket_name: str, key: str, headers: dict, query_para
         for alg, val in checksums.items():
             SubElement(cks, f"Checksum{alg}").text = val
         if checksums:
-            SubElement(cks, "ChecksumType").text = "COMPOSITE" if record.get("parts") else "FULL_OBJECT"
+                        # A completed multipart object reports the type it was created
+            # with; objects that predate the stored type fall back to the
+            # old parts-presence heuristic.
+            SubElement(cks, "ChecksumType").text = record.get("checksum_type") or (
+                "COMPOSITE" if record.get("parts") else "FULL_OBJECT"
+            )
     if "ObjectParts" in requested:
         _append_object_parts(root, record, headers)
     if "StorageClass" in requested:
@@ -6292,6 +6329,7 @@ def _version_entry_from_record(obj: dict, version_id: str, data) -> dict:
         "preserved_headers": obj.get("preserved_headers", {}),
         "storage_class": obj.get("storage_class") or "STANDARD",
         "checksums": obj.get("checksums") or {},
+        "checksum_type": obj.get("checksum_type"),
         "parts": obj.get("parts"),
         "replication_status": obj.get("replication_status"),
     }
@@ -9033,6 +9071,10 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     if csum_err:
         return csum_err
 
+    checksum_type, csum_err = _resolve_multipart_checksum_type(headers, checksum_algorithm)
+    if csum_err:
+        return csum_err
+
     # x-amz-tagging is validated here, as PutObject does, and stored on the
     # upload until CompleteMultipartUpload cuts the object's version.
     tags = None
@@ -9065,6 +9107,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
         "kms_key": sse_headers.get(_SSE_KMS_KEY_HEADER),
         "storage_class": storage_class,
         "checksum_algorithm": checksum_algorithm,
+        "checksum_type": checksum_type,
         "tags": tags,
         "lock_headers": {h: headers[h] for h in _OBJECT_LOCK_HEADERS if headers.get(h)},
         "canned_acl": canned_acl,
@@ -9081,7 +9124,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     csum_headers = {}
     if checksum_algorithm:
         csum_headers["x-amz-checksum-algorithm"] = checksum_algorithm
-        csum_headers["x-amz-checksum-type"] = "COMPOSITE"
+        csum_headers["x-amz-checksum-type"] = checksum_type
     return (200, {"Content-Type": "application/xml", **sse_headers, **csum_headers}, _xml_body(root))
 
 
@@ -9397,10 +9440,20 @@ def _complete_multipart_upload(
                 f"/{bucket_name}/{key}",
             )
 
-    composite = _composite_checksum(checksum_algorithm, part_digests)
+    combined = b"".join(combined_parts)
+    # The checksum kind follows the type the upload was created with: a
+    # FULL_OBJECT upload hashes the joined bytes directly, the same way a
+    # PutObject hashes its body, while a COMPOSITE upload hashes the parts'
+    # digests.  An upload created before this was recorded defaults to the
+    # old behaviour, COMPOSITE.
+    checksum_type = upload.get("checksum_type") or "COMPOSITE"
+    if checksum_type == "FULL_OBJECT":
+        object_checksum = _compute_s3_checksum(checksum_algorithm, combined)
+    else:
+        object_checksum = _composite_checksum(checksum_algorithm, part_digests)
     if checksum_algorithm:
         requested = (headers or {}).get(f"x-amz-checksum-{checksum_algorithm.lower()}")
-        if requested and requested != composite:
+        if requested and requested != object_checksum:
             return _error(
                 "BadDigest",
                 f"The {checksum_algorithm} you specified did not match the " f"calculated checksum.",
@@ -9411,7 +9464,6 @@ def _complete_multipart_upload(
     final_md5 = hashlib.md5(md5_digests).hexdigest()
     final_etag = f'"{final_md5}-{len(ordered_parts)}"'
 
-    combined = b"".join(combined_parts)
     obj = {
         "body": combined,
         "content_type": upload["content_type"],
@@ -9423,8 +9475,8 @@ def _complete_multipart_upload(
         "preserved_headers": upload.get("preserved_headers", {}),
         "storage_class": upload.get("storage_class") or "STANDARD",
         "parts": part_records,
-        "checksums": {checksum_algorithm: composite} if composite else {},
-        "checksum_type": "COMPOSITE" if composite else None,
+        "checksums": {checksum_algorithm: object_checksum} if object_checksum else {},
+        "checksum_type": checksum_type if object_checksum else None,
     }
     prior_obj = bucket["objects"].get(key)
     bucket["objects"][key] = obj
@@ -9486,9 +9538,9 @@ def _complete_multipart_upload(
     SubElement(root, "Bucket").text = bucket_name
     SubElement(root, "Key").text = key
     SubElement(root, "ETag").text = final_etag
-    if composite:
-        SubElement(root, f"Checksum{checksum_algorithm}").text = composite
-        SubElement(root, "ChecksumType").text = "COMPOSITE"
+    if object_checksum:
+        SubElement(root, f"Checksum{checksum_algorithm}").text = object_checksum
+        SubElement(root, "ChecksumType").text = checksum_type
     response = (200, resp_headers, _xml_body(root))
     # Retain the response so an idempotent retry (same upload id) replays it
     # rather than 404ing; the versioning block above is NOT re-run on replay,
@@ -9755,6 +9807,7 @@ def _object_meta_from_record(obj: dict) -> dict:
         "preserved_headers": obj.get("preserved_headers", {}),
         "storage_class": obj.get("storage_class", "STANDARD"),
         "checksums": obj.get("checksums", {}),
+        "checksum_type": obj.get("checksum_type"),
         "version_id": obj.get("version_id"),
     }
 
@@ -10058,6 +10111,7 @@ def _load_persisted_bucket(account_id, bucket_name, bucket_path):
             "preserved_headers": meta.get("preserved_headers", {}),
             "storage_class": meta.get("storage_class", "STANDARD"),
             "checksums": meta.get("checksums", {}),
+        "checksum_type": meta.get("checksum_type"),
         }
         if meta.get("version_id"):
             bucket["objects"][key]["version_id"] = meta["version_id"]
@@ -10082,6 +10136,7 @@ def _load_persisted_bucket(account_id, bucket_name, bucket_path):
                     "preserved_headers": meta.get("preserved_headers", {}),
                     "storage_class": meta.get("storage_class", "STANDARD"),
                     "checksums": meta.get("checksums", {}),
+                    "checksum_type": meta.get("checksum_type"),
                 }
             )
     # Delete markers whose data file is gone (a key that never held a body, or
