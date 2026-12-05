@@ -7204,7 +7204,9 @@ def _sm_secret_create(logical_id, props, stack_name):
     }
     if props.get("ReplicaRegions"):
         _sm_secret_replicate(name, props["ReplicaRegions"])
-    return name, {"Id": arn, "Arn": arn}
+    # The physical id, and so what Ref returns, is the secret's ARN: policies
+    # built from Ref (Resource: !Ref Secret) name it.
+    return arn, {"Id": arn, "Arn": arn}
 
 
 def _sm_secret_replicate(secret_id, regions):
@@ -7230,7 +7232,8 @@ def _sm_secret_update(physical_id, old_props, new_props, stack_name, logical_id=
     ignored.
     """
     name = new_props.get("Name") or _physical_name(stack_name, logical_id or physical_id)
-    secret = _sm._secrets.get(physical_id)
+    # The physical id is the ARN; a stack created before that holds the name.
+    _key, secret = _sm._resolve(physical_id)
     replaced = _rename_replacement(
         physical_id, old_props, new_props, stack_name, logical_id,
         name, secret.get("Name") if secret else None, _sm_secret_create, _sm_secret_delete,
@@ -7262,10 +7265,10 @@ def _sm_secret_update(physical_id, old_props, new_props, stack_name, logical_id=
 
 
 def _sm_secret_delete(physical_id, props):
-    secret = _sm._secrets.get(physical_id)
+    key, secret = _sm._resolve(physical_id)
     if secret is not None:
         # Takes the replicas and the resource policy down with the secret.
-        _sm._purge_secret(physical_id, secret)
+        _sm._purge_secret(key, secret)
 
 
 # --- Cognito UserPool ---
