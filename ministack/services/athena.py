@@ -2,7 +2,8 @@
 # Copies or substantial portions, including AI-assisted ports or rewrites, must retain this notice (see LICENSE).
 """
 Athena Service Emulator.
-JSON-based API via X-Amz-Target (AmazonAthena).
+JSON-based API via X-Amz-Target (AmazonAthena), plus the REST-JSON
+routes current AWS SDKs send (botocore >= 1.44.17).
 Uses DuckDB to actually execute SQL queries against S3 data (CSV/JSON/Parquet).
 Supports: StartQueryExecution, GetQueryExecution, GetQueryResults,
           StopQueryExecution, ListQueryExecutions,
@@ -26,7 +27,7 @@ import shutil
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
@@ -295,6 +296,159 @@ def _validate_tag_resource_arn(arn):
     return None
 
 
+# REST-JSON routes (botocore >= 1.44.17) for the operations this service
+# implements, taken from botocore's athena service model (protocol
+# rest-json). Each entry is (method, path template, action, URI members,
+# query members): URI members are captured from the path and query
+# members are read from query_params (parse_qs shape: name -> [values]),
+# so the handler receives the same `data` shape as the JSON protocol.
+# Only members the handlers read are listed; the rest are ignored.
+# Query kinds: "str" (first value), "int" (first value, coerced),
+# "list" (all values, e.g. repeated TagKeys).
+_REST_JSON_ROUTES = [
+    ("GET", "/workgroups", "ListWorkGroups", {}, []),
+    ("POST", "/workgroups", "CreateWorkGroup", {}, []),
+    ("GET", "/workgroups/{WorkGroup}", "GetWorkGroup", {"WorkGroup": "WorkGroup"}, []),
+    ("DELETE", "/workgroups/{WorkGroup}", "DeleteWorkGroup", {"WorkGroup": "WorkGroup"}, []),
+    ("PATCH", "/workgroups/{WorkGroup}", "UpdateWorkGroup", {"WorkGroup": "WorkGroup"}, []),
+    ("POST", "/query-executions", "StartQueryExecution", {}, []),
+    ("GET", "/query-executions", "ListQueryExecutions", {}, [("WorkGroup", "WorkGroup", "str")]),
+    ("GET", "/query-executions/{QueryExecutionId}", "GetQueryExecution", {"QueryExecutionId": "QueryExecutionId"}, []),
+    (
+        "GET",
+        "/query-executions/{QueryExecutionId}/results",
+        "GetQueryResults",
+        {"QueryExecutionId": "QueryExecutionId"},
+        [("MaxResults", "MaxResults", "int"), ("NextToken", "NextToken", "str")],
+    ),
+    (
+        "POST",
+        "/query-executions/{QueryExecutionId}/stop",
+        "StopQueryExecution",
+        {"QueryExecutionId": "QueryExecutionId"},
+        [],
+    ),
+    ("POST", "/named-queries", "CreateNamedQuery", {}, []),
+    ("GET", "/named-queries", "ListNamedQueries", {}, [("WorkGroup", "WorkGroup", "str")]),
+    ("GET", "/named-queries/{NamedQueryId}", "GetNamedQuery", {"NamedQueryId": "NamedQueryId"}, []),
+    ("DELETE", "/named-queries/{NamedQueryId}", "DeleteNamedQuery", {"NamedQueryId": "NamedQueryId"}, []),
+    ("POST", "/batch-get-named-queries", "BatchGetNamedQuery", {}, []),
+    ("POST", "/batch-get-query-executions", "BatchGetQueryExecution", {}, []),
+    ("POST", "/data-catalogs", "CreateDataCatalog", {}, []),
+    ("GET", "/data-catalogs", "ListDataCatalogs", {}, []),
+    ("GET", "/data-catalogs/{Name}", "GetDataCatalog", {"Name": "Name"}, []),
+    ("DELETE", "/data-catalogs/{Name}", "DeleteDataCatalog", {"Name": "Name"}, []),
+    ("PATCH", "/data-catalogs/{Name}", "UpdateDataCatalog", {"Name": "Name"}, []),
+    ("POST", "/workgroups/{WorkGroup}/prepared-statements", "CreatePreparedStatement", {"WorkGroup": "WorkGroup"}, []),
+    ("GET", "/workgroups/{WorkGroup}/prepared-statements", "ListPreparedStatements", {"WorkGroup": "WorkGroup"}, []),
+    (
+        "GET",
+        "/workgroups/{WorkGroup}/prepared-statements/{StatementName}",
+        "GetPreparedStatement",
+        {"WorkGroup": "WorkGroup", "StatementName": "StatementName"},
+        [],
+    ),
+    (
+        "DELETE",
+        "/workgroups/{WorkGroup}/prepared-statements/{StatementName}",
+        "DeletePreparedStatement",
+        {"WorkGroup": "WorkGroup", "StatementName": "StatementName"},
+        [],
+    ),
+    (
+        "GET",
+        "/data-catalogs/{CatalogName}/databases",
+        "ListDatabases",
+        {"CatalogName": "CatalogName"},
+        [("MaxResults", "MaxResults", "int"), ("NextToken", "NextToken", "str")],
+    ),
+    (
+        "GET",
+        "/data-catalogs/{CatalogName}/databases/{DatabaseName}",
+        "GetDatabase",
+        {"CatalogName": "CatalogName", "DatabaseName": "DatabaseName"},
+        [],
+    ),
+    (
+        "GET",
+        "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables",
+        "ListTableMetadata",
+        {"CatalogName": "CatalogName", "DatabaseName": "DatabaseName"},
+        [],
+    ),
+    (
+        "GET",
+        "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables/{TableName}",
+        "GetTableMetadata",
+        {"CatalogName": "CatalogName", "DatabaseName": "DatabaseName", "TableName": "TableName"},
+        [],
+    ),
+    ("POST", "/tags/{ResourceARN}", "TagResource", {"ResourceARN": "ResourceARN"}, []),
+    (
+        "DELETE",
+        "/tags/{ResourceARN}",
+        "UntagResource",
+        {"ResourceARN": "ResourceARN"},
+        [("TagKeys", "TagKeys", "list")],
+    ),
+    ("GET", "/tags/{ResourceARN}", "ListTagsForResource", {"ResourceARN": "ResourceARN"}, []),
+]
+
+
+def _match_rest_json_route(method, path, query_params):
+    """Match a REST-JSON request to (action, data members).
+
+    Returns ("", {}) when no implemented operation has that method+path.
+    Only the trailing {ResourceARN} capture takes the remainder of the
+    path (an ARN contains slashes); every other capture is exactly one
+    segment, so e.g. /workgroups/{WorkGroup} never swallows
+    /workgroups/{WorkGroup}/prepared-statements/{StatementName}.
+    """
+    segments = [s for s in path.split("/") if s != ""]
+    for route_method, template, action, uri_params, query_members in _REST_JSON_ROUTES:
+        if route_method != method:
+            continue
+        parts = [s for s in template.split("/") if s != ""]
+        greedy = parts and parts[-1] == "{ResourceARN}"
+        if greedy:
+            if len(segments) < len(parts):
+                continue
+        elif len(segments) != len(parts):
+            continue
+        captures = {}
+        matched = True
+        for i, part in enumerate(parts):
+            if part.startswith("{") and part.endswith("}"):
+                name = part[1:-1]
+                if greedy and i == len(parts) - 1:
+                    captures[name] = unquote("/".join(segments[i:]))
+                else:
+                    captures[name] = unquote(segments[i])
+            elif part != segments[i]:
+                matched = False
+                break
+        if not matched:
+            continue
+        data = {data_key: captures[name] for name, data_key in uri_params.items()}
+        for query_name, data_key, kind in query_members:
+            values = (query_params or {}).get(query_name)
+            if not values:
+                continue
+            if kind == "list":
+                data[data_key] = list(values)
+            elif kind == "int":
+                try:
+                    data[data_key] = int(values[0])
+                except (TypeError, ValueError):
+                    # Unparseable value: leave the key out so the
+                    # handler falls back to its default.
+                    continue
+            else:
+                data[data_key] = values[0]
+        return action, data
+    return "", {}
+
+
 async def handle_request(method, path, headers, body, query_params):
     # AWS pre-provisions "primary" workgroup + "AwsDataCatalog" in every
     # account. Seed them lazily per-tenant on first access.
@@ -308,6 +462,13 @@ async def handle_request(method, path, headers, body, query_params):
         data = json.loads(body) if body else {}
     except json.JSONDecodeError:
         return error_response_json("SerializationException", "Invalid JSON", 400)
+
+    if not action:
+        # REST-JSON (botocore >= 1.44.17) sends no X-Amz-Target: derive
+        # the action from the HTTP method + path and fold the URI/query
+        # members into `data` so handlers see the JSON-protocol shape.
+        action, rest_data = _match_rest_json_route(method, path, query_params)
+        data.update(rest_data)
 
     handlers = {
         "StartQueryExecution": _start_query_execution,
