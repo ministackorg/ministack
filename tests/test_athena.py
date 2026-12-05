@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import time
@@ -1504,3 +1505,279 @@ def test_athena_reads_avro_tables(athena, glue, s3, tmp_path):
     })
     assert _athena_rows(athena, "SELECT id, name FROM rows ORDER BY id", {"Database": database}) == (
         "SUCCEEDED", [["1", "a"], ["2", "b"]])
+
+
+# ---- REST-JSON (botocore >= 1.44.17, no X-Amz-Target) ----
+# Current AWS SDKs send Athena calls as HTTP routes (e.g. GET /workgroups)
+# with no X-Amz-Target header. These tests call handle_request directly,
+# so they cover the routing whatever botocore version the env pins.
+
+
+def _rest_json(method, path, body=None, query_params=None):
+    """Call athena.handle_request the way the REST-JSON SDKs do."""
+    from ministack.services import athena as service
+
+    payload = b"" if body is None else json.dumps(body).encode()
+    status, _headers, raw = asyncio.run(
+        service.handle_request(method, path, {}, payload, query_params or {})
+    )
+    return status, json.loads(raw)
+
+
+def test_athena_rest_json_list_work_groups():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        status, data = _rest_json("GET", "/workgroups")
+        assert status == 200
+        assert "primary" in [w["Name"] for w in data["WorkGroups"]]
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_workgroup_crud():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        status, _data = _rest_json(
+            "POST", "/workgroups", {"Name": "wg-rest", "Description": "d"}
+        )
+        assert status == 200
+        status, data = _rest_json("GET", "/workgroups/wg-rest")
+        assert status == 200
+        assert data["WorkGroup"]["Description"] == "d"
+        status, _data = _rest_json(
+            "PATCH", "/workgroups/wg-rest", {"Description": "d2"}
+        )
+        assert status == 200
+        status, data = _rest_json("GET", "/workgroups/wg-rest")
+        assert data["WorkGroup"]["Description"] == "d2"
+        status, _data = _rest_json("DELETE", "/workgroups/wg-rest")
+        assert status == 200
+        status, data = _rest_json("GET", "/workgroups/wg-rest")
+        assert status == 400
+        assert data["__type"] == "InvalidRequestException"
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_named_queries_and_catalogs():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        status, data = _rest_json("POST", "/named-queries", {
+            "Name": "nq-rest", "Database": "default",
+            "QueryString": "SELECT 1", "WorkGroup": "primary",
+        })
+        assert status == 200
+        qid = data["NamedQueryId"]
+        status, data = _rest_json("GET", f"/named-queries/{qid}")
+        assert status == 200
+        assert data["NamedQuery"]["Name"] == "nq-rest"
+        status, data = _rest_json(
+            "GET", "/named-queries", query_params={"WorkGroup": ["primary"]}
+        )
+        assert status == 200
+        assert qid in data["NamedQueryIds"]
+        status, _data = _rest_json("DELETE", f"/named-queries/{qid}")
+        assert status == 200
+        status, data = _rest_json("GET", f"/named-queries/{qid}")
+        assert status == 400
+
+        status, _data = _rest_json(
+            "POST", "/data-catalogs", {"Name": "cat-rest", "Type": "HIVE"}
+        )
+        assert status == 200
+        status, data = _rest_json("GET", "/data-catalogs/cat-rest")
+        assert status == 200
+        assert data["DataCatalog"]["Type"] == "HIVE"
+        status, _data = _rest_json(
+            "PATCH", "/data-catalogs/cat-rest",
+            {"Type": "HIVE", "Description": "d2"},
+        )
+        assert status == 200
+        status, data = _rest_json("GET", "/data-catalogs")
+        assert "cat-rest" in [c["CatalogName"] for c in data["DataCatalogsSummary"]]
+        status, _data = _rest_json("DELETE", "/data-catalogs/cat-rest")
+        assert status == 200
+        status, data = _rest_json("GET", "/data-catalogs/cat-rest")
+        assert status == 400
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_prepared_statements():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        status, _data = _rest_json(
+            "POST", "/workgroups/primary/prepared-statements",
+            {"StatementName": "ps-rest", "QueryStatement": "SELECT 1"},
+        )
+        assert status == 200
+        status, data = _rest_json(
+            "GET", "/workgroups/primary/prepared-statements/ps-rest"
+        )
+        assert status == 200
+        assert data["PreparedStatement"]["StatementName"] == "ps-rest"
+        status, data = _rest_json(
+            "GET", "/workgroups/primary/prepared-statements"
+        )
+        assert "ps-rest" in [
+            s["StatementName"] for s in data["PreparedStatements"]
+        ]
+        status, _data = _rest_json(
+            "DELETE", "/workgroups/primary/prepared-statements/ps-rest"
+        )
+        assert status == 200
+        status, data = _rest_json(
+            "GET", "/workgroups/primary/prepared-statements/ps-rest"
+        )
+        assert status == 400
+        assert data["__type"] == "ResourceNotFoundException"
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_query_results_pagination():
+    from ministack.services import athena as service
+
+    service.reset()
+    qid = "rest-pagination-qid"
+    try:
+        service._executions[qid] = {
+            "QueryExecutionId": qid,
+            "Status": {"State": "SUCCEEDED"},
+            "StatementType": "DML",
+            "WorkGroup": "primary",
+            "_results": {"columns": ["n"], "rows": [["1"], ["2"], ["3"]]},
+            "_column_types": ["integer"],
+        }
+        # MaxResults/NextToken arrive as query params; the header row
+        # rides on the first page without consuming budget.
+        status, page1 = _rest_json(
+            "GET", f"/query-executions/{qid}/results",
+            query_params={"MaxResults": ["1"]},
+        )
+        assert status == 200
+        rows1 = page1["ResultSet"]["Rows"]
+        assert [r["Data"][0]["VarCharValue"] for r in rows1] == ["n", "1"]
+        assert page1["NextToken"] == "1"
+        status, page2 = _rest_json(
+            "GET", f"/query-executions/{qid}/results",
+            query_params={"MaxResults": ["1"], "NextToken": ["1"]},
+        )
+        assert status == 200
+        rows2 = page2["ResultSet"]["Rows"]
+        assert [r["Data"][0]["VarCharValue"] for r in rows2] == ["2"]
+        assert page2["NextToken"] == "2"
+        status, page3 = _rest_json(
+            "GET", f"/query-executions/{qid}/results",
+            query_params={"MaxResults": ["10"], "NextToken": ["2"]},
+        )
+        assert status == 200
+        rows3 = page3["ResultSet"]["Rows"]
+        assert [r["Data"][0]["VarCharValue"] for r in rows3] == ["3"]
+        assert "NextToken" not in page3
+        status, data = _rest_json("GET", f"/query-executions/{qid}")
+        assert status == 200
+        assert data["QueryExecution"]["QueryExecutionId"] == qid
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_glue_metadata_routes():
+    from ministack.services import athena as service
+    from ministack.services import glue as glue_svc
+
+    service.reset()
+    glue_svc._databases["restdb"] = {"Name": "restdb"}
+    glue_svc._tables["restdb/t1"] = {
+        "Name": "t1",
+        "StorageDescriptor": {"Columns": [{"Name": "id", "Type": "int"}]},
+        "PartitionKeys": [],
+    }
+    try:
+        status, data = _rest_json(
+            "GET", "/data-catalogs/AwsDataCatalog/databases/restdb"
+        )
+        assert status == 200
+        assert data["Database"]["Name"] == "restdb"
+        status, data = _rest_json("GET", "/data-catalogs/AwsDataCatalog/databases")
+        assert status == 200
+        assert "restdb" in [d["Name"] for d in data["DatabaseList"]]
+        status, data = _rest_json(
+            "GET", "/data-catalogs/AwsDataCatalog/databases/restdb/tables/t1"
+        )
+        assert status == 200
+        assert data["TableMetadata"]["Name"] == "t1"
+        status, data = _rest_json(
+            "GET", "/data-catalogs/AwsDataCatalog/databases/restdb/tables"
+        )
+        assert status == 200
+        assert "t1" in [t["Name"] for t in data["TableMetadataList"]]
+    finally:
+        service.reset()
+        glue_svc._databases.pop("restdb", None)
+        glue_svc._tables.pop("restdb/t1", None)
+
+
+def test_athena_rest_json_tags_arn_with_slash():
+    from ministack.services import athena as service
+
+    service.reset()
+    arn = "arn:aws:athena:us-east-1:000000000000:workgroup/primary"
+    try:
+        status, _data = _rest_json(
+            "POST", f"/tags/{arn}", {"Tags": [{"Key": "env", "Value": "rest"}]}
+        )
+        assert status == 200
+        status, data = _rest_json("GET", f"/tags/{arn}")
+        assert status == 200
+        assert {"Key": "env", "Value": "rest"} in data["Tags"]
+        status, _data = _rest_json(
+            "DELETE", f"/tags/{arn}", query_params={"TagKeys": ["env"]}
+        )
+        assert status == 200
+        status, data = _rest_json("GET", f"/tags/{arn}")
+        assert data["Tags"] == []
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_unknown_route_is_invalid_action():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        # GetQueryResultStream is not implemented: same InvalidAction
+        # the service returned for every REST-JSON call before the fix.
+        status, data = _rest_json("GET", "/query-executions/abc/result-stream")
+        assert status == 400
+        assert data["__type"] == "InvalidAction"
+        assert data["message"] == "Unknown Athena action: "
+    finally:
+        service.reset()
+
+
+def test_athena_rest_json_does_not_break_x_amz_target():
+    from ministack.services import athena as service
+
+    service.reset()
+    try:
+        status, _headers, raw = asyncio.run(
+            service.handle_request(
+                "POST", "/", {"x-amz-target": "AmazonAthena.ListWorkGroups"},
+                b"{}", {},
+            )
+        )
+        assert status == 200
+        assert "primary" in [
+            w["Name"] for w in json.loads(raw)["WorkGroups"]
+        ]
+    finally:
+        service.reset()
