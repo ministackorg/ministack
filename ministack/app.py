@@ -3239,6 +3239,7 @@ async def _dispatch_service_request(
             s3_access_point_resources,
             s3_foreign_denial_message,
             s3_service_context,
+            ssm_parameter_arns,
             verified_access_resource_arns,
         )
         from ministack.core.iam_evaluator import AuthError, enforce, pin_request_caller
@@ -3397,6 +3398,17 @@ async def _dispatch_service_request(
                     denied = enforce(
                         access_key, iam_action, service, region,
                         resource_arn=extra_arn, service_context={**service_context, **entry_context},
+                    )
+                    if denied:
+                        resource_arn = extra_arn
+                        break
+            # GetParameters is authorized on each parameter it names.
+            if service == "ssm" and not denied:
+                for extra_arn in ssm_parameter_arns(
+                        iam_action.split(":", 1)[-1], body, region, get_account_id())[1:]:
+                    denied = enforce(
+                        access_key, iam_action, service, region,
+                        resource_arn=extra_arn, service_context=service_context,
                     )
                     if denied:
                         resource_arn = extra_arn
