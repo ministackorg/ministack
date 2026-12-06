@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.5.47] — 2026-12-06
+
 ### Added
 - **Athena — REST-JSON requests** — botocore 1.44.17 and later send Athena calls as REST-JSON routes, such as `GET /workgroups`, with no `X-Amz-Target`, and every call answered `InvalidAction` "Unknown Athena action: ". All 76 routes of the model are now read, and the JSON protocol keeps working for older SDKs. Reported by @DaviReisVieira.
 - **Query protocol — JSON answers** — a Query request whose `Accept` names `application/json` or `text/json` is answered in JSON: the result and `ResponseMetadata` under `<Operation>Response`, every output member present (`null` when absent), timestamps as epoch seconds, and errors as `Error` with `Code`, `Message` and `Type` plus `RequestId`, at the same status. `application/*`, `*/*` and the `x-amz-json` types stay XML, and EC2 always answers XML. Reported by @mnylen.
