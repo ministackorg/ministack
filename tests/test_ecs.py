@@ -4799,3 +4799,32 @@ def test_pinned_platform_pull_failure_says_the_pull_failed(caplog):
         ecs_service._run_docker_container(daemon, cdef, {"platform": "linux/arm64"})
     assert "pulling quay.io/permitio/pdp-v2:0.9.9 for linux/arm64 failed" in caplog.text
     assert "this host cannot run it" not in caplog.text
+
+
+@pytest.mark.data_plane
+def test_ecs_container_runs_the_task_definitions_entry_point(ecs):
+    """entryPoint replaces the image's entry point and gets the command as its arguments: the
+    shell runs the script and the task stops with its exit code, as a Fargate task does on AWS."""
+    cluster = f"entrypoint-{_uuid_mod.uuid4().hex[:8]}"
+    family = f"{cluster}-td"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=family, containerDefinitions=[{
+        "name": "app", "image": "alpine:latest", "essential": True,
+        "entryPoint": ["/bin/sh", "-c"], "command": ["echo started\nexit 3\n"]}])
+    task_arn = ecs.run_task(cluster=cluster, taskDefinition=family)["tasks"][0]["taskArn"]
+
+    def task():
+        return ecs.describe_tasks(cluster=cluster, tasks=[task_arn])["tasks"][0]
+
+    try:
+        _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=30)
+        assert task()["stopCode"] == "EssentialContainerExited"
+        assert task()["containers"][0]["exitCode"] == 3
+    finally:
+        # A container that exits by itself stays until the reaper's grace period ends.
+        import docker
+        for container in docker.from_env().containers.list(
+                all=True, filters={"label": f"com.amazonaws.ecs.task-arn={task_arn}"}):
+            container.remove(force=True)
+        ecs.deregister_task_definition(taskDefinition=f"{family}:1")
+        ecs.delete_cluster(cluster=cluster)
