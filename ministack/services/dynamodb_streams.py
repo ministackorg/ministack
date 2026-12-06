@@ -12,6 +12,7 @@ shard per stream; no duplicate storage).
 import base64
 import json
 import logging
+import re
 import time
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -206,6 +207,10 @@ def _list_streams(data):
     tables so we return everything in one page but still honour ``Limit``.
     """
     table_filter = data.get("TableName")
+    if table_filter is not None and not (isinstance(table_filter, str) and 3 <= len(table_filter) <= 255
+                                         and re.fullmatch(r"[A-Za-z0-9_.\-]+", table_filter)):
+        return error_response_json("ValidationException",
+                                   "TableName must be at least 3 characters long and at most 255 characters long", 400)
     limit = int(data.get("Limit", 100) or 100)
     exclusive_start = data.get("ExclusiveStartStreamArn")
 

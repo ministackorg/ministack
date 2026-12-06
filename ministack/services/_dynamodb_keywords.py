@@ -320,6 +320,9 @@ class _Parser:
         projections, count = None, False
         if self.at_op("*"):
             self.take()
+            if self.at_op(","):
+                raise _malformed("Other expressions may not be present in the select list when '*' is used "
+                                 "without dot notation.")
         else:
             projections = []
             while True:
@@ -336,6 +339,7 @@ class _Parser:
                 if not self.at_op(","):
                     break
                 self.take()
+            _check_select_list(projections)
         self.expect_word("FROM", "Unexpected term")
         table, index = self.table_path()
         self.refuse_alias()
@@ -357,6 +361,8 @@ class _Parser:
     def insert(self):
         self.take()
         self.expect_word("INTO", "Unexpected term")
+        if self.peek()[0] == "str":
+            raise _malformed("Expected identifier for simple path")
         table, index = self.table_path()
         if index is not None:
             raise _malformed("FROM clause may only contain a single table name")
@@ -506,7 +512,7 @@ class _Parser:
             while not self.at_op("}"):
                 key = self.take()
                 if key[0] != "str":
-                    raise _malformed("Unexpected term")
+                    self.refuse_map_key(key)
                 self.expect_op(":")
                 entries.append((key[1][1:-1].replace("''", "'"), self.expression()))
                 if not self.at_op(","):
@@ -525,9 +531,44 @@ class _Parser:
         kind = "list" if close == "]" else "bag"
         return (kind, items, tok, self.text[tok[3]:end[2]])
 
+    def refuse_map_key(self, key):
+        """A map key that is not a string: a keyword stops the parse, anything else is the wrong type."""
+        word = self.word(key)
+        if word in _KEY_KEYWORDS:
+            raise _malformed(_KEY_KEYWORDS[word])
+        kind = {"NULL": "NULL", "TRUE": "BOOL", "FALSE": "BOOL", "MISSING": "Missing"}.get(word)
+        if kind is None and key[0] in ("id", "qid"):
+            kind = "Id"
+        if kind is None and key[0] == "num":
+            kind = "INT" if key[1].isdigit() else "DECIMAL"
+        if kind is None:
+            raise _malformed("Unexpected term")
+        raise PartiqlError(f"Tuple keys must be of type String. Actual type: {kind} under root at "
+                           f"{self.position(key[2], key[3] - key[2])}")
+
+    def unsupported_value(self, node, path, in_bag=False):
+        """An INSERT literal member that is not a value: a name, a path, MISSING or a parameter."""
+        kind = node[0]
+        if kind == "path":
+            first = node[4] if len(node) > 4 else node[3]
+            name = "Id" if len(node[1]) == 1 else "Path"
+            length = (node[3] if name == "Id" else first) - node[2]
+            if path == "root" and name == "Id" and not in_bag:
+                name = node[1][0]
+            start = node[2]
+        elif kind == "missing" and len(node) > 1:
+            name, start, length = "Missing", node[1][2], node[1][3] - node[1][2]
+        elif kind == "lit" and node[2] == "param" and len(node) > 3:
+            name, start, length = "Parameter", node[3][2], 1
+        else:
+            return None
+        return PartiqlError(f"Unsupported data type: {name} under key {path} at {self.position(start, length)}")
+
     def literal_value(self, node, path):
         """The attribute value a literal denotes; numbers are checked where they sit."""
         kind = node[0]
+        if kind == "lit" and node[2] == "param" and path != "root":
+            raise self.unsupported_value(node, path)
         if kind == "lit":
             value = node[1]
             if "N" in value and node[2] == "num":
@@ -541,11 +582,23 @@ class _Parser:
         if kind == "list":
             return {"L": [self.literal_value(v, f"{path}[{i}]") for i, v in enumerate(node[1])]}
         if kind == "bag":
+            for i, v in enumerate(node[1]):
+                err = self.unsupported_value(v, path, in_bag=True) if v[0] in ("path", "missing") else None
+                if err and i == 0:
+                    start = v[2] if v[0] == "path" else v[1][2]
+                    length = (v[3] if v[0] == "path" else v[1][3]) - start
+                    raise PartiqlError("Unsupported data type in Bag. DynamoDB only supports either numbers or "
+                                       f"strings in bags at {self.position(start, length)}")
+                if err:
+                    raise err
             members = [self.literal_value(v, path) for v in node[1]]
             return _bag_av(members, [t.strip().strip("'") for t in node[3].split(",")] if node[3].strip() else [])
         if kind == "call":
             tok = node[3]
             raise PartiqlError(f"Unsupported data type: {node[1]} under key root at {self.position(tok[2], len(tok[1]))}")
+        err = self.unsupported_value(node, path)
+        if err:
+            raise err
         raise _malformed("Unexpected term")
 
     def assignment_value(self, target):
@@ -715,7 +768,7 @@ class _Parser:
             return ("lit", {"N": value}, "num")
         if kind == "op":
             if value == "?":
-                return ("lit", self.parameter(), "param")
+                return ("lit", self.parameter(), "param", tok)
             if value == "(":
                 self.take()
                 node = self.expression()
@@ -733,12 +786,12 @@ class _Parser:
             return ("lit", {"NULL": True}, "null")
         if word == "MISSING":
             self.take()
-            return ("missing",)
+            return ("missing", tok)
         if kind == "id" and self.peek(1)[1] == "(":
             return self.call()
         if kind in ("id", "qid"):
             start, parts, end = self.path()
-            return ("path", parts, start, end)
+            return ("path", parts, start, end, tok[3])
         raise self.term_error()
 
     def call(self):
@@ -752,6 +805,43 @@ class _Parser:
             self.take()
         self.expect_op(")")
         return ("call", tok[1].lower(), args, tok)
+
+
+_KEY_KEYWORDS = {
+    "VALUE": "Unexpected keyword", "SIZE": "Unexpected keyword", "VALUES": "Expected LEFT_PAREN for row value constructor",
+    "SELECT": "Unexpected term", "UPDATE": "Expected identifier for simple path", "DELETE": "Expected FROM after DELETE",
+    "AND": "Unexpected operator", "OR": "Unexpected operator",
+    "DATE": "Expected date string followed by the keyword DATE, found SYMBOL",
+    "TIME": "Expected time string followed by the keyword TIME OR TIME WITH TIME ZONE, found SYMBOL",
+    "CAST": "Missing left parenthesis after cast",
+}
+
+
+def _result_name(parts):
+    for i in range(len(parts) - 1, -1, -1):
+        if isinstance(parts[i], str):
+            return parts[i] + "".join(f"[{p}]" for p in parts[i + 1:])
+    return ""
+
+
+def _show_path(parts):
+    return "[" + ", ".join(f"[{p}]" if isinstance(p, int) else p for p in parts) + "]"
+
+
+def _check_select_list(projections):
+    """A select list may not name an attribute twice, nor a path beside its own prefix (the later one first)."""
+    seen = set()
+    for parts in projections:
+        name = _result_name(parts)
+        if name in seen:
+            raise PartiqlError(f"Duplicate identifiers in select clause: {name}")
+        seen.add(name)
+    for j, later in enumerate(projections):
+        for earlier in projections[:j]:
+            n = min(len(earlier), len(later))
+            if earlier[:n] == later[:n]:
+                raise PartiqlError("Two document paths overlap with each other; must remove or rewrite one of "
+                                   f"these paths; path one: {_show_path(later)}, path two: {_show_path(earlier)}")
 
 
 def _check_ordered(op, *operands):

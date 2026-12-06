@@ -31,7 +31,7 @@ import struct
 import threading
 import time
 from collections import defaultdict
-from decimal import Decimal, InvalidOperation
+from decimal import Context, Decimal, InvalidOperation
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake, spawn_background
@@ -274,6 +274,9 @@ _DDB_KEY_MAX_BYTES = 2048
 _DDB_SORT_KEY_MAX_BYTES = 1024
 # Document nesting depth limit (32 levels, leaf is at level 32 means 31 nesting levels for containers).
 _DDB_MAX_NESTING_DEPTH = 32
+
+
+_DDB_NUM = Context(prec=38)  # DynamoDB Numbers carry up to 38 significant digits
 
 
 def _ddb_canonicalize_number(s: str) -> str | None:
@@ -722,18 +725,14 @@ _UPDATE_SIZE_MSG = "Item size to update has exceeded the maximum allowed size"
 
 
 def _update_request_charge(expr: str, attr_values: dict, attr_names: dict, item_before: dict) -> int:
-    """UpdateItem's charge for the request: 3, plus 19 and the target and operands per SET or ADD,
-    1 and the target per REMOVE or DELETE. A target costs its first name and 4 plus each later
-    element; a path operand 1 and 14 plus each element; a value its size at every use; + and -
-    34 and 37, if_not_exists 39 and list_append 37 plus their operands."""
+    """What UpdateItem's SET and ADD clauses are given: every attribute name in the target path (aliases
+    resolved, list indexes free) plus each value operand, as given, at every use. Paths read from, the
+    key, REMOVE and DELETE cost nothing."""
     names = attr_names or {}
     values = attr_values or {}
 
-    def element(part):
-        return len(str(part)) if isinstance(part, int) else len(part.encode("utf-8"))
-
     def target_cost(path):
-        return element(path[0]) + sum(4 + element(p) for p in path[1:]) if path else 0
+        return sum(len(p.encode("utf-8")) for p in path if not isinstance(p, int))
 
     def operand(tokens):
         if not tokens:
@@ -742,9 +741,10 @@ def _update_request_charge(expr: str, attr_values: dict, attr_names: dict, item_
             return _attribute_value_size(values.get(tokens[0][1]))
         if tokens[0][0] == "IDENT" and len(tokens) > 1 and tokens[1][0] == "LPAREN":
             close = _find_matching_paren(tokens, 1)
-            args = sum(expression(arg) for arg in _split_by_comma(tokens[2:close]))
-            return {"if_not_exists": 39, "list_append": 37}.get(tokens[0][1], 0) + args
-        return 1 + sum(14 + element(p) for p in _parse_path_from_tokens(tokens, names))
+            return sum(expression(arg) for arg in _split_by_comma(tokens[2:close]))
+        if tokens[0][0] == "LPAREN":
+            return expression(tokens[1:_find_matching_paren(tokens, 0)])
+        return 0
 
     def expression(tokens):
         depth = 0
@@ -752,7 +752,7 @@ def _update_request_charge(expr: str, attr_values: dict, attr_names: dict, item_
             depth += tok[0] == "LPAREN"
             depth -= tok[0] == "RPAREN"
             if depth == 0 and tok[0] in ("PLUS", "MINUS") and i > 0:
-                return (34 if tok[0] == "PLUS" else 37) + operand(tokens[:i]) + operand(tokens[i + 1:])
+                return operand(tokens[:i]) + expression(tokens[i + 1:])
         return operand(tokens)
 
     clauses = []
@@ -761,24 +761,16 @@ def _update_request_charge(expr: str, attr_values: dict, attr_names: dict, item_
             clauses.append((tok[1].upper(), []))
         elif tok[0] != "EOF" and clauses:
             clauses[-1][1].append(tok)
-    size = 3
+    size = 0
     for clause, tokens in clauses:
         for action in _split_by_comma(tokens):
             if clause == "SET":
                 eq = next((i for i, t in enumerate(action) if t[0] == "EQ"), len(action))
-                size += 19 + target_cost(_parse_path_from_tokens(action[:eq], names)) + expression(action[eq + 1:])
+                size += target_cost(_parse_path_from_tokens(action[:eq], names)) + expression(action[eq + 1:])
             elif clause == "ADD":
                 path = _parse_path_from_tokens(action[:-1], names)
                 added = values.get(action[-1][1]) if action[-1][0] == "VALUE_REF" else None
-                current = _get_at_path(item_before, path) if path else None
-                if isinstance(added, dict) and isinstance(current, dict):
-                    (atype, members), = added.items()
-                    if atype in ("SS", "NS", "BS") and atype in current:
-                        added = {atype: [m for m in members if m not in current[atype]]}
-                size += 19 + target_cost(path) + _attribute_value_size(added)
-            else:
-                path_tokens = action[:-1] if clause == "DELETE" and action[-1][0] == "VALUE_REF" else action
-                size += 1 + target_cost(_parse_path_from_tokens(path_tokens, names))
+                size += target_cost(path) + _attribute_value_size(added)
     return size
 
 def _key_length_error(item: dict, pk_name: str | None, sk_name: str | None) -> tuple | None:
@@ -1210,13 +1202,50 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
     handler = handlers.get(action)
     if not handler:
         return error_response_json("UnknownOperationException", f"Unknown operation: {action}", 400)
+    err = _table_arn_error(action, data) or _table_accounts_error(action, data)
+    if err:
+        return _with_crc32(*err)
+    refs = _item_table_refs(action, data) if action in _ITEM_ACTIONS else []
     owner = _foreign_item_owner(action, data)
     if owner:
         with request_scope(owner, get_region()):
             status, resp_headers, resp_body = handler(data)
     else:
         status, resp_headers, resp_body = handler(data)
-    # Add CRC32 checksum — Go SDK v2 DynamoDB client validates this on Close()
+    if status == 200 and refs:
+        resp_body = _echo_table_arns(action, refs, resp_body)
+    return _with_crc32(status, resp_headers, resp_body)
+
+
+def _echo_table_arns(action, refs, resp_body):
+    """A response names each table the way the request did: by ARN when it was sent as an ARN."""
+    spelled = {}
+    for ref in refs:
+        if isinstance(ref, str) and ref.startswith("arn:"):
+            spec = _dynamodb_arn_spec(ref)
+            if spec and spec.resource.startswith("table/"):
+                spelled.setdefault(spec.resource[len("table/"):], ref)
+    if not spelled:
+        return resp_body
+    try:
+        payload = json.loads(resp_body)
+    except (TypeError, ValueError):
+        return resp_body
+    asked = set(refs)
+    capacity = payload.get("ConsumedCapacity")
+    for entry in capacity if isinstance(capacity, list) else [capacity] if isinstance(capacity, dict) else []:
+        name = entry.get("TableName")
+        if name in spelled and (name not in asked or action not in ("BatchGetItem", "BatchWriteItem")):
+            entry["TableName"] = spelled[name]
+    for field in ("Responses", "UnprocessedKeys", "UnprocessedItems", "ItemCollectionMetrics"):
+        mapping = payload.get(field)
+        if action in ("BatchGetItem", "BatchWriteItem") and isinstance(mapping, dict):
+            payload[field] = {spelled[k] if k in spelled and k not in asked else k: v for k, v in mapping.items()}
+    return json.dumps(payload)
+
+
+def _with_crc32(status, resp_headers, resp_body):
+    # Go SDK v2 DynamoDB client validates x-amz-crc32 on Close()
     import zlib
     body_bytes = resp_body if isinstance(resp_body, bytes) else resp_body.encode("utf-8")
     resp_headers["x-amz-crc32"] = str(zlib.crc32(body_bytes) & 0xFFFFFFFF)
@@ -1615,7 +1644,7 @@ def _create_table(data):
     if "TableName" not in data:
         return error_response_json("ValidationException",
             "The parameter 'TableName' is required but was not present in the request", 400)
-    name = data.get("TableName")
+    name = _normalize_table_name(data.get("TableName"))
     err = _validate_table_name(name)
     if err:
         return err
@@ -2272,6 +2301,9 @@ def _validate_projection_expression_syntax(expr: str) -> str | None:
     if not (c.isalnum() or c == "#" or c == "_"):
         near = s[: min(len(s), 2)]
         return f'Invalid ProjectionExpression: Syntax error; token: "{c}", near: "{near}"'
+    empty = re.search(r",(\s*),(\s*[^\s,]*)", s)
+    if empty:
+        return f'Invalid ProjectionExpression: Syntax error; token: ",", near: "{empty.group(0)}"'
     # Reserved-keyword scan on each unaliased root identifier.
     for path in (p.strip() for p in expr.split(",")):
         if not path:
@@ -2538,7 +2570,7 @@ def _get_item(data):
             result["Item"] = _apply_projection(item, data)
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
-    _add_consumed_capacity(result, data, name)
+    _add_consumed_capacity(result, data, name, read_bytes=_item_size_bytes(item) if item else 0)
     return json_response(result)
 
 
@@ -2716,7 +2748,8 @@ def _update_item(data):
         # targets resolved before a raise are still available; they are already
         # alias-resolved, so the expression is never scanned a second time.
         try:
-            item, updated_attrs = _apply_update_expression(item, update_expr, eav, ean, updated_attrs)
+            item, updated_attrs = _apply_update_expression(item, update_expr, eav, ean, updated_attrs,
+                                                           missing=existing is None)
         except ValueError as exc:
             return (_key_attribute_update_error(table, updated_attrs)
                     or error_response_json("ValidationException", str(exc), 400))
@@ -2724,6 +2757,11 @@ def _update_item(data):
         if key_err:
             return key_err
     elif attribute_updates:
+        given = sum(len(n.encode("utf-8")) + _attribute_value_size(u.get("Value"))
+                    for n, u in attribute_updates.items()
+                    if isinstance(u, dict) and (u.get("Action") or "PUT") in ("PUT", "ADD") and u.get("Value") is not None)
+        if given > _DDB_ITEM_MAX_BYTES:
+            return error_response_json("ValidationException", _UPDATE_SIZE_MSG, 400)
         try:
             item = _apply_attribute_updates(item, attribute_updates)
         except _AttributeUpdatesValidationError as exc:
@@ -2745,25 +2783,23 @@ def _update_item(data):
     if err:
         return err
 
-    _set_item(table, pk_val, sk_val, item)
-
-    event_name = "MODIFY" if old_item else "INSERT"
-    _emit_stream_event(name, event_name, old_item, item)
+    stores = existing is not None or not (update_expr and _update_only_takes_away(update_expr))
+    if stores:
+        _set_item(table, pk_val, sk_val, item)
+        _emit_stream_event(name, "MODIFY" if old_item else "INSERT", old_item, item)
 
     result = {}
     rv = data.get("ReturnValues", "NONE")
-    if rv == "ALL_NEW":
+    if not stores:
+        pass
+    elif rv == "ALL_NEW":
         result["Attributes"] = item
     elif rv == "ALL_OLD" and old_item:
         result["Attributes"] = old_item
-    elif rv == "UPDATED_OLD" and old_item:
-        result["Attributes"] = _diff_attributes(old_item, item, updated_attrs, return_old=True)
-    elif rv == "UPDATED_NEW":
-        # AWS omits Attributes from the response when the only operation was
-        # REMOVE — there are no "new" values to return.
-        new_attrs = _diff_attributes(old_item or {}, item, updated_attrs, return_old=False)
-        if new_attrs:
-            result["Attributes"] = new_attrs
+    elif rv in ("UPDATED_OLD", "UPDATED_NEW"):
+        attrs = _diff_attributes(old_item or {}, item, updated_attrs, return_old=rv == "UPDATED_OLD")
+        if attrs:
+            result["Attributes"] = attrs
     _add_consumed_capacity(result, data, name, write=True, old_item=old_item, new_item=item)
     _add_item_collection_metrics(result, data, table, item, key)
     return json_response(result)
@@ -3405,12 +3441,22 @@ def _scan(data):
 # PartiQL — ExecuteStatement
 # ---------------------------------------------------------------------------
 
+def _statement_length_error(statement, at):
+    if isinstance(statement, str) and len(statement) > 8192:
+        return error_response_json("ValidationException",
+            f"1 validation error detected: Value '{statement}' at '{at}' failed to satisfy constraint: "
+            "Member must have length less than or equal to 8192", 400)
+    return None
+
+
 def _execute_statement(data):
     statement = data.get("Statement", "")
     parameters = data.get("Parameters", [])
 
     if not statement or not statement.strip():
         return error_response_json("ValidationException", "Statement must not be null or empty", 400)
+    if err := _statement_length_error(statement, "statement"):
+        return err
     limit = data.get("Limit")
     if isinstance(limit, str):
         return error_response_json("SerializationException", "STRING_VALUE cannot be converted to Integer", 400)
@@ -3643,7 +3689,7 @@ def _partiql_select_index(table, parsed, data):
                         continue
                     leaf = _partiql_get_path(src, parts)
                     if leaf is not None:
-                        key = next((seg for seg in reversed(parts) if isinstance(seg, str)), attr)
+                        key = _pq_result_name(parts, attr)
                         row[key] = leaf
             items.append(row)
         else:
@@ -3698,7 +3744,7 @@ def _partiql_select(table, parsed):
                         continue
                     leaf = _partiql_get_path(it, parts)
                     if leaf is not None:
-                        key = next((seg for seg in reversed(parts) if isinstance(seg, str)), attr)
+                        key = _pq_result_name(parts, attr)
                         proj[key] = leaf
             projected.append(proj)
         filtered = projected
@@ -4035,7 +4081,7 @@ def _partiql_select_paged(table, parsed, data):
                         continue
                     leaf = _partiql_get_path(it, parts)
                     if leaf is not None:
-                        row[next((seg for seg in reversed(parts) if isinstance(seg, str)), attr)] = leaf
+                        row[_pq_result_name(parts, attr)] = leaf
             projected.append(row)
         items = projected
     payload = {"Items": items}
@@ -4371,6 +4417,9 @@ def _batch_execute_statement(data):
     if len(statements) > _DDB_BATCH_PARTIQL_MAX:
         return error_response_json("ValidationException",
             f"Member must have length less than or equal to {_DDB_BATCH_PARTIQL_MAX}", 400)
+    for i, stmt in enumerate(statements):
+        if err := _statement_length_error(stmt.get("Statement"), f"statements.{i + 1}.member.statement"):
+            return err
     responses = []
     rc = data.get("ReturnConsumedCapacity", "NONE")
     per_table_units: dict[str, float] = {}
@@ -4476,6 +4525,9 @@ def _execute_transaction(data):
         return error_response_json("ValidationException",
             f"Member must have length less than or equal to {_DDB_TXN_PARTIQL_MAX}", 400)
 
+    for i, stmt in enumerate(statements):
+        if err := _statement_length_error(stmt.get("Statement"), f"transactStatements.{i + 1}.member.statement"):
+            return err
     # ClientRequestToken idempotency parity with TransactWriteItems.
     crt = data.get("ClientRequestToken")
     signature = None
@@ -4590,7 +4642,8 @@ def _execute_transaction(data):
                 _items_replaced(tbl)
         idx, code, msg = failure
         reasons = [{"Code": "None"} for _ in statements]
-        reasons[idx] = {"Code": code.split("#")[-1], "Message": msg}
+        code = code.split("#")[-1]
+        reasons[idx] = {"Code": "ValidationError" if code == "ValidationException" else code, "Message": msg}
         # AWS returns TransactionCanceledException with per-statement reasons.
         body = json.dumps({
             "__type": "TransactionCanceledException",
@@ -4686,6 +4739,10 @@ def _parse_partiql(statement, parameters):
         if err:
             raise ValueError(err)
     parsed = parse_partiql_statement(statement, parameters)
+    for table in (parsed.get("table"), (parsed.get("select") or {}).get("table")):
+        if isinstance(table, str) and not (3 <= len(table) <= 255 and _TABLE_NAME_RE.match(table)):
+            raise ValueError("Table name should be within the length [3, 255] and only contain "
+                             "'a-z', 'A-Z', '0-9', '-', '_', '.'.")
     where = parsed.get("where")
     parsed["where_fn"] = (lambda item, _w=where: _pq_truthy(_pq_eval(_w, item))) if where is not None else None
     parsed["conditions"] = _pq_conditions(where)
@@ -4697,6 +4754,14 @@ def _parse_partiql(statement, parameters):
                              if inner.get("where") is not None else None)
         inner["conditions"] = _pq_conditions(inner.get("where"))
     return parsed
+
+
+def _pq_result_name(parts, default):
+    """The name a selected path comes back under: its last named step, with the indexes after it."""
+    for i in range(len(parts) - 1, -1, -1):
+        if isinstance(parts[i], str):
+            return parts[i] + "".join(f"[{p}]" for p in parts[i + 1:])
+    return default
 
 
 def _pq_path_text(parts):
@@ -4759,7 +4824,7 @@ def _pq_eval(node, item):
         left, right = _pq_eval(node[2], item), _pq_eval(node[3], item)
         if not (left and right and "N" in left and "N" in right):
             raise ValueError("An operand in the update expression has an incorrect data type")
-        total = Decimal(left["N"]) + Decimal(right["N"]) if node[1] == "+" else Decimal(left["N"]) - Decimal(right["N"])
+        total = (_DDB_NUM.add if node[1] == "+" else _DDB_NUM.subtract)(Decimal(left["N"]), Decimal(right["N"]))
         return {"N": _ddb_canonicalize_number(str(total)) or str(total)}
     if kind == "map":
         return {"M": {k: _pq_eval(v, item) for k, v in node[1]}}
@@ -4809,6 +4874,8 @@ def _pq_call(name, args, nodes):
         return None
     if name == "attribute_type":
         return _pq_bool(first is not None and second is not None and second.get("S") == next(iter(first)))
+    if name == "if_not_exists" and len(args) == 2:
+        return first if first is not None else second
     raise ValueError(f"Unsupported operation: {name}")
 
 
@@ -5067,6 +5134,25 @@ def _batch_get_item(data):
         if len(_bg_keys) > _DDB_BATCH_GET_MAX:
             return error_response_json("ValidationException",
                 f"1 validation error detected: Value at 'RequestItems.{_bg_table_name}.member.Keys' failed to satisfy constraint: Member must have length less than or equal to {_DDB_BATCH_GET_MAX}", 400)
+    # Duplicates, unparsable projections and the total key count are judged without the tables.
+    for cfg in request_items.values():
+        keys = cfg.get("Keys") if isinstance(cfg, dict) else None
+        seen = set()
+        for key in keys if isinstance(keys, list) else []:
+            sig = json.dumps(key, sort_keys=True)
+            if sig in seen:
+                return error_response_json("ValidationException", "Provided list of item keys contains duplicates", 400)
+            seen.add(sig)
+    for cfg in request_items.values():
+        _pe = (cfg.get("ProjectionExpression") or "").strip() if isinstance(cfg, dict) else ""
+        _pe_err = _validate_projection_expression_syntax(_pe) if _pe else None
+        if _pe_err:
+            return error_response_json("ValidationException", _pe_err, 400)
+        err = _projection_overlap_response(cfg) if _pe else None
+        if err:
+            return err
+    if sum(len(c.get("Keys") or []) for c in request_items.values() if isinstance(c, dict)) > _DDB_BATCH_GET_MAX:
+        return error_response_json("ValidationException", "Too many items requested for the BatchGetItem call", 400)
     # Non-existent table check before processing (AWS validates upfront).
     for table_name in request_items:
         if _normalize_table_name(table_name) not in _tables:
@@ -5102,6 +5188,7 @@ def _batch_get_item(data):
             return err
     responses = {}
     unprocessed = {}
+    units = {}
     for table_name, config in request_items.items():
         table = _tables.get(_normalize_table_name(table_name))
         if not table:
@@ -5122,7 +5209,15 @@ def _batch_get_item(data):
                 elif atg:
                     item = {k: item[k] for k in atg if k in item}
                 responses[table_name].append(item)
-    return json_response({"Responses": responses, "UnprocessedKeys": unprocessed})
+            units[table_name] = units.get(table_name, 0) + _read_blocks(_item_size_bytes(table["items"].get(pk_val, {}).get(sk_val) or {})) * (
+                1.0 if config.get("ConsistentRead") else 0.5)
+    result = {"Responses": responses, "UnprocessedKeys": unprocessed}
+    rc = data.get("ReturnConsumedCapacity", "NONE")
+    if rc in ("TOTAL", "INDEXES"):
+        result["ConsumedCapacity"] = [
+            {"TableName": t, "CapacityUnits": u, **({"Table": {"CapacityUnits": u}} if rc == "INDEXES" else {})}
+            for t, u in units.items()]
+    return json_response(result)
 
 
 # ---------------------------------------------------------------------------
@@ -5220,8 +5315,10 @@ def _transact_write_items(data):
             try:
                 probe, _ = _apply_update_expression(probe, op.get("UpdateExpression", ""),
                                                     op.get("ExpressionAttributeValues", {}),
-                                                    op.get("ExpressionAttributeNames", {}))
-            except ValueError:
+                                                    op.get("ExpressionAttributeNames", {}), missing=existing is None)
+            except ValueError as exc:
+                if "Incorrect operand type for operator or function" in str(exc):
+                    return error_response_json("ValidationException", str(exc), 400)
                 probe = None  # type errors surface in Phase 1 as cancellations
             if probe is not None:
                 msg = _index_key_empty_reason(tbl, probe, update_expr=True)
@@ -5267,7 +5364,7 @@ def _transact_write_items(data):
                 existing = tbl["items"].get(pk_val, {}).get(sk_val)
                 probe = copy.deepcopy(existing) if existing else dict(key_src)
                 try:
-                    probe, _ = _apply_update_expression(probe, ue, op.get("ExpressionAttributeValues", {}), op.get("ExpressionAttributeNames", {}))
+                    probe, _ = _apply_update_expression(probe, ue, op.get("ExpressionAttributeValues", {}), op.get("ExpressionAttributeNames", {}), missing=existing is None)
                 except ValueError as exc:
                     expr_reasons[idx] = str(exc)
                 else:
@@ -5354,7 +5451,9 @@ def _transact_write_items(data):
             item = copy.deepcopy(old_item) if old_item else dict(key)
             ue = op.get("UpdateExpression", "")
             if ue:
-                item, _ = _apply_update_expression(item, ue, op.get("ExpressionAttributeValues", {}), op.get("ExpressionAttributeNames", {}))
+                item, _ = _apply_update_expression(item, ue, op.get("ExpressionAttributeValues", {}), op.get("ExpressionAttributeNames", {}), missing=old_item is None)
+                if old_item is None and _update_only_takes_away(ue):
+                    continue
             _set_item(tbl, pk_val, sk_val, item)
             _emit_stream_event(table_name, "MODIFY" if old_item else "INSERT", old_item, item)
             _txn_write_effects.setdefault(table_name, []).append((old_item, item))
@@ -5594,6 +5693,10 @@ def _transact_write_action_error(op_type, op) -> tuple | None:
     """An action's own checks: expressions, then names, depth and values."""
     if not isinstance(op, dict):
         return None
+    if op_type == "Update" and isinstance(op.get("UpdateExpression"), str) and _update_request_charge(
+            op["UpdateExpression"], op.get("ExpressionAttributeValues"), op.get("ExpressionAttributeNames"), {}
+    ) > _DDB_ITEM_MAX_BYTES:
+        return error_response_json("ValidationException", _UPDATE_SIZE_MSG, 400)
     err = _expression_size_error(op, ("ConditionExpression", "UpdateExpression"),
                                  {"ConditionExpression": "figure", "UpdateExpression": "bare"})
     if err:
@@ -5691,7 +5794,7 @@ def _transact_cancel_response(total, failures, val_reasons):
 def _describe_ttl(data):
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
-        return error_response_json("ResourceNotFoundException", f"Table {name} not found", 400)
+        return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
     setting = _ttl_settings.get(name, {"TimeToLiveStatus": "DISABLED"})
     desc = {"TimeToLiveStatus": setting.get("TimeToLiveStatus", "DISABLED")}
     if "AttributeName" in setting:
@@ -5699,25 +5802,51 @@ def _describe_ttl(data):
     return json_response({"TimeToLiveDescription": desc})
 
 
+_TTL_CHANGE_INTERVAL = 3600
+
+
 def _update_ttl(data):
-    name = _normalize_table_name(data.get("TableName"))
-    if name not in _tables:
-        return error_response_json("ResourceNotFoundException", f"Table {name} not found", 400)
-    spec = data.get("TimeToLiveSpecification", {})
-    enabled = spec.get("Enabled", False)
-    attr_name = spec.get("AttributeName", "")
+    spec = data.get("TimeToLiveSpecification")
+    missing = (["timeToLiveSpecification"] if not isinstance(spec, dict) else
+               [m for k, m in (("Enabled", "timeToLiveSpecification.enabled"),
+                               ("AttributeName", "timeToLiveSpecification.attributeName")) if spec.get(k) is None])
+    if missing:
+        return error_response_json("ValidationException",
+            f"{len(missing)} validation error{'s' if len(missing) > 1 else ''} detected: "
+            + "; ".join(f"Value null at '{m}' failed to satisfy constraint: Member must not be null" for m in missing), 400)
+    enabled = spec.get("Enabled") is True
+    attr_name = spec.get("AttributeName")
     if not isinstance(attr_name, str) or attr_name == "":
         return error_response_json("ValidationException",
             "1 validation error detected: Value '' at 'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must have length greater than or equal to 1", 400)
+    if len(attr_name) > 255:
+        return error_response_json("ValidationException",
+            f"1 validation error detected: Value '{attr_name}' at 'timeToLiveSpecification.attributeName' failed to satisfy constraint: Member must have length less than or equal to 255", 400)
+    name = _normalize_table_name(data.get("TableName"))
+    if name not in _tables:
+        return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
+    current = _ttl_settings.get(name) or {"TimeToLiveStatus": "DISABLED"}
+    active = current.get("TimeToLiveStatus") in ("ENABLED", "ENABLING")
+    if active and current.get("AttributeName") != attr_name:
+        return error_response_json("ValidationException",
+            f"TimeToLive is active on a different AttributeName: current AttributeName is {current.get('AttributeName')}", 400)
+    if active and enabled:
+        return error_response_json("ValidationException", "TimeToLive is already enabled", 400)
+    if not active and not enabled:
+        return error_response_json("ValidationException", "TimeToLive is already disabled", 400)
+    if time.time() - current.get("_ModifiedAt", 0) < _TTL_CHANGE_INTERVAL:
+        return error_response_json("ValidationException",
+            "Time to live has been modified multiple times within a fixed interval", 400)
     _ttl_settings[name] = {
         "TimeToLiveStatus": "ENABLED" if enabled else "DISABLED",
         "AttributeName": attr_name,
+        "_ModifiedAt": time.time(),
     }
     # A global table's TTL settings are synchronized to every replica.
     for region in _replica_group(_tables[name]):
         if region != get_region():
             _ttl_settings.set_scoped(get_account_id(), region, name, dict(_ttl_settings[name]))
-    return json_response({"TimeToLiveSpecification": spec})
+    return json_response({"TimeToLiveSpecification": {"Enabled": enabled, "AttributeName": attr_name}})
 
 
 # ---------------------------------------------------------------------------
@@ -6241,6 +6370,103 @@ def _item_table_refs(action, data):
         return [detail.get("TableName") for item in (items if isinstance(items, list) else [])
                 if isinstance(item, dict) for detail in item.values() if isinstance(detail, dict)]
     return [data.get("TableName")]
+
+
+_ARN_FRAME = ("Valid ARN format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', "
+              "where Resource name must have length less than or equal to 255, "
+              "Resource name must have length greater than or equal to 3, "
+              "Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+")
+_BATCH_KEY_ARN = ("Map keys must satisfy constraint: [Valid resource name or resource arn must be given. "
+                  "Valid resource arn format is 'arn:<awsPartition>:<vendor>:<region>:<subscriber>:resourceType/resourceName', "
+                  "where Resource name must have length less than or equal to 255, "
+                  "Resource name must have length greater than or equal to 3, "
+                  "Resource name must satisfy regular expression pattern: [a-zA-Z0-9_.-]+]")
+_ARN_PARTITIONS = frozenset({"aws", "aws-cn", "aws-us-gov", "aws-iso", "aws-iso-b", "aws-iso-e", "aws-iso-f", "aws-eusc"})
+_TABLE_ARN_CONTROL_PLANE = frozenset({"CreateTable", "DescribeTable", "UpdateTable", "DeleteTable", "DescribeTimeToLive",
+                                      "UpdateTimeToLive", "DescribeContinuousBackups", "UpdateContinuousBackups",
+                                      "CreateBackup", "ListBackups"})
+
+
+def _table_arn_fault(arn: str) -> tuple[str, str | None] | None:
+    """(constraint, segment) for a TableName ARN DynamoDB refuses; segment names the in-'<arn>' form."""
+    parts = arn.split(":", 5)
+    if len(parts) != 6 or not all(parts[i] for i in (1, 2, 3)) or "/" not in parts[5]:
+        return _ARN_FRAME, None
+    _, partition, vendor, region, account, resource = parts
+    rtype, name = resource.split("/", 1)
+    if "/" in name or not name:
+        return _ARN_FRAME, None
+    if partition not in _ARN_PARTITIONS:
+        return "Invalid AWS partition", "AWS partition"
+    if vendor != "dynamodb":
+        return "Invalid vendor code", "vendor code"
+    if region != get_region():
+        return "Invalid AWS region", "AWS region"
+    if rtype != "table":
+        return "Invalid resource type", "resource type"
+    if len(name) < 3:
+        return "Table name of ARN must have length greater than or equal to 3", None
+    if len(name) > 255:
+        return "Table name of ARN must have length less than or equal to 255", None
+    if not _TABLE_NAME_RE.match(name):
+        return "Table name of ARN must satisfy regular expression pattern: [a-zA-Z0-9_.-]+", None
+    if not _DDB_ACCOUNT_RE.match(account):
+        return "Invalid subscriber ID", None
+    return None
+
+
+def _table_arn_error(action, data):
+    """The ValidationException for a table ARN in TableName, RequestItems or TransactItems, ahead of the handler."""
+    if not isinstance(data, dict):
+        return None
+    if action in ("BatchGetItem", "BatchWriteItem"):
+        items = data.get("RequestItems")
+        if not isinstance(items, dict):
+            return None
+        if any(isinstance(n, str) and n.startswith("arn:") and _table_arn_fault(n) for n in items):
+            echoed = json.dumps(items, separators=(",", ":"), ensure_ascii=False)
+            return error_response_json("ValidationException",
+                f"1 validation error detected: Value '{echoed}' at 'requestItems' failed to satisfy constraint: "
+                + _BATCH_KEY_ARN, 400)
+        return None
+    if action in ("TransactGetItems", "TransactWriteItems"):
+        items = data.get("TransactItems")
+        for i, item in enumerate(items if isinstance(items, list) else [], 1):
+            for op, detail in (item.items() if isinstance(item, dict) else ()):
+                ref = detail.get("TableName") if isinstance(detail, dict) else None
+                fault = _table_arn_fault(ref) if isinstance(ref, str) and ref.startswith("arn:") else None
+                if fault:
+                    where = f"transactItems.{i}.member.{op[:1].lower() + op[1:]}.tableName"
+                    return error_response_json("ValidationException",
+                        f"1 validation error detected: Value '{ref}' at '{where}' failed to satisfy constraint: {fault[0]}", 400)
+        return None
+    ref = data.get("TableName")
+    if (not isinstance(ref, str) or not ref.startswith("arn:")
+            or action not in _ITEM_ACTIONS and action not in _TABLE_ARN_CONTROL_PLANE):
+        return None
+    fault = _table_arn_fault(ref)
+    if not fault:
+        return None
+    constraint, segment = fault
+    if action in _TABLE_ARN_CONTROL_PLANE and segment:
+        return error_response_json("ValidationException",
+            f"1 validation error detected: Invalid {segment} in '{ref}'", 400)
+    return error_response_json("ValidationException",
+        f"1 validation error detected: Value '{ref}' at 'tableName' failed to satisfy constraint: {constraint}", 400)
+
+
+def _table_accounts_error(action, data):
+    """A batch or transaction must name tables of one account."""
+    if action not in ("BatchGetItem", "BatchWriteItem", "TransactGetItems", "TransactWriteItems"):
+        return None
+    owners = set()
+    for ref in _item_table_refs(action, data):
+        spec = _dynamodb_arn_spec(ref) if isinstance(ref, str) and ref.startswith("arn:") else None
+        owners.add(spec.account_id if spec else get_account_id())
+    if len(owners) > 1:
+        return error_response_json("ValidationException",
+            "Invalid request! All tables in the request must be from a single account.", 400)
+    return None
 
 
 def _foreign_item_owner(action, data) -> str | None:
@@ -6950,7 +7176,7 @@ def _create_backup(data):
             "LocalSecondaryIndexes": table.get("LocalSecondaryIndexes", []),
             "GlobalSecondaryIndexes": table.get("GlobalSecondaryIndexes", []),
             "StreamDescription": table.get("StreamSpecification"),
-            "TimeToLiveDescription": _ttl_settings.get(name),
+            "TimeToLiveDescription": {k: v for k, v in (_ttl_settings.get(name) or {}).items() if not k.startswith("_")} or None,
             "SSEDescription": table.get("SSEDescription"),
         },
         # Stash a deep snapshot of the items so Restore can rebuild the table.
@@ -7642,8 +7868,16 @@ def _update_syntax_error(expr: str) -> str | None:
                     fail()
                 take()
             else:
-                if not peek()[1].isdigit():
+                tok = peek()
+                if not tok[1].isdigit():
                     fail()
+                if len(tok[1]) > 1 and tok[1][0] == "0":
+                    tokens[pos:pos + 1] = [(tok[0], "0", tok[2], tok[2] + 1), (tok[0], tok[1][1:], tok[2] + 1, tok[3])]
+                    take()
+                    fail()
+                if int(tok[1]) > 2147483647:
+                    raise _ConditionSyntaxError(
+                        f"Invalid UpdateExpression: List index is not within the allowable range; index: [{tok[1]}]")
                 take()
                 take("op", "]")
 
@@ -7756,43 +7990,145 @@ def _evaluate_condition(expr, item, attr_values, attr_names,
 # Update expression
 # ---------------------------------------------------------------------------
 
-def _apply_update_expression(item, expr, attr_values, attr_names, updated_attrs=None):
-    item = copy.deepcopy(item)
+_INVALID_UPDATE_PATH = "The document path provided in the update expression is invalid for update"
+_UPDATE_WRONG_TYPE = "An operand in the update expression has an incorrect data type"
+
+
+def _update_only_takes_away(expr):
+    """An UpdateExpression of REMOVE and DELETE clauses only: on a key with no item it stores nothing."""
+    words = {t[1].upper() for t in _tokenize(expr) if t[0] == "IDENT" and t[1].upper() in _UPDATE_CLAUSES}
+    return bool(words) and words <= {"REMOVE", "DELETE"}
+
+
+def _show_update_path(path):
+    return "[" + ", ".join(f"[{p}]" if isinstance(p, int) else p for p in path) + "]"
+
+
+def _update_actions(tokens, attr_names):
+    """(clause, path, operand tokens) for every action, in the order the expression wrote them."""
+    actions, clause, current = [], None, []
+
+    def flush():
+        if clause is None:
+            return
+        for part in _split_by_comma(current):
+            if clause == "SET":
+                eq = next((i for i, t in enumerate(part) if t[0] == "EQ"), None)
+                if eq is not None:
+                    actions.append((clause, _parse_path_from_tokens(part[:eq], attr_names), part[eq + 1:]))
+            elif clause == "REMOVE":
+                actions.append((clause, _parse_path_from_tokens(part, attr_names), None))
+            else:
+                vi = next((i for i in range(len(part) - 1, -1, -1) if part[i][0] == "VALUE_REF"), None)
+                if vi is not None:
+                    actions.append((clause, _parse_path_from_tokens(part[:vi], attr_names), part[vi]))
+
+    for tok in tokens:
+        if tok[0] == "IDENT" and tok[1].upper() in ("SET", "REMOVE", "ADD", "DELETE"):
+            flush()
+            clause, current = tok[1].upper(), []
+        elif tok[0] != "EOF":
+            current.append(tok)
+    flush()
+    return [a for a in actions if a[1]]
+
+
+def _apply_update_expression(item, expr, attr_values, attr_names, updated_attrs=None, missing=False):
+    """Every clause reads and addresses the item as it stood before the update: list indexes are the
+    original positions, removals shift nothing another clause names, and SETs past the end of a list
+    append in index order (AWS capture, 2026-11-29)."""
+    work = copy.deepcopy(item)
     tokens = _tokenize(expr)
     err = _check_redundant_parens(tokens)
     if err:
         raise ValueError(err)
-    # Strip SET/REMOVE/ADD/DELETE clause keywords before reserved-word scanning;
-    # they're clause introducers, not user attribute names.
     scan_toks = [t for t in tokens if not (t[0] == "IDENT" and t[1].upper() in ("SET", "REMOVE", "ADD", "DELETE"))]
     err = _check_reserved_keyword_usage(scan_toks)
     if err:
         raise ValueError(err)
-    clauses = {}
-    current_clause = None
-    current_tokens = []
-    for tok in tokens:
-        if tok[0] == 'IDENT' and tok[1].upper() in ('SET', 'REMOVE', 'ADD', 'DELETE'):
-            if current_clause is not None:
-                clauses[current_clause] = current_tokens
-            current_clause = tok[1].upper()
-            current_tokens = []
-        elif tok[0] != 'EOF':
-            current_tokens.append(tok)
-    if current_clause is not None:
-        clauses[current_clause] = current_tokens
-
     updated_attrs = set() if updated_attrs is None else updated_attrs
+    actions = _update_actions(tokens, attr_names)
+    for _, path, _ in actions:
+        updated_attrs.add(tuple(path))
+    for j, (_, two, _) in enumerate(actions):
+        for _, one, _ in actions[:j]:
+            n = min(len(one), len(two))
+            if one[:n] == two[:n]:
+                raise ValueError(
+                    "Invalid UpdateExpression: Two document paths overlap with each other; must remove or "
+                    f"rewrite one of these paths; path one: {_show_update_path(one)}, path two: {_show_update_path(two)}")
+    for clause, _, operand in actions:
+        if clause in ("ADD", "DELETE"):
+            val = attr_values.get(operand[1])
+            op_type = _operand_type(val)
+            if val is not None and op_type not in (("N", "SS", "NS", "BS") if clause == "ADD" else ("SS", "NS", "BS")):
+                names = _AV_TYPE_NAMES if clause == "ADD" else _DELETE_OPERAND_TYPES
+                raise ValueError(
+                    "Invalid UpdateExpression: Incorrect operand type for operator or function; "
+                    f"operator: {clause}, operand type: {names.get(op_type, op_type)}, typeSet: ALLOWED_FOR_{clause}_OPERAND")
 
-    if 'SET' in clauses:
-        _apply_set(item, clauses['SET'], attr_values, attr_names, updated_attrs)
-    if 'REMOVE' in clauses:
-        _apply_remove(item, clauses['REMOVE'], attr_names, updated_attrs)
-    if 'ADD' in clauses:
-        _apply_add(item, clauses['ADD'], attr_values, attr_names, updated_attrs)
-    if 'DELETE' in clauses:
-        _apply_delete(item, clauses['DELETE'], attr_values, attr_names, updated_attrs)
-    return item, updated_attrs
+    pre = copy.deepcopy(item)
+    replaces, removals, appends = [], [], []
+    for clause, path, operand in actions:
+        if clause == "SET":
+            value = _eval_set_value(operand, pre, attr_values, attr_names)
+            if value is None:
+                continue
+        elif clause in ("ADD", "DELETE"):
+            value = attr_values.get(operand[1])
+            if value is None:
+                continue
+        last = path[-1]
+        if len(path) == 1:
+            container = work
+        else:
+            parent = _get_at_path(work, path[:-1])
+            kind = "L" if isinstance(last, int) else "M"
+            if not (isinstance(parent, dict) and kind in parent):
+                if missing and clause in ("REMOVE", "DELETE"):
+                    continue
+                raise ValueError(_INVALID_UPDATE_PATH)
+            container = parent[kind]
+        in_list = isinstance(container, list)
+        present = (0 <= last < len(container)) if in_list else last in container
+        existing = container[last] if present else None
+        if clause == "SET":
+            (replaces if present or not in_list else appends).append((container, last, _copy_attribute_value(value)))
+        elif clause == "REMOVE":
+            if present:
+                removals.append((container, last))
+        elif clause == "ADD":
+            op_type = _operand_type(value)
+            if existing is None:
+                (appends if in_list else replaces).append((container, last, _copy_attribute_value(value)))
+                continue
+            if _operand_type(existing) != op_type:
+                raise ValueError(_UPDATE_WRONG_TYPE)
+            if op_type == "N":
+                total = _DDB_NUM.add(Decimal(existing["N"]), Decimal(value["N"]))
+                new = {"N": _ddb_canonicalize_number(str(total)) or str(total)}
+            else:
+                new = {op_type: sorted(set(existing[op_type]) | set(value[op_type]))}
+            replaces.append((container, last, new))
+        else:
+            if existing is None:
+                continue
+            op_type = _operand_type(value)
+            if _operand_type(existing) != op_type:
+                raise ValueError(_UPDATE_WRONG_TYPE)
+            remaining = [s for s in existing[op_type] if s not in value[op_type]]
+            if remaining:
+                replaces.append((container, last, {op_type: remaining}))
+            else:
+                removals.append((container, last))
+
+    for container, key, value in replaces:
+        container[key] = value
+    for container, key in sorted(removals, key=lambda r: r[1] if isinstance(r[1], int) else -1, reverse=True):
+        container.pop(key) if isinstance(container, list) else container.pop(key, None)
+    for container, _, value in sorted(appends, key=lambda a: a[1]):
+        container.append(value)
+    return work, updated_attrs
 
 
 def _copy_attribute_value(value):
@@ -7802,36 +8138,6 @@ def _copy_attribute_value(value):
     if isinstance(value, list):
         return [_copy_attribute_value(v) for v in value]
     return value
-
-
-def _apply_set(item, tokens, attr_values, attr_names, updated_attrs):
-    # AWS semantics: all RHS references resolve against the pre-update snapshot
-    # of the item. Resolve every value first, then apply assignments — so
-    # `SET a = b, b = :v` sets `a` to the OLD value of `b`.
-    pre_snapshot = copy.deepcopy(item)
-    pending = []
-    for assignment in _split_by_comma(tokens):
-        eq_idx = None
-        for i, tok in enumerate(assignment):
-            if tok[0] == 'EQ':
-                eq_idx = i
-                break
-        if eq_idx is None:
-            continue
-        path_parts = _parse_path_from_tokens(assignment[:eq_idx], attr_names)
-        value = _eval_set_value(assignment[eq_idx + 1:], pre_snapshot, attr_values, attr_names)
-        if path_parts and value is not None:
-            # AWS rejects SET on a path whose intermediate ancestor doesn't exist.
-            if len(path_parts) > 1:
-                ancestor = _get_at_path(item, path_parts[:-1])
-                if ancestor is None:
-                    raise ValueError(
-                        f"The document path provided in the update expression is invalid for update: {'.'.join(str(p) for p in path_parts[:-1])}"
-                    )
-            pending.append((path_parts, value))
-            updated_attrs.add(tuple(path_parts))
-    for path_parts, value in pending:
-        _set_at_path(item, path_parts, _copy_attribute_value(value))
 
 
 def _eval_set_value(tokens, item, attr_values, attr_names):
@@ -7863,7 +8169,7 @@ def _eval_set_value(tokens, item, attr_values, attr_names):
             right = _eval_set_value(tokens[i + 1:], item, attr_values, attr_names)
             if left and right and "N" in left and "N" in right:
                 lv, rv = Decimal(left["N"]), Decimal(right["N"])
-                result = lv + rv if tok[0] == 'PLUS' else lv - rv
+                result = (_DDB_NUM.add if tok[0] == 'PLUS' else _DDB_NUM.subtract)(lv, rv)
                 # Validate AWS magnitude bounds on the result — anything past
                 # 9.9999E+125 / below 1E-130 raises "Number overflow".
                 canon = _ddb_canonicalize_number(str(result))
@@ -7915,104 +8221,18 @@ def _eval_set_value(tokens, item, attr_values, attr_names):
     return None
 
 
-def _apply_remove(item, tokens, attr_names, updated_attrs):
-    for path_tokens in _split_by_comma(tokens):
-        path = _parse_path_from_tokens(path_tokens, attr_names)
-        if path:
-            updated_attrs.add(tuple(path))
-            _remove_at_path(item, path)
-
-
 _AV_TYPE_NAMES = {
     "S": "STRING", "N": "NUMBER", "B": "BINARY",
     "SS": "STRING SET", "NS": "NUMBER SET", "BS": "BINARY SET",
     "M": "MAP", "L": "LIST", "BOOL": "BOOLEAN", "NULL": "NULL",
 }
+_DELETE_OPERAND_TYPES = {**_AV_TYPE_NAMES, "B": "Binary", "BOOL": "BOOL"}
 
 
 def _operand_type(av):
     if isinstance(av, dict) and len(av) == 1:
         return next(iter(av))
     return None
-
-
-def _apply_add(item, tokens, attr_values, attr_names, updated_attrs):
-    for part in _split_by_comma(tokens):
-        val_idx = None
-        for i in range(len(part) - 1, -1, -1):
-            if part[i][0] == 'VALUE_REF':
-                val_idx = i
-                break
-        if val_idx is None:
-            continue
-        path = _parse_path_from_tokens(part[:val_idx], attr_names)
-        add_val = attr_values.get(part[val_idx][1])
-        if not path or add_val is None:
-            continue
-        updated_attrs.add(tuple(path))
-
-        # ADD only accepts Number and set operands (parse-time in AWS), and the
-        # existing attribute must carry the same type (runtime in AWS).
-        op_type = _operand_type(add_val)
-        if op_type not in ("N", "SS", "NS", "BS"):
-            raise ValueError(
-                "Invalid UpdateExpression: Incorrect operand type for operator or function; "
-                f"operator: ADD, operand type: {_AV_TYPE_NAMES.get(op_type, op_type)}, typeSet: ALLOWED_FOR_ADD_OPERAND")
-        existing = _get_at_path(item, path)
-        if existing is not None and _operand_type(existing) != op_type:
-            raise ValueError("An operand in the update expression has an incorrect data type")
-
-        if "N" in add_val:
-            inc = Decimal(add_val["N"])
-            cur = Decimal(existing["N"]) if existing and "N" in existing else Decimal(0)
-            _set_at_path(item, path, {"N": str(cur + inc)})
-        elif "SS" in add_val:
-            cur = set(existing["SS"]) if existing and "SS" in existing else set()
-            _set_at_path(item, path, {"SS": sorted(cur | set(add_val["SS"]))})
-        elif "NS" in add_val:
-            cur = set(existing["NS"]) if existing and "NS" in existing else set()
-            _set_at_path(item, path, {"NS": sorted(cur | set(add_val["NS"]))})
-        elif "BS" in add_val:
-            cur = set(existing["BS"]) if existing and "BS" in existing else set()
-            _set_at_path(item, path, {"BS": sorted(cur | set(add_val["BS"]))})
-
-
-def _apply_delete(item, tokens, attr_values, attr_names, updated_attrs):
-    for part in _split_by_comma(tokens):
-        val_idx = None
-        for i in range(len(part) - 1, -1, -1):
-            if part[i][0] == 'VALUE_REF':
-                val_idx = i
-                break
-        if val_idx is None:
-            continue
-        path = _parse_path_from_tokens(part[:val_idx], attr_names)
-        del_val = attr_values.get(part[val_idx][1])
-        if not path or del_val is None:
-            continue
-        updated_attrs.add(tuple(path))
-
-        # DELETE only accepts set operands (parse-time in AWS), and the
-        # existing attribute must be a set of the same type (runtime in AWS).
-        op_type = _operand_type(del_val)
-        if op_type not in ("SS", "NS", "BS"):
-            # NOTE: real DynamoDB reports typeSet ALLOWED_FOR_ADD_OPERAND even for
-            # the DELETE operator (verified against real AWS), so we match that.
-            raise ValueError(
-                "Invalid UpdateExpression: Incorrect operand type for operator or function; "
-                f"operator: DELETE, operand type: {_AV_TYPE_NAMES.get(op_type, op_type)}, typeSet: ALLOWED_FOR_ADD_OPERAND")
-
-        existing = _get_at_path(item, path)
-        if existing is None:
-            continue
-        if _operand_type(existing) != op_type:
-            raise ValueError("An operand in the update expression has an incorrect data type")
-
-        remaining = [s for s in existing[op_type] if s not in del_val[op_type]]
-        if remaining:
-            _set_at_path(item, path, {op_type: remaining})
-        else:
-            _remove_at_path(item, path)
 
 
 # ---------------------------------------------------------------------------
@@ -8097,73 +8317,6 @@ def _get_at_path(item, path_parts):
             else:
                 return None
     return current
-
-
-def _set_at_path(item, path_parts, value):
-    if not path_parts:
-        return
-    if len(path_parts) == 1:
-        part = path_parts[0]
-        if isinstance(part, int):
-            if isinstance(item, dict) and "L" in item:
-                lst = item["L"]
-                # An index past the end appends the value.
-                if part >= len(lst):
-                    lst.append(value)
-                else:
-                    lst[part] = value
-        else:
-            if isinstance(item, dict):
-                if "M" in item:
-                    item["M"][part] = value
-                else:
-                    item[part] = value
-        return
-
-    first, rest = path_parts[0], path_parts[1:]
-    if isinstance(first, int):
-        if isinstance(item, dict) and "L" in item:
-            lst = item["L"]
-            while len(lst) <= first:
-                lst.append({"NULL": True})
-            child = lst[first]
-            if not isinstance(child, dict):
-                child = {"M": {}} if isinstance(rest[0], str) else {"L": []}
-                lst[first] = child
-            _set_at_path(child, rest, value)
-    else:
-        if isinstance(item, dict):
-            container = item.get("M") if "M" in item else item
-            if first not in container:
-                container[first] = {"L": []} if isinstance(rest[0], int) else {"M": {}}
-            _set_at_path(container[first], rest, value)
-
-
-def _remove_at_path(item, path_parts):
-    if not path_parts or not item:
-        return
-    if len(path_parts) == 1:
-        part = path_parts[0]
-        if isinstance(part, int):
-            if isinstance(item, dict) and "L" in item:
-                lst = item["L"]
-                if 0 <= part < len(lst):
-                    lst.pop(part)
-        elif isinstance(item, dict):
-            if "M" in item:
-                item["M"].pop(part, None)
-            else:
-                item.pop(part, None)
-        return
-
-    first, rest = path_parts[0], path_parts[1:]
-    if isinstance(first, int):
-        if isinstance(item, dict) and "L" in item and 0 <= first < len(item["L"]):
-            _remove_at_path(item["L"][first], rest)
-    elif isinstance(item, dict):
-        child = item["M"].get(first) if "M" in item else item.get(first)
-        if child is not None:
-            _remove_at_path(child, rest)
 
 
 # ---------------------------------------------------------------------------
@@ -9705,7 +9858,7 @@ def _apply_attribute_updates(item, attribute_updates):
             if value_type == "N":
                 inc = Decimal(value["N"])
                 cur = Decimal(existing["N"]) if existing and "N" in existing else Decimal(0)
-                item[attr_name] = {"N": str(cur + inc)}
+                item[attr_name] = {"N": str(_DDB_NUM.add(cur, inc))}
             else:
                 cur = set(existing[value_type]) if existing and value_type in existing else set()
                 item[attr_name] = {value_type: sorted(cur | set(value[value_type]))}
@@ -9806,8 +9959,13 @@ def _billed_item_bytes(table: dict, item: dict) -> int:
     return size
 
 
+def _read_blocks(nbytes: int) -> int:
+    """Reads are billed in 4 KB blocks, at least one, a missing item included."""
+    return max(1, -(-nbytes // 4096))
+
+
 def _add_consumed_capacity(result, data, table_name, write=False, old_item=None,
-                           new_item=None, index_name=None):
+                           new_item=None, index_name=None, read_bytes=0):
     rc = data.get("ReturnConsumedCapacity", "NONE")
     if rc == "NONE":
         return
@@ -9829,7 +9987,7 @@ def _add_consumed_capacity(result, data, table_name, write=False, old_item=None,
     else:
         # Eventually-consistent reads cost 0.5 RCU; strongly-consistent 1.0.
         consistent = data.get("ConsistentRead", False)
-        table_units = 1.0 if consistent else 0.5
+        table_units = _read_blocks(read_bytes) * (1.0 if consistent else 0.5)
         if index_name:
             # The index carries the read; the base table's share is 0.
             names_gsi = {i.get("IndexName") for i in table.get("GlobalSecondaryIndexes", []) or []}
@@ -9870,40 +10028,32 @@ def _extract_key_from_item(table, item):
 
 
 def _diff_attributes(old_item, new_item, updated_attrs, return_old=True):
-    """Return the old or new version of attributes that were updated.
-
-    - UPDATED_OLD: report the prior value of each updated attribute, omitting
-      additions where there was no prior value.
-    - UPDATED_NEW: report the new value of each updated attribute, omitting
-      removals where there is no new value (per AWS, REMOVE-only updates with
-      UPDATED_NEW omit Attributes entirely).
-    """
+    """The value at each updated path in one image, rebuilt with only those paths: map steps keep
+    their keys, list steps pack the named elements in index order (AWS capture, 2026-11-29)."""
     src = old_item if return_old else new_item
-    result = {}
+    tree = {}
     for path in updated_attrs:
-        if isinstance(path, str):
-            path = (path,)
-        top = path[0]
-        # Whole-attribute update, or a path with list indices: return the
-        # top-level attribute (AWS only fragments plain map paths).
-        if len(path) == 1 or not all(isinstance(part, str) for part in path):
-            v = src.get(top)
-            if v is not None:
-                result[top] = v
-            continue
-        # Nested map path: AWS returns only the changed fragment, e.g.
-        # SET parent.child = :v with UPDATED_NEW -> {parent: {M: {child: v}}}.
+        path = (path,) if isinstance(path, str) else tuple(path)
         v = _get_at_path(src, list(path))
         if v is None:
             continue
-        node = result.setdefault(top, {"M": {}})
-        if not (isinstance(node, dict) and set(node.keys()) == {"M"}):
-            continue  # whole attribute already reported
-        cur = node
-        for part in path[1:-1]:
-            cur = cur["M"].setdefault(part, {"M": {}})
-        cur["M"][path[-1]] = v
-    return result
+        node = tree
+        for step in path[:-1]:
+            node = node.setdefault(step, _UpdatedBranch())
+        node[path[-1]] = v
+
+    def pack(node):
+        if not isinstance(node, _UpdatedBranch):
+            return node
+        if all(isinstance(k, int) for k in node):
+            return {"L": [pack(node[k]) for k in sorted(node)]}
+        return {"M": {k: pack(v) for k, v in node.items()}}
+
+    return {k: pack(v) for k, v in tree.items()}
+
+
+class _UpdatedBranch(dict):
+    pass
 
 
 def reset():
