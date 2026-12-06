@@ -1762,6 +1762,23 @@ def enforce(access_key_id: str, iam_action: str, service: str,
                 result.resource_policy_arn = resource_arn
             result.principal_arn = principal.arn
             return result
+        if service == "dynamodb":
+            # Another account's table needs its resource policy, even for that account's root (AWS capture).
+            found = _resource_policy(service, resource_arn)
+            if found is None:
+                return None
+            root_ctx = EvalContext(principal_arn=principal.arn, principal_type=principal.type,
+                                   principal_account=principal.account, action=iam_action, resource_arn=resource_arn,
+                                   region=region, service_context=context, principal_keys=principal.keys)
+            result = evaluate_resource_policy(found[0] if iam_action in _DYNAMODB_ITEM_ACTIONS else "", root_ctx)
+            if result.decision == "Allow":
+                return None
+            if result.decision == "Deny":
+                result.resource_policy_arn = resource_arn
+            else:
+                result.no_resource_allow = True
+            result.principal_arn = principal.arn
+            return result
         if service != "s3" or "s3:dataaccesspointarn" in context:
             return None
         found = _resource_policy(service, resource_arn)
@@ -1801,7 +1818,7 @@ def enforce(access_key_id: str, iam_action: str, service: str,
         return result
     found = _resource_policy(service, resource_arn)
     if found is not None and service == "dynamodb" and iam_action not in _DYNAMODB_ITEM_ACTIONS:
-        found = None  # Only item calls reach another account's table by its ARN.
+        found = ("", found[1])  # Only item calls reach another account's table by its ARN.
     if found is not None and service == "s3" and "MultiRegionAccessPoint" in iam_action:
         found = None  # The MRAP policy governs data requests, not S3 Control's MRAP calls.
     if found is not None and service == "sns" and context.get("ministack:subscriptionowner") == principal.account:

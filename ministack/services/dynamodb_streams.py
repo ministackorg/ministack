@@ -21,8 +21,7 @@ from ministack.services import dynamodb as _ddb
 
 logger = logging.getLogger("dynamodb_streams")
 
-# Single synthetic shard per stream — MiniStack does not model shard splitting.
-_DEFAULT_SHARD_ID = "shardId-00000000000000000000-00000000"
+_STREAM_NOT_FOUND = "Requested resource not found: Stream does not exist"
 
 # "A shard iterator expires 15 minutes after it is returned to the requester."
 _ITERATOR_TTL_SECONDS = 15 * 60
@@ -41,7 +40,9 @@ _ITERATOR_TYPES = {
     "LATEST",
     "AT_SEQUENCE_NUMBER",
     "AFTER_SEQUENCE_NUMBER",
+    "AT_TIMESTAMP",
 }
+_BAD_PARAMS = "One or more parameter values were invalid: "
 
 
 async def handle_request(method, path, headers, body, query_params):
@@ -215,19 +216,18 @@ def _list_streams(data):
     exclusive_start = data.get("ExclusiveStartStreamArn")
 
     streams = []
-    names = sorted(_ddb._tables.keys())
+    names = set(_ddb._tables.keys()) | {c["TableName"] for _, c in _ddb._closed_streams.items()}
     if table_filter:
-        names = [n for n in names if n == table_filter]
+        names = {n for n in names if n == table_filter}
 
-    for name in names:
+    for name in sorted(names):
+        # A table's streams, the newest first, its earlier ones while they are retained.
+        mine = [(c["StreamLabel"], arn) for arn, c in _ddb.closed_streams_for(name)]
         info = _enabled_stream_info(name)
-        if info is None:
-            continue
-        streams.append({
-            "StreamArn": info["StreamArn"],
-            "TableName": info["TableName"],
-            "StreamLabel": info["StreamLabel"],
-        })
+        if info is not None:
+            mine.append((info["StreamLabel"], info["StreamArn"]))
+        for label, arn in sorted(mine, reverse=True):
+            streams.append({"StreamArn": arn, "TableName": name, "StreamLabel": label})
 
     if exclusive_start:
         idx = next((i for i, s in enumerate(streams) if s["StreamArn"] == exclusive_start), -1)
@@ -246,11 +246,11 @@ def _describe_stream(data):
     if not stream_arn:
         return error_response_json("ValidationException", "StreamArn is required", 400)
 
+    not_found = error_response_json(
+        "ResourceNotFoundException", f"Requested resource not found: Stream: {stream_arn} not found", 400)
     source = _request_stream_source(stream_arn)
     if source is None:
-        return error_response_json(
-            "ResourceNotFoundException", f"Stream not found: {stream_arn}", 400
-        )
+        return not_found
     spec, table_name = source
 
     info = _enabled_stream_info(table_name, account_id=spec.account_id, region=spec.region)
@@ -258,16 +258,14 @@ def _describe_stream(data):
     if info is None or info["StreamArn"] != stream_arn:
         closed = _ddb.closed_stream(stream_arn)
         if closed is None:
-            return error_response_json(
-                "ResourceNotFoundException", f"Stream not found: {stream_arn}", 400
-            )
+            return not_found
         info = closed
 
     records = closed["records"] if closed else _records_for(spec.account_id, spec.region, table_name)
     starting_seq = records[0]["dynamodb"]["SequenceNumber"] if records else None
 
     shard: dict = {
-        "ShardId": _DEFAULT_SHARD_ID,
+        "ShardId": _ddb.stream_shard_id(stream_arn),
         "SequenceNumberRange": {},
     }
     if starting_seq:
@@ -313,12 +311,13 @@ def _describe_stream(data):
 
 def _get_shard_iterator(data):
     stream_arn = data.get("StreamArn")
-    shard_id = data.get("ShardId") or _DEFAULT_SHARD_ID
-    if shard_id != _DEFAULT_SHARD_ID:
-        return _shard_not_found()
+    shard_id = data.get("ShardId")
     iterator_type = data.get("ShardIteratorType")
     seq_number = data.get("SequenceNumber")
+    timestamp = data.get("Timestamp")
 
+    if isinstance(timestamp, str):
+        return error_response_json("SerializationException", "STRING_VALUE cannot be converted to Date", 400)
     if not stream_arn:
         return error_response_json("ValidationException", "StreamArn is required", 400)
     if iterator_type not in _ITERATOR_TYPES:
@@ -327,25 +326,36 @@ def _get_shard_iterator(data):
             f"ShardIteratorType must be one of {sorted(_ITERATOR_TYPES)}",
             400,
         )
+    if iterator_type == "AT_TIMESTAMP":
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool) or timestamp <= 0:
+            return error_response_json("ValidationException",
+                _BAD_PARAMS + "Valid timestamp must be provided when the iterator type is AT_TIMESTAMP", 400)
+        if seq_number is not None:
+            return error_response_json("ValidationException",
+                _BAD_PARAMS + "SequenceNumber should not be passed for this iterator type", 400)
+        if timestamp > time.time():
+            return error_response_json("ValidationException",
+                _BAD_PARAMS + "Timestamp parameter cannot be greater than the current timestamp", 400)
+    elif timestamp is not None:
+        return error_response_json("ValidationException",
+            _BAD_PARAMS + "Timestamp should not be passed for this iterator type", 400)
 
     source = _request_stream_source(stream_arn)
     if source is None:
-        return error_response_json(
-            "ResourceNotFoundException", f"Stream not found: {stream_arn}", 400
-        )
+        return error_response_json("ResourceNotFoundException", _STREAM_NOT_FOUND, 400)
     spec, table_name = source
 
     info = _enabled_stream_info(table_name, account_id=spec.account_id, region=spec.region)
     if info is None or info["StreamArn"] != stream_arn:
         closed = _ddb.closed_stream(stream_arn)
         if closed is None:
-            return error_response_json(
-                "ResourceNotFoundException", f"Stream not found: {stream_arn}", 400
-            )
+            return error_response_json("ResourceNotFoundException", _STREAM_NOT_FOUND, 400)
         records, horizon = closed["records"], closed["trimmed"]
     else:
         records = _records_for(spec.account_id, spec.region, table_name)
         horizon = _horizon(spec.account_id, spec.region, table_name)
+    if shard_id != _ddb.stream_shard_id(stream_arn):
+        return _shard_not_found()
     position = horizon
     if iterator_type == "TRIM_HORIZON":
         position = horizon
@@ -370,6 +380,12 @@ def _get_shard_iterator(data):
                 400,
             )
         position = horizon + (idx if iterator_type == "AT_SEQUENCE_NUMBER" else idx + 1)
+    elif iterator_type == "AT_TIMESTAMP":
+        # The first record written at or after the time; a sequence number leads with its write time in ms.
+        at_ms = timestamp * 1000
+        idx = next((i for i, r in enumerate(records)
+                    if int(r["dynamodb"]["SequenceNumber"][:20]) >= at_ms), len(records))
+        position = horizon + idx
 
     iterator = _encode_iterator(
         table_name,
@@ -412,13 +428,13 @@ def _get_records(data):
         )
 
     table_name = decoded["t"]
-    shard_id = decoded.get("s", _DEFAULT_SHARD_ID)
-    if shard_id != _DEFAULT_SHARD_ID:
-        return _shard_not_found()
+    shard_id = decoded.get("s")
     position = int(decoded.get("p", 0))
     account_id = decoded.get("a", get_account_id())
     region = decoded.get("r", get_region())
     stream_arn = decoded.get("arn")
+    if stream_arn and shard_id != _ddb.stream_shard_id(stream_arn):
+        return _shard_not_found()
 
     if account_id != get_account_id() or region != get_region():
         return error_response_json(

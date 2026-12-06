@@ -8660,6 +8660,7 @@ def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, co
     past `MaximumRecordAgeInSeconds` (`MaxRecordAgeExceeded`) or exhausts its
     retries (`RetryAttemptsExhausted`). Matches the AWS `DDBStreamBatchInfo`
     destination-record shape; the records themselves are not included."""
+    from ministack.services import dynamodb as _ddb
     dest = ((esm.get("DestinationConfig") or {}).get("OnFailure") or {}).get("Destination")
     if not dest:
         return
@@ -8686,7 +8687,7 @@ def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, co
         "version": "1.0",
         "timestamp": _iso(now),
         "DDBStreamBatchInfo": {
-            "shardId": "shardId-00000000000000000000-00000000",
+            "shardId": _ddb.stream_shard_id(stream_arn),
             "startSequenceNumber": str(first.get("SequenceNumber", "")),
             "endSequenceNumber": str(last.get("SequenceNumber", "")),
             "approximateArrivalOfFirstRecord": _iso(first.get("ApproximateCreationDateTime", now)),

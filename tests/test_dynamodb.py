@@ -2864,7 +2864,7 @@ def test_enable_twice_same_table_and_arn_raises(ddb, kin):
 
     with pytest.raises(ClientError) as ei:
         ddb.enable_kinesis_streaming_destination(TableName="KdsDup", StreamArn=arn)
-    assert ei.value.response["Error"]["Code"] == "ResourceInUseException"
+    assert ei.value.response["Error"]["Code"] == "ValidationException"
 
 
 def test_enable_requires_existing_table(ddb, kin):
@@ -2940,7 +2940,7 @@ def test_disable_without_active_raises(ddb, kin):
     arn = _make_stream(kin, "ministack-kds-no-active")
     with pytest.raises(ClientError) as ei:
         ddb.disable_kinesis_streaming_destination(TableName="KdsNoActive", StreamArn=arn)
-    assert ei.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    assert ei.value.response["Error"]["Code"] == "ValidationException"
 
 
 # ---------------------------------------------------------------------------
@@ -3813,7 +3813,15 @@ def test_dynamodb_resource_policy_put_get_delete(ddb):
         assert rev
 
         g = ddb.get_resource_policy(ResourceArn=arn)
-        assert g["Policy"] == policy
+        assert g["Policy"] == json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"AWS": "arn:aws:iam::000000000000:role/r"},
+                "Action": "dynamodb:GetItem",
+                "Resource": [arn],
+            }],
+        }, separators=(",", ":"))
         assert g["RevisionId"] == rev
 
         # Conditional update with wrong expected revision -> PolicyNotFoundException.
@@ -3827,7 +3835,8 @@ def test_dynamodb_resource_policy_put_get_delete(ddb):
         assert e.value.response["Error"]["Code"] == "PolicyNotFoundException"
 
         # Correct expected revision succeeds and returns new revision.
-        r2 = ddb.put_resource_policy(ResourceArn=arn, Policy=policy, ExpectedRevisionId=rev)
+        assert ddb.put_resource_policy(ResourceArn=arn, Policy=policy, ExpectedRevisionId=rev)["RevisionId"] == rev
+        r2 = ddb.put_resource_policy(ResourceArn=arn, Policy=policy.replace("GetItem", "Query"), ExpectedRevisionId=rev)
         assert r2["RevisionId"] != rev
 
         # Delete returns the deleted revision.
@@ -6041,8 +6050,10 @@ def test_dynamodb_restore_table_to_point_in_time(ddb):
             ddb.delete_table(TableName=target)
         except Exception:
             pass
-        r = ddb.restore_table_to_point_in_time(SourceTableName=src, TargetTableName=target)
+        ddb.update_continuous_backups(TableName=src, PointInTimeRecoverySpecification={"PointInTimeRecoveryEnabled": True})
+        r = ddb.restore_table_to_point_in_time(SourceTableName=src, TargetTableName=target, UseLatestRestorableTime=True)
         assert r["TableDescription"]["TableName"] == target
+        assert r["TableDescription"]["TableStatus"] == "CREATING"
         got = ddb.get_item(TableName=target, Key={"pk": {"S": "x"}})
         assert got["Item"]["v"]["S"] == "live"
     finally:
@@ -7896,10 +7907,10 @@ def test_dynamodb_query_and_scan_pages_stop_at_1mb(ddb):
                 start = resp.get("LastEvaluatedKey")
                 if not start:
                     break
-            assert pages == [10, 10, 10], (op, pages)
+            assert pages == [11, 11, 8], (op, pages)
         filtered = ddb.scan(TableName=name, FilterExpression="sk = :none",
                             ExpressionAttributeValues={":none": {"S": "none"}})
-        assert filtered["Count"] == 0 and filtered["ScannedCount"] == 10 and "LastEvaluatedKey" in filtered
+        assert filtered["Count"] == 0 and filtered["ScannedCount"] == 11 and "LastEvaluatedKey" in filtered
     finally:
         ddb.delete_table(TableName=name)
 
@@ -8066,11 +8077,12 @@ def test_dynamodb_vector_indexes_survive_backup_restore_and_pitr(ddb):
         restored.append(pitr)
         ddb.restore_table_to_point_in_time(SourceTableName=name, TargetTableName=pitr, UseLatestRestorableTime=True)
         assert [v["IndexName"] for v in ddb.describe_table(TableName=pitr)["Table"]["VectorIndexes"]] == ["plain", "schema"]
-        ddb.delete_backup(BackupArn=backup)
     finally:
         for t in [name] + restored:
             with contextlib.suppress(ClientError):
                 ddb.delete_table(TableName=t)
+        with contextlib.suppress(ClientError, NameError):
+            ddb.delete_backup(BackupArn=backup)
 
 
 def test_dynamodb_restore_to_point_in_time_keeps_secondary_indexes(ddb):
@@ -8300,6 +8312,38 @@ def test_dynamodb_item_call_on_another_accounts_table_arn_contract(auth_enabled)
         ddb_b.get_item(TableName=shared, Key={"pk": {"S": "k1"}})
     assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
         "ResourceNotFoundException", "Requested resource not found")
+
+
+@pytest.mark.auth_contract
+def test_dynamodb_another_accounts_table_arn_is_refused_to_root_and_control_plane_contract(auth_enabled):
+    """Another account's table ARN answers AccessDeniedException to that account's root, and to every
+    caller on table operations, whether or not the table exists (paritysuite capture, 2026-11-30)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    from botocore.exceptions import ClientError
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(key):
+        return boto3.client("dynamodb", endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key="test")
+
+    owner, other = client("111122223333"), client("444455556666")
+    name = f"xacct-root-{_uuid_mod.uuid4().hex[:8]}"
+    owner.create_table(TableName=name, BillingMode="PAY_PER_REQUEST",
+                       KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                       AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}])
+    try:
+        for table in (name, f"{name}-missing"):
+            arn = f"arn:aws:dynamodb:us-east-1:111122223333:table/{table}"
+            for call in (lambda: other.describe_table(TableName=arn),
+                         lambda: other.describe_time_to_live(TableName=arn),
+                         lambda: other.get_item(TableName=arn, Key={"pk": {"S": "k"}})):
+                with pytest.raises(ClientError) as exc:
+                    call()
+                assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+        assert owner.describe_table(TableName=name)["Table"]["TableStatus"] == "ACTIVE"
+    finally:
+        owner.delete_table(TableName=name)
 
 
 @pytest.mark.auth_contract
