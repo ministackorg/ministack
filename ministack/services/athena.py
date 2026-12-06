@@ -2,7 +2,7 @@
 # Copies or substantial portions, including AI-assisted ports or rewrites, must retain this notice (see LICENSE).
 """
 Athena Service Emulator.
-JSON-based API via X-Amz-Target (AmazonAthena).
+JSON API via X-Amz-Target (AmazonAthena), and REST-JSON routes as botocore 1.44.17 and later send them.
 Uses DuckDB to actually execute SQL queries against S3 data (CSV/JSON/Parquet).
 Supports: StartQueryExecution, GetQueryExecution, GetQueryResults,
           StopQueryExecution, ListQueryExecutions,
@@ -26,7 +26,7 @@ import shutil
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
@@ -292,6 +292,136 @@ def _validate_tag_resource_arn(arn):
             f"Invalid ResourceARN: {arn}",
             400,
         )
+    return None
+
+
+# The REST-JSON routes of botocore's athena 2017-05-18 model (1.44.17 on): (method, URI, operation,
+# query string members as (wire name, member, type)). Older SDKs send X-Amz-Target and a JSON body.
+_REST_ROUTES = (
+    ("POST", "/batch-get-named-queries", "BatchGetNamedQuery", ()),
+    ("POST", "/workgroups/{WorkGroup}/batch-get-prepared-statements", "BatchGetPreparedStatement", ()),
+    ("POST", "/batch-get-query-executions", "BatchGetQueryExecution", ()),
+    ("POST", "/capacity-reservations/{Name}/cancel", "CancelCapacityReservation", ()),
+    ("POST", "/capacity-reservations", "CreateCapacityReservation", ()),
+    ("POST", "/data-catalogs", "CreateDataCatalog", ()),
+    ("POST", "/named-queries", "CreateNamedQuery", ()),
+    ("POST", "/workgroups/{WorkGroup}/notebooks", "CreateNotebook", ()),
+    ("POST", "/workgroups/{WorkGroup}/prepared-statements", "CreatePreparedStatement", ()),
+    ("POST", "/sessions/{SessionId}/presigned-notebook-url", "CreatePresignedNotebookUrl", ()),
+    ("POST", "/system-tables/configurations", "CreateSystemTableConfiguration", ()),
+    ("POST", "/workgroups", "CreateWorkGroup", ()),
+    ("DELETE", "/capacity-reservations/{Name}", "DeleteCapacityReservation", ()),
+    ("DELETE", "/data-catalogs/{Name}", "DeleteDataCatalog", (('DeleteCatalogOnly', 'DeleteCatalogOnly', 'boolean'),)),
+    ("DELETE", "/named-queries/{NamedQueryId}", "DeleteNamedQuery", ()),
+    ("DELETE", "/notebooks/{NotebookId}", "DeleteNotebook", ()),
+    ("DELETE", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "DeletePreparedStatement", ()),
+    ("DELETE", "/system-tables/configurations/{TableName}", "DeleteSystemTableConfiguration", ()),
+    ("DELETE", "/workgroups/{WorkGroup}", "DeleteWorkGroup", (('RecursiveDeleteOption', 'RecursiveDeleteOption', 'boolean'),)),
+    ("GET", "/notebooks/{NotebookId}/export", "ExportNotebook", ()),
+    ("GET", "/calculations/{CalculationExecutionId}", "GetCalculationExecution", ()),
+    ("GET", "/calculations/{CalculationExecutionId}/code", "GetCalculationExecutionCode", ()),
+    ("GET", "/calculations/{CalculationExecutionId}/status", "GetCalculationExecutionStatus", ()),
+    ("GET", "/capacity-reservations/{CapacityReservationName}/assignment-configuration", "GetCapacityAssignmentConfiguration", ()),
+    ("GET", "/capacity-reservations/{Name}", "GetCapacityReservation", ()),
+    ("GET", "/data-catalogs/{Name}", "GetDataCatalog", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}", "GetDatabase", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/named-queries/{NamedQueryId}", "GetNamedQuery", ()),
+    ("GET", "/notebooks/{NotebookId}/metadata", "GetNotebookMetadata", ()),
+    ("GET", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "GetPreparedStatement", ()),
+    ("GET", "/query-executions/{QueryExecutionId}", "GetQueryExecution", ()),
+    ("GET", "/query-executions/{QueryExecutionId}/result-stream", "GetQueryResultStream", ()),
+    ("GET", "/query-executions/{QueryExecutionId}/results", "GetQueryResults", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('QueryResultType', 'QueryResultType', 'string'))),
+    ("GET", "/query-executions/{QueryExecutionId}/runtime-statistics", "GetQueryRuntimeStatistics", ()),
+    ("GET", "/resource-dashboard/{ResourceARN}", "GetResourceDashboard", ()),
+    ("GET", "/sessions/{SessionId}", "GetSession", ()),
+    ("GET", "/sessions/{SessionId}/endpoint", "GetSessionEndpoint", ()),
+    ("GET", "/sessions/{SessionId}/status", "GetSessionStatus", ()),
+    ("GET", "/system-tables/configurations/{TableName}", "GetSystemTableConfiguration", ()),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables/{TableName}", "GetTableMetadata", (('WorkGroup', 'WorkGroup', 'string'),)),
+    ("GET", "/workgroups/{WorkGroup}", "GetWorkGroup", ()),
+    ("POST", "/workgroups/{WorkGroup}/notebooks/import", "ImportNotebook", ()),
+    ("GET", "/application-dpu-sizes", "ListApplicationDPUSizes", (('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/sessions/{SessionId}/calculations", "ListCalculationExecutions", (('StateFilter', 'StateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/capacity-reservations", "ListCapacityReservations", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/data-catalogs", "ListDataCatalogs", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("GET", "/data-catalogs/{CatalogName}/databases", "ListDatabases", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'), ('AttributesToGet', 'AttributesToGet', 'list'))),
+    ("GET", "/engine-versions", "ListEngineVersions", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/sessions/{SessionId}/executors", "ListExecutors", (('ExecutorStateFilter', 'ExecutorStateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/named-queries", "ListNamedQueries", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("POST", "/workgroups/{WorkGroup}/notebooks/list", "ListNotebookMetadata", ()),
+    ("GET", "/notebooks/{NotebookId}/sessions", "ListNotebookSessions", (('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/workgroups/{WorkGroup}/prepared-statements", "ListPreparedStatements", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/query-executions", "ListQueryExecutions", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'))),
+    ("GET", "/workgroups/{WorkGroup}/sessions", "ListSessions", (('StateFilter', 'StateFilter', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('NextToken', 'NextToken', 'string'))),
+    ("GET", "/system-tables/statuses", "ListSystemTableStatuses", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/data-catalogs/{CatalogName}/databases/{DatabaseName}/tables", "ListTableMetadata", (('Expression', 'Expression', 'string'), ('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'), ('WorkGroup', 'WorkGroup', 'string'), ('AttributesToGet', 'AttributesToGet', 'list'))),
+    ("GET", "/tags/{ResourceARN}", "ListTagsForResource", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("GET", "/workgroups", "ListWorkGroups", (('NextToken', 'NextToken', 'string'), ('MaxResults', 'MaxResults', 'integer'))),
+    ("PUT", "/capacity-reservations/{CapacityReservationName}/assignment-configuration", "PutCapacityAssignmentConfiguration", ()),
+    ("POST", "/sessions/{SessionId}/calculations", "StartCalculationExecution", ()),
+    ("POST", "/query-executions", "StartQueryExecution", ()),
+    ("POST", "/workgroups/{WorkGroup}/sessions", "StartSession", ()),
+    ("POST", "/calculations/{CalculationExecutionId}/stop", "StopCalculationExecution", ()),
+    ("POST", "/query-executions/{QueryExecutionId}/stop", "StopQueryExecution", ()),
+    ("POST", "/tags/{ResourceARN}", "TagResource", ()),
+    ("POST", "/sessions/{SessionId}/terminate", "TerminateSession", ()),
+    ("DELETE", "/tags/{ResourceARN}", "UntagResource", (('TagKeys', 'TagKeys', 'list'),)),
+    ("PATCH", "/capacity-reservations/{Name}", "UpdateCapacityReservation", ()),
+    ("PATCH", "/data-catalogs/{Name}", "UpdateDataCatalog", ()),
+    ("PATCH", "/named-queries/{NamedQueryId}", "UpdateNamedQuery", ()),
+    ("PATCH", "/notebooks/{NotebookId}", "UpdateNotebook", ()),
+    ("PATCH", "/notebooks/{NotebookId}/metadata", "UpdateNotebookMetadata", ()),
+    ("PATCH", "/workgroups/{WorkGroup}/prepared-statements/{StatementName}", "UpdatePreparedStatement", ()),
+    ("PATCH", "/system-tables/configurations/{TableName}", "UpdateSystemTableConfiguration", ()),
+    ("PATCH", "/workgroups/{WorkGroup}", "UpdateWorkGroup", ()),
+)
+
+
+def _compile_rest_routes():
+    compiled = []
+    for method, uri, operation, query in _REST_ROUTES:
+        labels = re.findall(r"\{(\w+)\}", uri)
+        # An ARN label may arrive with its slashes decoded.
+        pattern = re.compile("^" + re.sub(r"\\\{(\w+)\\\}", lambda m: f"(?P<{m.group(1)}>{'.+' if m.group(1) == 'ResourceARN' else '[^/]+'})",
+                                          re.escape(uri)) + "/?$")
+        compiled.append((method, pattern, operation, query, len(uri.split("/")) * 10 - len(labels)))
+    compiled.sort(key=lambda route: -route[4])
+    return compiled
+
+
+_COMPILED_REST_ROUTES = _compile_rest_routes()
+
+
+def rest_json_request(method, path, query_params, body):
+    """``(X-Amz-Target, JSON body)`` for a REST-JSON request, or None when no route matches."""
+    for route_method, pattern, operation, query, _ in _COMPILED_REST_ROUTES:
+        match = pattern.match(path) if route_method == method else None
+        if not match:
+            continue
+        try:
+            data = json.loads(body) if body else {}
+        except json.JSONDecodeError:
+            data = None
+        if not isinstance(data, dict):
+            return f"AmazonAthena.{operation}", body
+        data.update({label: unquote(value) for label, value in match.groupdict().items()})
+        for wire, member, kind in query:
+            values = (query_params or {}).get(wire)
+            if not values:
+                continue
+            values = values if isinstance(values, list) else [values]
+            if kind == "list":
+                data[member] = list(values)
+            elif kind == "integer":
+                try:
+                    data[member] = int(values[0])
+                except ValueError:
+                    data[member] = values[0]
+            elif kind == "boolean":
+                data[member] = str(values[0]).lower() == "true"
+            else:
+                data[member] = values[0]
+        return f"AmazonAthena.{operation}", json.dumps(data).encode()
     return None
 
 

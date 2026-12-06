@@ -888,6 +888,23 @@ _POSIX_CLASSES = {
 }
 
 
+def _ungreedy_after(flags, ungreedy):
+    """Whether quantifiers are lazy by default once the inline flags are applied."""
+    on, _, off = flags.partition("-")
+    return False if "U" in off else True if "U" in on else ungreedy
+
+
+def _python_class(body, negated, outer_negated):
+    """A bracket expression whose POSIX classes may be negated, as Python's re can write it."""
+    if not negated:
+        return f"[{'^' if outer_negated else ''}{body}]"
+    if not outer_negated:
+        return "(?:" + "|".join(([f"[{body}]"] if body else []) + [f"[^{cls}]" for cls in negated]) + ")"
+    # Outside every member: outside the listed characters and inside each negated class.
+    return ("(?:" + (f"(?![{body}])" if body else "") + "".join(f"(?=[{cls}])" for cls in negated[:-1])
+            + f"[{negated[-1]}])")
+
+
 def _python_regex(regex):
     """The rewrite Regex in Python's re syntax, keeping its meaning, or None if re has no equivalent."""
     out, i, n = [], 0, len(regex)
@@ -896,6 +913,7 @@ def _python_regex(regex):
     scopes = [[]]
     atom = None
     quantified = False
+    ungreedy, ungreedy_stack = False, []
     while i < n:
         c = regex[i]
         start = len(out)
@@ -911,19 +929,18 @@ def _python_regex(regex):
             atom, quantified = start, False
             continue
         if c == "[":
-            j, body = i + 1, ["["]
-            if regex[j:j + 1] == "^":
-                body.append("^")
-                j += 1
+            j, body, negated = i + 1, [], []
+            outer_negated = regex[j:j + 1] == "^"
+            j += outer_negated
             if regex[j:j + 1] == "]":
                 body.append("\\]")
                 j += 1
             while j < n and regex[j] != "]":
                 posix = re.match(r"\[:(\^?)([A-Za-z]*):\]", regex[j:])
                 if posix:
-                    if posix.group(1) or posix.group(2) not in _POSIX_CLASSES:
+                    if posix.group(2) not in _POSIX_CLASSES:
                         return None
-                    body.append(_POSIX_CLASSES[posix.group(2)])
+                    (negated if posix.group(1) else body).append(_POSIX_CLASSES[posix.group(2)])
                     j += len(posix.group(0))
                 elif regex[j] == "\\":
                     body.append(regex[j:j + 2])
@@ -931,7 +948,7 @@ def _python_regex(regex):
                 else:
                     body.append("\\[" if regex[j] == "[" else regex[j])
                     j += 1
-            out.append("".join(body) + "]")
+            out.append(_python_class("".join(body), negated, outer_negated))
             i = j + 1
             atom, quantified = start, False
             continue
@@ -940,8 +957,7 @@ def _python_regex(regex):
         m = re.match(r"\(\?([a-zA-Z-]*)\)", regex[i:])
         if m:
             flags = m.group(1)
-            if "U" in flags:
-                return None
+            ungreedy = _ungreedy_after(flags, ungreedy)
             on, _, off = flags.partition("-")
             on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
             scope = f"(?{on}{'-' + off if off else ''}:" if on or off else "(?:"
@@ -951,10 +967,10 @@ def _python_regex(regex):
             atom, quantified = None, False
             continue
         m = re.match(r"\(\?([a-zA-Z-]*):", regex[i:])
-        if m and "U" in m.group(1):
-            return None
         if c == "(":
+            ungreedy_stack.append(ungreedy)
             if m:
+                ungreedy = _ungreedy_after(m.group(1), ungreedy)
                 on, _, off = m.group(1).partition("-")
                 on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
                 out.append(f"(?{on}{'-' + off if off else ''}:")
@@ -970,6 +986,7 @@ def _python_regex(regex):
             atom, quantified = None, False
             continue
         if c == ")":
+            ungreedy = ungreedy_stack.pop() if ungreedy_stack else ungreedy
             out.append(")" * len(scopes.pop()))
             out.append(")")
             i += 1
@@ -982,9 +999,12 @@ def _python_regex(regex):
             atom, quantified = None, False
             continue
         q = re.match(r"\{\d+(?:,\d*)?\}|[*+?]", regex[i:])
-        if q and quantified == "bare" and c in "?+":
-            # A ? or + right after a quantifier makes it lazy or possessive.
-            out.append(c)
+        if q and quantified in ("bare", "inverted") and c in "?+":
+            # A ? or + right after a quantifier makes it lazy or possessive; under (?U) a ? makes it greedy.
+            if quantified == "inverted":
+                out.pop()
+            if not (quantified == "inverted" and c == "?"):
+                out.append(c)
             i += 1
             quantified = "modified"
             continue
@@ -996,6 +1016,9 @@ def _python_regex(regex):
             out.append(q.group(0))
             i += len(q.group(0))
             quantified = "bare"
+            if ungreedy:
+                out.append("?")
+                quantified = "inverted"
             continue
         out.append(c)
         i += 1

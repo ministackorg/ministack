@@ -5152,6 +5152,7 @@ def _cfn_nested_stack_deploy(logical_id, props, parent_stack_name, *,
                     physical_id, attrs = _update_resource(
                         resource_type, prev.get("PhysicalResourceId", child_logical_id),
                         old_tagged, new_tagged, child_name, child_logical_id,
+                        prev.get("Attributes"),
                     )
                     name_seed = _NAME_SEED.get()
                 finally:

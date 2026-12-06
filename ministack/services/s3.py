@@ -2545,11 +2545,21 @@ def _resolve_part_checksums(body: bytes, headers: dict, upload: dict):
 
     Returns ``(checksums_dict, error_response_or_None)``.
     """
+    algorithm = upload.get("checksum_algorithm")
+    if algorithm:
+        named = [alg.upper() for alg in _S3_CHECKSUM_HEADERS if headers.get(f"x-amz-checksum-{alg}")]
+        sdk = (headers.get("x-amz-sdk-checksum-algorithm") or "").upper().replace("_", "")
+        actual = next((alg for alg in named + ([sdk] if sdk else []) if alg != algorithm), None)
+        if actual is None and not named and not sdk and upload.get("checksum_type") != "FULL_OBJECT":
+            actual = "null"
+        if actual:
+            return {}, _error("InvalidRequest", f"Checksum Type mismatch occurred, expected checksum Type: "
+                                                f"{algorithm.lower()}, actual checksum Type: {actual.lower()}", 400)
+
     checksums, err = _resolve_object_checksums(body, headers)
     if err:
         return {}, err
 
-    algorithm = upload.get("checksum_algorithm")
     if algorithm and algorithm not in checksums:
         computed = _compute_s3_checksum(algorithm, body)
         if computed is not None:
@@ -6031,6 +6041,10 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     """Emit the ObjectParts (ListParts) block. Multipart-completed objects carry
     retained `parts`; single-PUT objects have no parts and list an empty page."""
     op = SubElement(root, "ObjectParts")
+    parts = record.get("parts") or []
+    if parts and record.get("checksum_type") == "FULL_OBJECT":
+        SubElement(op, "PartsCount").text = str(len(parts))
+        return
     try:
         max_parts = int(headers.get("x-amz-max-parts", 1000))
     except (TypeError, ValueError):
@@ -6042,7 +6056,6 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     SubElement(op, "PartNumberMarker").text = str(marker)
     SubElement(op, "MaxParts").text = str(max_parts)
 
-    parts = record.get("parts") or []
     after = [p for p in parts if p["PartNumber"] > marker]
     page = after[:max_parts] if max_parts >= 0 else after
     truncated = len(after) > len(page)
@@ -6114,7 +6127,7 @@ def _get_object_attributes(bucket_name: str, key: str, headers: dict, query_para
         for alg, val in checksums.items():
             SubElement(cks, f"Checksum{alg}").text = val
         if checksums:
-            SubElement(cks, "ChecksumType").text = "COMPOSITE" if record.get("parts") else "FULL_OBJECT"
+            SubElement(cks, "ChecksumType").text = record.get("checksum_type") or "FULL_OBJECT"
     if "ObjectParts" in requested:
         _append_object_parts(root, record, headers)
     if "StorageClass" in requested:
@@ -9032,6 +9045,20 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     checksum_algorithm, csum_err = _resolve_multipart_checksum_algorithm(headers)
     if csum_err:
         return csum_err
+    checksum_type = (headers.get("x-amz-checksum-type") or "").upper() or None
+    if checksum_type and not checksum_algorithm:
+        return _error("InvalidRequest",
+                      "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.", 400)
+    if checksum_type == "FULL_OBJECT" and checksum_algorithm not in (None, "CRC32", "CRC32C", "CRC64NVME"):
+        return _error("InvalidRequest", f"The FULL_OBJECT checksum type cannot be used with the "
+                                        f"{checksum_algorithm.lower()} checksum algorithm.", 400)
+    if checksum_algorithm == "CRC64NVME":
+        if checksum_type == "COMPOSITE":
+            return _error("InvalidRequest",
+                          "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.", 400)
+        checksum_type = "FULL_OBJECT"
+    elif checksum_algorithm:
+        checksum_type = checksum_type or "COMPOSITE"
 
     # x-amz-tagging is validated here, as PutObject does, and stored on the
     # upload until CompleteMultipartUpload cuts the object's version.
@@ -9065,6 +9092,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
         "kms_key": sse_headers.get(_SSE_KMS_KEY_HEADER),
         "storage_class": storage_class,
         "checksum_algorithm": checksum_algorithm,
+        "checksum_type": checksum_type if checksum_algorithm else None,
         "tags": tags,
         "lock_headers": {h: headers[h] for h in _OBJECT_LOCK_HEADERS if headers.get(h)},
         "canned_acl": canned_acl,
@@ -9081,7 +9109,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     csum_headers = {}
     if checksum_algorithm:
         csum_headers["x-amz-checksum-algorithm"] = checksum_algorithm
-        csum_headers["x-amz-checksum-type"] = "COMPOSITE"
+        csum_headers["x-amz-checksum-type"] = checksum_type
     return (200, {"Content-Type": "application/xml", **sse_headers, **csum_headers}, _xml_body(root))
 
 
@@ -9397,13 +9425,17 @@ def _complete_multipart_upload(
                 f"/{bucket_name}/{key}",
             )
 
-    composite = _composite_checksum(checksum_algorithm, part_digests)
+    full_object = upload.get("checksum_type") == "FULL_OBJECT"
+    if full_object:
+        composite = _compute_s3_checksum(checksum_algorithm, b"".join(combined_parts))
+    else:
+        composite = _composite_checksum(checksum_algorithm, part_digests)
     if checksum_algorithm:
         requested = (headers or {}).get(f"x-amz-checksum-{checksum_algorithm.lower()}")
         if requested and requested != composite:
             return _error(
                 "BadDigest",
-                f"The {checksum_algorithm} you specified did not match the " f"calculated checksum.",
+                f"The {checksum_algorithm.lower()} you specified did not match the calculated checksum.",
                 400,
                 f"/{bucket_name}/{key}",
             )
@@ -9424,7 +9456,7 @@ def _complete_multipart_upload(
         "storage_class": upload.get("storage_class") or "STANDARD",
         "parts": part_records,
         "checksums": {checksum_algorithm: composite} if composite else {},
-        "checksum_type": "COMPOSITE" if composite else None,
+        "checksum_type": ("FULL_OBJECT" if full_object else "COMPOSITE") if composite else None,
     }
     prior_obj = bucket["objects"].get(key)
     bucket["objects"][key] = obj
@@ -9488,7 +9520,7 @@ def _complete_multipart_upload(
     SubElement(root, "ETag").text = final_etag
     if composite:
         SubElement(root, f"Checksum{checksum_algorithm}").text = composite
-        SubElement(root, "ChecksumType").text = "COMPOSITE"
+        SubElement(root, "ChecksumType").text = obj["checksum_type"]
     response = (200, resp_headers, _xml_body(root))
     # Retain the response so an idempotent retry (same upload id) replays it
     # rather than 404ing; the versioning block above is NOT re-run on replay,
@@ -9637,11 +9669,15 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
         SubElement(p, "LastModified").text = part.get("last_modified", now_iso())
         SubElement(p, "ETag").text = part["etag"]
         SubElement(p, "Size").text = str(part["size"])
-        for alg, value in (part.get("checksums") or {}).items():
-            SubElement(p, f"Checksum{alg}").text = value
+        if upload.get("checksum_algorithm"):
+            for alg, value in (part.get("checksums") or {}).items():
+                SubElement(p, f"Checksum{alg}").text = value
 
     page = sorted_parts[:max_parts]
     SubElement(root, "NextPartNumberMarker").text = str(page[-1] if page else 0)
+    if upload.get("checksum_algorithm"):
+        SubElement(root, "ChecksumAlgorithm").text = upload["checksum_algorithm"]
+        SubElement(root, "ChecksumType").text = upload.get("checksum_type") or "COMPOSITE"
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 

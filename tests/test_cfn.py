@@ -40137,3 +40137,43 @@ def test_cfn_elbv2_network_load_balancer_has_its_interfaces(cfn, elbv2, ec2):
         for subnet in subnets:
             ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
+
+
+def test_cfn_nested_stack_update_keeps_an_unchanged_resources_attributes(cfn, s3, ssm):
+    """A nested stack update keeps the attributes of a resource it does not change, so GetAtt on it still resolves."""
+    name = f"cfn-nested-attrs-{_uuid_mod.uuid4().hex[:8]}"
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def child(description):
+        return json.dumps({"Resources": {
+            "Role": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {
+                "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole",
+                                                        "Principal": {"Service": "lambda.amazonaws.com"}}]}}},
+            "Param": {"Type": "AWS::SSM::Parameter", "Properties": {
+                "Type": "String", "Description": description, "Value": {"Fn::GetAtt": ["Role", "Arn"]}}}},
+            "Outputs": {"Param": {"Value": {"Ref": "Param"}}}})
+
+    def parent(key):
+        return json.dumps({"Resources": {"Child": {"Type": "AWS::CloudFormation::Stack",
+                                                   "Properties": {"TemplateURL": f"{endpoint}/{name}/{key}"}}},
+                           "Outputs": {"Param": {"Value": {"Fn::GetAtt": ["Child", "Outputs.Param"]}}}})
+
+    s3.create_bucket(Bucket=name)
+    s3.put_object(Bucket=name, Key="v1.json", Body=child("v1"))
+    s3.put_object(Bucket=name, Key="v2.json", Body=child("v2"))
+    try:
+        cfn.create_stack(StackName=name, TemplateBody=parent("v1.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        value = ssm.get_parameter(Name=_output(stack, "Param"))["Parameter"]["Value"]
+        assert value.startswith("arn:aws:iam::")
+
+        cfn.update_stack(StackName=name, TemplateBody=parent("v2.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert ssm.get_parameter(Name=_output(stack, "Param"))["Parameter"]["Value"] == value
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+        for key in ("v1.json", "v2.json"):
+            s3.delete_object(Bucket=name, Key=key)
+        s3.delete_bucket(Bucket=name)

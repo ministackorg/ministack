@@ -3200,6 +3200,13 @@ async def _dispatch_service_request(
             body = inflated
             routing_params = _routing_params(method, path, headers, body, query_params)
 
+    if service == "athena" and not headers.get("x-amz-target"):
+        rest = _get_module("athena").rest_json_request(method, path, query_params, body)
+        if rest is not None:
+            headers = {**headers, "x-amz-target": rest[0]}
+            body = rest[1]
+            routing_params = _routing_params(method, path, headers, body, query_params)
+
     region = extract_region(headers)
 
     logger.debug("%s %s -> service=%s region=%s", method, path, service, region)

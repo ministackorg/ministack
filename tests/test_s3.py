@@ -14149,3 +14149,117 @@ def test_s3_sse_kms_needs_kms_permissions(auth):
         f"User: {user} is not authorized to perform: kms:Decrypt on resource: {key_arn} "
         "because no identity-based policy allows the kms:Decrypt action")
     assert routed_request(key, "s3", "HEAD", f"/{bucket}/enc")[0] == 200
+
+
+def test_s3_multipart_full_object_checksum_type(s3):
+    """CreateMultipartUpload honours x-amz-checksum-type: a FULL_OBJECT upload completes with the checksum of the
+    whole object, CRC64NVME defaults to FULL_OBJECT and refuses COMPOSITE."""
+    import base64
+    import hashlib
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"mpu-full-object-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        with pytest.raises(ClientError) as exc:
+            client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm="CRC64NVME",
+                                           ChecksumType="COMPOSITE")
+        assert exc.value.response["Error"]["Code"] == "InvalidRequest"
+        assert exc.value.response["Error"]["Message"] == (
+            "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.")
+        # eu-north-1 capture: the other refusals at create.
+        for kwargs, message in (
+                ({"ChecksumAlgorithm": "SHA256", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha256 checksum algorithm."),
+                ({"ChecksumAlgorithm": "SHA1", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha1 checksum algorithm."),
+                ({"ChecksumType": "FULL_OBJECT"},
+                 "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.")):
+            with pytest.raises(ClientError) as exc:
+                client.create_multipart_upload(Bucket=bucket, Key="k", **kwargs)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "InvalidRequest", message)
+
+        bodies = [b"a" * (5 * 1024 * 1024), b"b" * 1000]
+        whole_crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(b"".join(bodies)))).decode()
+        whole_crc64 = base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(bodies[1]))).decode()
+        wrong = {"CRC32": base64.b64encode(struct.pack(">I", zlib.crc32(b"x"))).decode(),
+                 "CRC64NVME": base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(b"x"))).decode()}
+        for algorithm, checksum_type, parts, expected in (
+                ("CRC32", "FULL_OBJECT", bodies, whole_crc32),
+                ("CRC64NVME", None, bodies[1:], whole_crc64)):
+            kwargs = {"ChecksumType": checksum_type} if checksum_type else {}
+            mpu = client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm=algorithm, **kwargs)
+            assert (mpu["ChecksumAlgorithm"], mpu["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            uid = mpu["UploadId"]
+            etags = [client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=n, Body=body)["ETag"]
+                     for n, body in enumerate(parts, 1)]
+            listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+            assert (listed["ChecksumAlgorithm"], listed["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            with pytest.raises(ClientError) as exc:
+                client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"x",
+                                   ChecksumSHA256=base64.b64encode(hashlib.sha256(b"x").digest()).decode())
+            assert exc.value.response["Error"]["Message"] == (
+                f"Checksum Type mismatch occurred, expected checksum Type: {algorithm.lower()}, "
+                f"actual checksum Type: sha256")
+            parts_done = [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]
+            with pytest.raises(ClientError) as exc:
+                client.complete_multipart_upload(Bucket=bucket, Key="k", UploadId=uid,
+                                                 **{f"Checksum{algorithm}": wrong[algorithm]},
+                                                 MultipartUpload={"Parts": parts_done})
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "BadDigest", f"The {algorithm.lower()} you specified did not match the calculated checksum.")
+            done = client.complete_multipart_upload(
+                Bucket=bucket, Key="k", UploadId=uid, **{f"Checksum{algorithm}": expected},
+                MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]})
+            assert (done[f"Checksum{algorithm}"], done["ChecksumType"]) == (expected, "FULL_OBJECT")
+            head = client.head_object(Bucket=bucket, Key="k", ChecksumMode="ENABLED")
+            assert (head[f"Checksum{algorithm}"], head["ChecksumType"]) == (expected, "FULL_OBJECT")
+            attributes = client.get_object_attributes(Bucket=bucket, Key="k", ObjectAttributes=["Checksum", "ObjectParts"])
+            assert attributes["Checksum"] == {f"Checksum{algorithm}": expected, "ChecksumType": "FULL_OBJECT"}
+            assert attributes["ObjectParts"] == {"TotalPartsCount": len(parts)}
+    finally:
+        s3.delete_object(Bucket=bucket, Key="k")
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_list_parts_checksums_follow_the_upload(s3):
+    """ListParts lists part checksums and the upload's ChecksumAlgorithm and ChecksumType only for an upload
+    created with an algorithm."""
+    import base64
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"list-parts-checksums-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    body = b"x" * 1024
+    crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(body))).decode()
+    try:
+        for create_kwargs, top, part in (({}, {}, {}),
+                                         ({"ChecksumAlgorithm": "CRC32"},
+                                          {"ChecksumAlgorithm": "CRC32", "ChecksumType": "COMPOSITE"},
+                                          {"ChecksumCRC32": crc32})):
+            uid = client.create_multipart_upload(Bucket=bucket, Key="k", **create_kwargs)["UploadId"]
+            try:
+                if create_kwargs:
+                    with pytest.raises(ClientError) as exc:
+                        client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body)
+                    assert exc.value.response["Error"]["Message"] == (
+                        "Checksum Type mismatch occurred, expected checksum Type: crc32, actual checksum Type: null")
+                sent = client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body,
+                                          ChecksumCRC32=crc32)
+                assert sent["ChecksumCRC32"] == crc32
+                listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+                assert {k: v for k, v in listed.items() if k.startswith("Checksum")} == top
+                assert {k: v for k, v in listed["Parts"][0].items() if k.startswith("Checksum")} == part
+            finally:
+                client.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+    finally:
+        s3.delete_bucket(Bucket=bucket)
