@@ -3734,12 +3734,51 @@ def _delete_network_interface(p):
 
 def _describe_network_interfaces(p):
     filter_ids = _parse_member_list(p, "NetworkInterfaceId")
+    filters = _parse_filters(p)
     enis = [eni for eni in _network_interfaces.values()
-            if not filter_ids or eni["NetworkInterfaceId"] in filter_ids]
+            if (not filter_ids or eni["NetworkInterfaceId"] in filter_ids)
+            and all(eni[key] in filters[name] for name, key in _ENI_FILTERS.items() if name in filters)]
     enis, next_xml = (enis, "") if filter_ids else _page(p, enis, (5, 1000))
     items = "".join(_eni_fields_xml(eni) for eni in enis)
     return _xml(200, "DescribeNetworkInterfacesResponse",
                 f"<networkInterfaceSet>{items}</networkInterfaceSet>{next_xml}")
+
+
+_ENI_FILTERS = {"description": "Description", "subnet-id": "SubnetId"}
+
+
+def create_load_balancer_interfaces(description, subnet_ids, sg_ids):
+    """A network load balancer's interfaces: one per subnet, in use, with an address in the
+    subnet and the load balancer's security groups (AWS capture). Called by alb."""
+    for subnet_id in subnet_ids:
+        subnet = _subnets.get(subnet_id)
+        if not subnet:
+            continue
+        net = ipaddress.ip_network(subnet["CidrBlock"], strict=False)
+        eni_id = "eni-" + "".join(random.choices(string.hexdigits[:16], k=17))
+        _network_interfaces[eni_id] = {
+            "NetworkInterfaceId": eni_id,
+            "SubnetId": subnet_id,
+            "VpcId": subnet["VpcId"],
+            "AvailabilityZone": subnet["AvailabilityZone"],
+            "Description": description,
+            "OwnerId": get_account_id(),
+            "Status": "in-use",
+            "PrivateIpAddress": str(net.network_address + random.randint(4, net.num_addresses - 2)),
+            "InterfaceType": "network_load_balancer",
+            "SourceDestCheck": False,
+            "MacAddress": ":".join(f"{random.randint(0,255):02x}" for _ in range(6)),
+            "Groups": [
+                {"GroupId": sg, "GroupName": _security_groups.get(sg, {}).get("GroupName", sg)}
+                for sg in sg_ids
+            ],
+            "Attachment": None,
+        }
+
+
+def delete_load_balancer_interfaces(description):
+    for eni_id in [k for k, eni in _network_interfaces.items() if eni["Description"] == description]:
+        del _network_interfaces[eni_id]
 
 
 def _attach_network_interface(p):

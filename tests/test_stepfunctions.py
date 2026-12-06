@@ -3510,6 +3510,51 @@ def test_sfn_integration_events_put_events(sfn, eb, sqs):
     assert "sfn.pipeline" in got
 
 
+@pytest.mark.auth_contract
+def test_sfn_integration_events_put_events_denied_to_role_contract(auth_enabled, sfn, eb, iam):
+    """Under AUTH=true, events:putEvents runs as the execution role: an explicit Deny on events:PutEvents
+    fails the task with EventBridge's AccessDeniedException (AWS capture 2026-11-12, us-east-2). Without the
+    Deny, and with AUTH off, the event is put."""
+    name = f"sfn-pe-deny-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_event_bus(Name=name)
+    trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow",
+             "Principal": {"Service": "states.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+    role_arn = iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust))["Role"]["Arn"]
+    for policy, effect in (("allow", "Allow"), ("deny", "Deny")):
+        iam.put_role_policy(RoleName=name, PolicyName=policy, PolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": effect, "Action": "events:PutEvents", "Resource": "*"}]}))
+    definition = json.dumps({"StartAt": "PutEvent", "States": {"PutEvent": {
+        "Type": "Task", "Resource": "arn:aws:states:::events:putEvents",
+        "Parameters": {"Entries": [{"Detail": "{}", "DetailType": "x", "EventBusName": name, "Source": "probe"}]},
+        "End": True}}})
+    sm_arn = sfn.create_state_machine(name=name, roleArn=role_arn, definition=definition)["stateMachineArn"]
+    try:
+        desc = _wait_sfn(sfn, sfn.start_execution(stateMachineArn=sm_arn)["executionArn"])
+        if auth_enabled:
+            assert desc["status"] == "FAILED"
+            assert desc["error"] == "EventBridge.AmazonEventBridgeException"
+            bus_arn = f"arn:aws:events:{sfn.meta.region_name}:000000000000:event-bus/{name}"
+            assert re.fullmatch(
+                rf"User: arn:aws:sts::000000000000:assumed-role/{name}/\w+ is not authorized to perform: "
+                rf"events:PutEvents on resource: {re.escape(bus_arn)} with an explicit deny in an identity-based "
+                r"policy \(Service: AmazonEventBridge; Status Code: 400; Error Code: AccessDeniedException; "
+                r"Request ID: [0-9a-f-]+; Proxy: null\)", desc["cause"]), desc["cause"]
+        else:
+            assert desc["status"] == "SUCCEEDED"
+
+        iam.delete_role_policy(RoleName=name, PolicyName="deny")
+        desc = _wait_sfn(sfn, sfn.start_execution(stateMachineArn=sm_arn)["executionArn"])
+        assert desc["status"] == "SUCCEEDED"
+        assert json.loads(desc["output"])["FailedEntryCount"] == 0
+    finally:
+        sfn.delete_state_machine(stateMachineArn=sm_arn)
+        for policy in iam.list_role_policies(RoleName=name)["PolicyNames"]:
+            iam.delete_role_policy(RoleName=name, PolicyName=policy)
+        iam.delete_role(RoleName=name)
+        eb.delete_event_bus(Name=name)
+
+
 def test_sfn_unimplemented_optimized_integration_fails_loudly(sfn_sync):
     """An optimized service integration MiniStack does not implement must FAIL
     the execution, not silently echo the input back as SUCCEEDED (#1443
