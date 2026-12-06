@@ -111,8 +111,7 @@ def test_dynamodb_tables_are_region_isolated_by_name(ddb):
 
 
 def test_dynamodb_describe_table_accepts_table_arn(ddb):
-    """DescribeTable accepts the table ARN in TableName, as AWS does; an ARN
-    from another region still resolves to no table."""
+    """DescribeTable accepts the table ARN in TableName, and refuses one naming another region."""
     name = f"arn-describe-{_uuid_mod.uuid4().hex[:8]}"
     ddb.create_table(
         TableName=name,
@@ -126,7 +125,8 @@ def test_dynamodb_describe_table_accepts_table_arn(ddb):
         other_region_arn = arn.replace(":us-east-1:", ":eu-west-1:")
         with pytest.raises(ClientError) as e:
             ddb.describe_table(TableName=other_region_arn)
-        assert e.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert e.value.response["Error"]["Message"] == (
+            f"1 validation error detected: Invalid AWS region in '{other_region_arn}'")
     finally:
         try:
             ddb.delete_table(TableName=name)
@@ -170,7 +170,9 @@ def test_dynamodb_table_arn_accepted_by_every_table_name_operation(ddb):
         other_region_arn = arn.replace(":us-east-1:", ":eu-west-1:")
         with pytest.raises(ClientError) as e:
             ddb.get_item(TableName=other_region_arn, Key=key)
-        assert e.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        assert e.value.response["Error"]["Message"] == (
+            f"1 validation error detected: Value '{other_region_arn}' at 'tableName' "
+            "failed to satisfy constraint: Invalid AWS region")
         ddb.delete_table(TableName=arn)
     finally:
         try:
@@ -1536,13 +1538,19 @@ def test_dynamodb_ttl(ddb):
     assert resp["TimeToLiveDescription"]["TimeToLiveStatus"] == "ENABLED"
     assert resp["TimeToLiveDescription"]["AttributeName"] == "expires_at"
 
-    # Disable TTL
-    ddb.update_time_to_live(
-        TableName=table,
-        TimeToLiveSpecification={"Enabled": False, "AttributeName": "expires_at"},
-    )
+    # A second change within the interval is refused.
+    with pytest.raises(ClientError) as exc:
+        ddb.update_time_to_live(
+            TableName=table,
+            TimeToLiveSpecification={"Enabled": False, "AttributeName": "expires_at"},
+        )
+    assert exc.value.response["Error"]["Message"] == "Time to live has been modified multiple times within a fixed interval"
+    with pytest.raises(ClientError) as exc:
+        ddb.update_time_to_live(TableName=table, TimeToLiveSpecification={"Enabled": True, "AttributeName": "other"})
+    assert exc.value.response["Error"]["Message"] == (
+        "TimeToLive is active on a different AttributeName: current AttributeName is expires_at")
     resp = ddb.describe_time_to_live(TableName=table)
-    assert resp["TimeToLiveDescription"]["TimeToLiveStatus"] == "DISABLED"
+    assert resp["TimeToLiveDescription"]["TimeToLiveStatus"] == "ENABLED"
     ddb.delete_table(TableName=table)
 
 def test_dynamodb_update_table(ddb):
