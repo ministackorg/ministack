@@ -26011,12 +26011,92 @@ def test_cfn_secret_rename_replaces_the_secret(cfn, sm):
         cfn.update_stack(StackName=stack_name, TemplateBody=template(f"cfn-secret-b-{uid}"))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
-        assert _output(stack, "SecretRef") == f"cfn-secret-b-{uid}"
+        assert _output(stack, "SecretRef") == sm.describe_secret(SecretId=f"cfn-secret-b-{uid}")["ARN"]
         assert sm.get_secret_value(SecretId=f"cfn-secret-b-{uid}")["SecretString"] == "same"
         with pytest.raises(ClientError):
             sm.describe_secret(SecretId=f"cfn-secret-a-{uid}")
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_secret_ref_and_physical_id_are_the_secret_arn(cfn, sm):
+    """As observed on AWS: Ref of an AWS::SecretsManager::Secret, its PhysicalResourceId and
+    DescribeSecret.ARN are the same full ARN. A stack update keeps the secret and its ARN, and deleting
+    the stack deletes the secret."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name = f"cfn-secret-ref-{uid}", f"cfn-secret-ref-{uid}"
+
+    def template(description):
+        return json.dumps({
+            "Resources": {"Secret": {"Type": "AWS::SecretsManager::Secret", "Properties": {
+                "Name": name, "Description": description, "SecretString": "same"}}},
+            "Outputs": {
+                "SecretRef": {"Value": {"Ref": "Secret"}},
+                "SecretId": {"Value": {"Fn::GetAtt": ["Secret", "Id"]}},
+            },
+        })
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template("one"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        arn = sm.describe_secret(SecretId=name)["ARN"]
+        assert arn.startswith("arn:aws:secretsmanager:") and arn.rsplit(":", 1)[1].startswith(f"{name}-")
+        assert _output(stack, "SecretRef") == arn
+        assert _output(stack, "SecretId") == arn
+        resource = cfn.describe_stack_resources(StackName=stack_name)["StackResources"][0]
+        assert resource["PhysicalResourceId"] == arn
+        assert _detect(cfn, stack_name)["StackDriftStatus"] == "IN_SYNC"
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template("two"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SecretRef") == arn
+        described = sm.describe_secret(SecretId=name)
+        assert described["ARN"] == arn and described["Description"] == "two"
+        assert sm.get_secret_value(SecretId=name)["SecretString"] == "same"
+
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+        with pytest.raises(ClientError) as exc:
+            sm.describe_secret(SecretId=name)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+@pytest.mark.auth_contract
+def test_cfn_policy_built_from_a_secret_ref_matches_the_secret(cfn, sm, auth_enabled, iam_user):
+    """A policy whose Resource is Ref of the secret names its ARN, so under AUTH=true it allows that secret
+    and no other."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name, other = f"cfn-secret-pol-{uid}", f"cfn-secret-pol-{uid}", f"cfn-secret-pol-other-{uid}"
+    user = iam_user()
+    sm.create_secret(Name=other, SecretString="other")
+    cfn.create_stack(StackName=stack_name, Capabilities=["CAPABILITY_IAM"], TemplateBody=json.dumps({
+        "Resources": {
+            "Secret": {"Type": "AWS::SecretsManager::Secret", "Properties": {"Name": name, "SecretString": "mine"}},
+            "Policy": {"Type": "AWS::IAM::ManagedPolicy", "Properties": {
+                "Users": [user.name],
+                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
+                    "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+                    "Resource": {"Ref": "Secret"}}]}}},
+        },
+    }))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        client = user.client("secretsmanager")
+        if not auth_enabled:
+            assert client.get_secret_value(SecretId=name)["SecretString"] == "mine"
+            return
+        assert client.get_secret_value(SecretId=name)["SecretString"] == "mine"
+        with pytest.raises(ClientError) as exc:
+            client.get_secret_value(SecretId=other)
+        assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        sm.delete_secret(SecretId=other, ForceDeleteWithoutRecovery=True)
 
 
 def test_cfn_secret_generate_secret_string_change_publishes_a_new_version(cfn, sm):
