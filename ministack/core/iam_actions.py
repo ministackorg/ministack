@@ -1582,8 +1582,7 @@ def extract_resource_arn(service: str, method: str, path: str,
         name = _param(body, query_params, "Name")
         if name:
             return f"arn:aws:ssm:{region}:{account_id}:parameter{name if name.startswith('/') else '/' + name}"
-        # GetParameters names its parameters in a list: the first is checked
-        # here, the others by the caller (ssm_parameter_arns).
+        # GetParameters: the first name here, the rest in the caller.
         named = ssm_parameter_arns(action, body, region, account_id)
         if named:
             return named[0]

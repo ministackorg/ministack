@@ -40024,3 +40024,36 @@ def test_cfn_nested_stacks_report_parent_and_root_ids(cfn, s3):
         for key in templates:
             s3.delete_object(Bucket=bucket, Key=key)
         s3.delete_bucket(Bucket=bucket)
+
+
+def test_cfn_elbv2_network_load_balancer_has_its_interfaces(cfn, elbv2, ec2):
+    """A network load balancer from a stack gets a net/ ARN and one interface per subnet, removed with it."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-nlb-eni-{uid}"
+    vpc = ec2.create_vpc(CidrBlock="10.78.0.0/16")["Vpc"]["VpcId"]
+    subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.78.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({
+        "Resources": {"Nlb": {"Type": "AWS::ElasticLoadBalancingV2::LoadBalancer", "Properties": {
+            "Name": f"nlb-{uid}", "Type": "network", "Scheme": "internal", "Subnets": subnets}}},
+        "Outputs": {"Arn": {"Value": {"Ref": "Nlb"}},
+                    "FullName": {"Value": {"Fn::GetAtt": ["Nlb", "LoadBalancerFullName"]}}},
+    }))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        full_name = _output(stack, "FullName")
+        assert full_name.startswith(f"net/nlb-{uid}/")
+        assert _output(stack, "Arn").endswith(f":loadbalancer/{full_name}")
+        by_description = {"Name": "description", "Values": [f"ELB {full_name}"]}
+        enis = ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"]
+        assert sorted(e["SubnetId"] for e in enis) == sorted(subnets)
+        assert {e["InterfaceType"] for e in enis} == {"network_load_balancer"}
+
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+        assert ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"] == []
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        for subnet in subnets:
+            ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)

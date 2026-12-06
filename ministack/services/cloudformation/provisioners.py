@@ -9325,9 +9325,10 @@ def _elbv2_load_balancer_create(logical_id, props, stack_name):
         max_len=32,
     )
     lb_id = _alb._short_id()
+    prefix = {"network": "net", "gateway": "gwy"}.get(props.get("Type", "application"), "app")
     arn = (
         f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}:"
-        f"loadbalancer/app/{name}/{lb_id}"
+        f"loadbalancer/{prefix}/{name}/{lb_id}"
     )
     dns_name = f"{name}-{lb_id[:8]}.{get_region()}.elb.amazonaws.com"
     lb = {
@@ -9344,6 +9345,9 @@ def _elbv2_load_balancer_create(logical_id, props, stack_name):
         "CreatedTime": _alb._now_iso(),
     }
     _alb._lbs[arn] = lb
+    if lb["Type"] == "network":
+        from ministack.services import ec2
+        ec2.create_load_balancer_interfaces(f"ELB {prefix}/{name}/{lb_id}", lb["Subnets"], lb["SecurityGroups"])
     _alb._tags[arn] = _elbv2_tags(props.get("Tags"))
     _alb._lb_attrs[arn] = [
         {"Key": a.get("Key", ""), "Value": str(a.get("Value", ""))}
@@ -9360,7 +9364,7 @@ def _elbv2_load_balancer_create(logical_id, props, stack_name):
         "LoadBalancerArn": arn,
         "LoadBalancerName": name,
         "DNSName": dns_name,
-        "LoadBalancerFullName": f"app/{name}/{lb_id}",
+        "LoadBalancerFullName": f"{prefix}/{name}/{lb_id}",
         "CanonicalHostedZoneID": "Z35SXDOTRQ7X7K",
         "SecurityGroups": lb["SecurityGroups"],
     }
@@ -9385,7 +9389,9 @@ def _elbv2_load_balancer_delete(physical_id, props):
         if physical_id in tg.get("LoadBalancerArns", []):
             tg["LoadBalancerArns"] = [a for a in tg.get("LoadBalancerArns", []) if a != physical_id]
 
-    _alb._lbs.pop(physical_id, None)
+    if _alb._lbs.pop(physical_id, None) and ":loadbalancer/" in physical_id:
+        from ministack.services import ec2
+        ec2.delete_load_balancer_interfaces("ELB " + physical_id.split(":loadbalancer/", 1)[1])
     _alb._lb_attrs.pop(physical_id, None)
     _alb._tags.pop(physical_id, None)
 
@@ -9428,7 +9434,7 @@ def _elbv2_load_balancer_update(physical_id, old_props, new_props, stack_name,
         "LoadBalancerArn": physical_id,
         "LoadBalancerName": lb["LoadBalancerName"],
         "DNSName": lb["DNSName"],
-        "LoadBalancerFullName": f"app/{lb['LoadBalancerName']}/{lb_id}",
+        "LoadBalancerFullName": physical_id.split(":loadbalancer/", 1)[-1],
         "CanonicalHostedZoneID": "Z35SXDOTRQ7X7K",
         "SecurityGroups": lb["SecurityGroups"],
     }

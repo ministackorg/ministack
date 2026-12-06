@@ -1709,7 +1709,10 @@ def test_ssm_get_parameters_is_authorized_on_each_named_parameter(ssm, auth_enab
     account = boto3.client("sts", endpoint_url=os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566"),
                            aws_access_key_id="test", aws_secret_access_key="test",
                            region_name="us-east-1").get_caller_identity()["Account"]
-    arn = lambda name: f"arn:aws:ssm:us-east-1:{account}:parameter{name}"
+
+    def arn(name):
+        return f"arn:aws:ssm:us-east-1:{account}:parameter{name}"
+
     for name in (a, b):
         ssm.put_parameter(Name=name, Value="v", Type="String")
     user = iam_user(policy={"Version": "2012-10-17", "Statement": [{

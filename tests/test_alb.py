@@ -3860,9 +3860,34 @@ def test_elbv2_dataplane_applies_a_rules_url_rewrite(elbv2):
         _stop_server(server)
 
 
+def test_elbv2_dataplane_url_rewrite_with_pcre_spellings(elbv2):
+    """Regex spellings CreateRule accepts but Python's re lacks still rewrite; one with no equivalent answers 500."""
+    server = _start_echo_server()
+    lb_name = "dp-alb-rewrite-pcre"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    rules = [elbv2.create_rule(
+        ListenerArn=l_arn, Priority=priority, Conditions=[{"Field": "path-pattern", "Values": [pattern]}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+        Transforms=[_url_rewrite(regex, replace)])["Rules"][0]["RuleArn"]
+        for priority, pattern, regex, replace in (
+            (10, "/n/*", "^/n/(?<rest>.*)\\z", "/named/$1"),
+            (20, "/c/*", "^/c/(?i)X(.*)$", "/case/$1"),
+            (30, "/r/*", "^/r/(a(?R)?b)$", "/never/$1"))]
+    try:
+        for sent, received in (("/n/a", "/named/a"), ("/c/xy", "/case/y"), ("/c/Xy", "/case/y")):
+            assert json.loads(_req.urlopen(_req.Request(f"{_endpoint}/_alb/{lb_name}{sent}")).read())["path"] == received
+        with pytest.raises(_req.HTTPError) as exc:
+            _req.urlopen(_req.Request(f"{_endpoint}/_alb/{lb_name}/r/ab"))
+        assert exc.value.code == 500
+    finally:
+        for rule_arn in rules:
+            elbv2.delete_rule(RuleArn=rule_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
 def test_elbv2_load_balancer_network_interfaces(elbv2, ec2):
-    """A network load balancer keeps one network interface per subnet, with its security groups, found by
-    description and subnet (AWS capture, #2854)."""
+    """A network load balancer keeps one network interface per subnet, found by description and subnet."""
     vpc = ec2.create_vpc(CidrBlock="10.77.0.0/16")["Vpc"]["VpcId"]
     subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.77.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
     sg = ec2.create_security_group(GroupName="eni-nlb", Description="nlb", VpcId=vpc)["GroupId"]

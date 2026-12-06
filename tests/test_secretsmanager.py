@@ -1035,7 +1035,7 @@ def test_secretsmanager_put_secret_value_stages(sm):
     assert previous["SecretString"] == "v2"
 
 def test_secretsmanager_first_version_with_custom_stage_is_current(sm):
-    """The first version gets AWSCURRENT even when PutSecretValue names a custom label only (AWS capture, #2851)."""
+    """The first version gets AWSCURRENT even when PutSecretValue names a custom label only."""
     sm.create_secret(Name="qa-sm-first-custom-stage")
     try:
         first = sm.put_secret_value(
@@ -1055,7 +1055,7 @@ def test_secretsmanager_first_version_with_custom_stage_is_current(sm):
         sm.delete_secret(SecretId="qa-sm-first-custom-stage", ForceDeleteWithoutRecovery=True)
 
 def test_secretsmanager_put_secret_value_empty_version_stages(sm):
-    """VersionStages=[] is refused before the secret is looked up (AWS capture, #2851)."""
+    """VersionStages=[] is refused before the secret is looked up."""
     message = ("1 validation error detected: Value '[]' at 'versionStages' failed to satisfy constraint: "
                "Member must have length greater than or equal to 1")
     sm.create_secret(Name="qa-sm-empty-stages")
