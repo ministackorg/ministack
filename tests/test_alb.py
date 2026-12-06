@@ -3830,3 +3830,60 @@ def test_elbv2_xml_special_characters_are_escaped(elbv2):
     finally:
         elbv2.delete_listener(ListenerArn=l_arn)
         elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+
+
+def test_elbv2_dataplane_applies_a_rules_url_rewrite(elbv2):
+    """A forward rule's url-rewrite transform changes the URL the target receives; the regex runs on the
+    path and query string together (AWS, us-east-2: GET /site/health reached the target as
+    /_ministack/health, GET /site as /_ministack/, and GET /q/a?x=1 with ^/q/(.*)$ -> /r/$1/end as /r/a?x=1/end)."""
+    server = _start_echo_server()
+    lb_name = "dp-alb-rewrite"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    rule_arn = elbv2.create_rule(
+        ListenerArn=l_arn, Priority=10,
+        Conditions=[{"Field": "path-pattern", "Values": ["/site", "/site/*"]}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+        Transforms=[_url_rewrite("^/site/?(.*)$", "/_ministack/$1")])["Rules"][0]["RuleArn"]
+    query_rule_arn = elbv2.create_rule(
+        ListenerArn=l_arn, Priority=20, Conditions=[{"Field": "path-pattern", "Values": ["/q/*"]}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+        Transforms=[_url_rewrite("^/q/(.*)$", "/r/$1/end")])["Rules"][0]["RuleArn"]
+    try:
+        for sent, received in (("/site/health", "/_ministack/health"), ("/site", "/_ministack/"),
+                               ("/q/a?x=1", "/r/a?x=1/end")):
+            resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/{lb_name}{sent}"))
+            assert json.loads(resp.read())["path"] == received
+    finally:
+        elbv2.delete_rule(RuleArn=rule_arn)
+        elbv2.delete_rule(RuleArn=query_rule_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
+def test_elbv2_load_balancer_network_interfaces(elbv2, ec2):
+    """A network load balancer keeps one network interface per subnet, with its security groups, found by
+    description and subnet (AWS capture, #2854)."""
+    vpc = ec2.create_vpc(CidrBlock="10.77.0.0/16")["Vpc"]["VpcId"]
+    subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.77.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+    sg = ec2.create_security_group(GroupName="eni-nlb", Description="nlb", VpcId=vpc)["GroupId"]
+    lb_arn = elbv2.create_load_balancer(Name="eni-nlb", Type="network", Scheme="internal", Subnets=subnets,
+                                        SecurityGroups=[sg])["LoadBalancers"][0]["LoadBalancerArn"]
+    by_description = {"Name": "description", "Values": ["ELB " + lb_arn.split(":loadbalancer/")[1]]}
+    try:
+        for i, subnet in enumerate(subnets):
+            (eni,) = ec2.describe_network_interfaces(
+                Filters=[by_description, {"Name": "subnet-id", "Values": [subnet]}])["NetworkInterfaces"]
+            assert eni["SubnetId"] == subnet
+            assert eni["InterfaceType"] == "network_load_balancer"
+            assert eni["Status"] == "in-use"
+            assert eni["SourceDestCheck"] is False
+            assert eni["Groups"] == [{"GroupId": sg, "GroupName": "eni-nlb"}]
+            assert eni["PrivateIpAddress"].startswith(f"10.77.{i}.")
+    finally:
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        left = ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"]
+        ec2.delete_security_group(GroupId=sg)
+        for subnet in subnets:
+            ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)
+    assert left == []

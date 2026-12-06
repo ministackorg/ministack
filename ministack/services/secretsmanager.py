@@ -1145,6 +1145,12 @@ def _describe_secret(data):
 
 
 def _put_secret_value(data):
+    if data.get("VersionStages") == []:
+        return error_response_json(
+            "ValidationException",
+            "1 validation error detected: Value '[]' at 'versionStages' failed to satisfy constraint: "
+            "Member must have length greater than or equal to 1", 400,
+        )
     secret_id = data.get("SecretId")
     _, secret = _resolve(secret_id)
     if not secret:
@@ -1172,6 +1178,7 @@ def _put_secret_value(data):
                               "VersionStages": list(secret["Versions"][vid]["Stages"])})
     stages = data.get("VersionStages", ["AWSCURRENT"])
     now = int(time.time())
+    first_version = not secret["Versions"]
 
     secret["Versions"][vid] = {
         "SecretString": data.get("SecretString"),
@@ -1185,7 +1192,8 @@ def _put_secret_value(data):
     else:
         for _lbl in stages:
             _remove_stage_everywhere(secret, _lbl, except_version_id=vid)
-        secret["Versions"][vid]["Stages"] = list(stages)
+        # The first version of a secret gets AWSCURRENT whatever VersionStages names (AWS capture).
+        secret["Versions"][vid]["Stages"] = (["AWSCURRENT"] if first_version else []) + list(stages)
         for _lbl in stages:
             if _lbl not in ("AWSCURRENT", "AWSPENDING", "AWSPREVIOUS"):
                 _emit_secret_label_updated(secret, _lbl, vid)
