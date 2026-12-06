@@ -3011,8 +3011,9 @@ def test_lambda_add_remove_permission(lam):
     policy = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
     assert any(s["Sid"] == "allow-s3" for s in policy["Statement"])
     lam.remove_permission(FunctionName="qa-lam-policy", StatementId="allow-s3")
-    policy2 = json.loads(lam.get_policy(FunctionName="qa-lam-policy")["Policy"])
-    assert not any(s["Sid"] == "allow-s3" for s in policy2["Statement"])
+    with pytest.raises(ClientError) as gone:
+        lam.get_policy(FunctionName="qa-lam-policy")
+    assert gone.value.response["Error"]["Message"] == "The resource you requested does not exist."
 
 def test_lambda_add_permission_keeps_event_source_token_and_invoked_via_function_url(lam):
     """EventSourceToken lands as a StringEquals on lambda:EventSourceToken and

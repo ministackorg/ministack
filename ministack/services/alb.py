@@ -70,6 +70,14 @@ _ENTITY_TOO_LARGE_BODY = (
     b"</body>\r\n"
     b"</html>\r\n"
 )
+_INTERNAL_ERROR_BODY = (
+    b"<html>\r\n"
+    b"<head><title>500 Internal Server Error</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>500 Internal Server Error</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
 _FRIENDLY_PAGE_PADDING = b"<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n" * 6
 
 
@@ -870,6 +878,153 @@ def _regex_invalid(regex):
                 if not stacked:
                     return True
                 pattern = pattern[:exc.pos] + pattern[exc.pos + len(stacked.group(0)):]
+
+
+_FLAGS_PY = set("imsx")
+_POSIX_CLASSES = {
+    "alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "upper": "A-Z", "lower": "a-z",
+    "space": " \\t\\n\\r\\f\\v", "blank": " \\t", "xdigit": "0-9A-Fa-f", "word": "\\w",
+    "punct": "!-/:-@\\[-`{-~", "cntrl": "\\x00-\\x1f\\x7f", "print": " -~", "graph": "!-~",
+}
+
+
+def _ungreedy_after(flags, ungreedy):
+    """Whether quantifiers are lazy by default once the inline flags are applied."""
+    on, _, off = flags.partition("-")
+    return False if "U" in off else True if "U" in on else ungreedy
+
+
+def _python_class(body, negated, outer_negated):
+    """A bracket expression whose POSIX classes may be negated, as Python's re can write it."""
+    if not negated:
+        return f"[{'^' if outer_negated else ''}{body}]"
+    if not outer_negated:
+        return "(?:" + "|".join(([f"[{body}]"] if body else []) + [f"[^{cls}]" for cls in negated]) + ")"
+    # Outside every member: outside the listed characters and inside each negated class.
+    return ("(?:" + (f"(?![{body}])" if body else "") + "".join(f"(?=[{cls}])" for cls in negated[:-1])
+            + f"[{negated[-1]}])")
+
+
+def _python_regex(regex):
+    """The rewrite Regex in Python's re syntax, keeping its meaning, or None if re has no equivalent."""
+    out, i, n = [], 0, len(regex)
+    groups = []
+    # Inline flags open a scoped group that closes at the end of their group and around each "|".
+    scopes = [[]]
+    atom = None
+    quantified = False
+    ungreedy, ungreedy_stack = False, []
+    while i < n:
+        c = regex[i]
+        start = len(out)
+        if c == "\\":
+            e = regex[i + 1:i + 2]
+            m = re.match(r"\{([0-9A-Fa-f]{1,8})\}", regex[i + 2:]) if e == "x" else None
+            if m:
+                out.append(f"\\U{int(m.group(1), 16):08x}")
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\Z" if e == "z" else regex[i:i + 2])
+                i += 2
+            atom, quantified = start, False
+            continue
+        if c == "[":
+            j, body, negated = i + 1, [], []
+            outer_negated = regex[j:j + 1] == "^"
+            j += outer_negated
+            if regex[j:j + 1] == "]":
+                body.append("\\]")
+                j += 1
+            while j < n and regex[j] != "]":
+                posix = re.match(r"\[:(\^?)([A-Za-z]*):\]", regex[j:])
+                if posix:
+                    if posix.group(2) not in _POSIX_CLASSES:
+                        return None
+                    (negated if posix.group(1) else body).append(_POSIX_CLASSES[posix.group(2)])
+                    j += len(posix.group(0))
+                elif regex[j] == "\\":
+                    body.append(regex[j:j + 2])
+                    j += 2
+                else:
+                    body.append("\\[" if regex[j] == "[" else regex[j])
+                    j += 1
+            out.append(_python_class("".join(body), negated, outer_negated))
+            i = j + 1
+            atom, quantified = start, False
+            continue
+        if regex.startswith("(?R)", i):
+            return None
+        m = re.match(r"\(\?([a-zA-Z-]*)\)", regex[i:])
+        if m:
+            flags = m.group(1)
+            ungreedy = _ungreedy_after(flags, ungreedy)
+            on, _, off = flags.partition("-")
+            on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+            scope = f"(?{on}{'-' + off if off else ''}:" if on or off else "(?:"
+            out.append(scope)
+            scopes[-1].append(scope)
+            i += len(m.group(0))
+            atom, quantified = None, False
+            continue
+        m = re.match(r"\(\?([a-zA-Z-]*):", regex[i:])
+        if c == "(":
+            ungreedy_stack.append(ungreedy)
+            if m:
+                ungreedy = _ungreedy_after(m.group(1), ungreedy)
+                on, _, off = m.group(1).partition("-")
+                on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+                out.append(f"(?{on}{'-' + off if off else ''}:")
+                i += len(m.group(0))
+            elif regex.startswith("(?<", i) and not regex.startswith(("(?<=", "(?<!"), i):
+                out.append("(?P<")
+                i += 3
+            else:
+                out.append("(")
+                i += 1
+            groups.append(start)
+            scopes.append([])
+            atom, quantified = None, False
+            continue
+        if c == ")":
+            ungreedy = ungreedy_stack.pop() if ungreedy_stack else ungreedy
+            out.append(")" * len(scopes.pop()))
+            out.append(")")
+            i += 1
+            atom, quantified = (groups.pop() if groups else None), False
+            continue
+        if c == "|":
+            open_scopes = scopes[-1]
+            out.append(")" * len(open_scopes) + "|" + "".join(open_scopes))
+            i += 1
+            atom, quantified = None, False
+            continue
+        q = re.match(r"\{\d+(?:,\d*)?\}|[*+?]", regex[i:])
+        if q and quantified in ("bare", "inverted") and c in "?+":
+            # A ? or + right after a quantifier makes it lazy or possessive; under (?U) a ? makes it greedy.
+            if quantified == "inverted":
+                out.pop()
+            if not (quantified == "inverted" and c == "?"):
+                out.append(c)
+            i += 1
+            quantified = "modified"
+            continue
+        if q:
+            if quantified and atom is not None:
+                # A quantifier on a quantified atom repeats the whole of it: a** is (?:a*)*.
+                out.insert(atom, "(?:")
+                out.append(")")
+            out.append(q.group(0))
+            i += len(q.group(0))
+            quantified = "bare"
+            if ungreedy:
+                out.append("?")
+                quantified = "inverted"
+            continue
+        out.append(c)
+        i += 1
+        atom, quantified = start, False
+    out.append(")" * len(scopes[0]))
+    return "".join(out)
 
 
 def _transforms_problem(transforms):
@@ -2397,14 +2552,20 @@ def _oidc_first(value):
 # ---------------------------------------------------------------------------
 
 def _url_rewritten(transforms, path, raw_path, query_params, raw_query_string):
-    """The path and query string a forward action sends after the rule's url-rewrite transform.
-    The regex runs on the path and query string together; `$1` in Replace is a capture group."""
+    """The path and query string a forward action sends after the rule's url-rewrite transform,
+    or None when the transform fails. The regex runs on the path and query string together."""
     for transform in transforms or []:
         if transform["Type"] == "url-rewrite":
             rewrite = transform["UrlRewriteConfig"]["Rewrites"][0]
             replace = re.sub(r"\$(\d+)", r"\\g<\1>", rewrite["Replace"].replace("\\", "\\\\"))
             url = (raw_path or path) + (f"?{raw_query_string}" if raw_query_string else "")
-            raw_path, _, raw_query_string = re.sub(rewrite["Regex"], replace, url, count=1).partition("?")
+            pattern = _python_regex(rewrite["Regex"])
+            try:
+                if pattern is None:
+                    return None
+                raw_path, _, raw_query_string = re.sub(pattern, replace, url, count=1).partition("?")
+            except re.error:
+                return None
             return unquote(raw_path), raw_path, parse_qs(raw_query_string, keep_blank_values=True), raw_query_string
     return path, raw_path, query_params, raw_query_string
 
@@ -2448,8 +2609,11 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
             continue
         if atype == "forward":
             action = {**action, "TargetGroupArn": _forward_target_group(action)}
-            path, raw_path, query_params, raw_query_string = _url_rewritten(
-                transforms, path, raw_path, query_params, raw_query_string)
+            rewritten = _url_rewritten(transforms, path, raw_path, query_params, raw_query_string)
+            if rewritten is None:
+                # AWS: "If there is a pattern match but the transform fails, we return an HTTP 500 error."
+                return 500, {"Content-Type": "text/html"}, _INTERNAL_ERROR_BODY
+            path, raw_path, query_params, raw_query_string = rewritten
         tg = _tgs.get(action.get("TargetGroupArn", "")) if atype == "forward" else None
         if target_host and tg and tg.get("TargetType", "instance") in ("instance", "ip"):
             # Authentication used the client's Host; an instance or IP target gets the load balancer's.

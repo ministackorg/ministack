@@ -3349,6 +3349,8 @@ def _delete_subnet(p):
     if subnet_id not in _subnets:
         return _error("InvalidSubnetID.NotFound",
                       f"The subnet ID '{subnet_id}' does not exist", 400)
+    if any(eni["SubnetId"] == subnet_id for eni in _network_interfaces.values()):
+        return _error("DependencyViolation", f"The subnet '{subnet_id}' has dependencies and cannot be deleted.", 400)
     del _subnets[subnet_id]
     return _xml(200, "DeleteSubnetResponse", "<return>true</return>")
 
@@ -3728,6 +3730,8 @@ def _delete_network_interface(p):
     if eni_id not in _network_interfaces:
         return _error("InvalidNetworkInterfaceID.NotFound",
                       f"The network interface '{eni_id}' does not exist", 400)
+    if _network_interfaces[eni_id].get("Status") == "in-use":
+        return _error("InvalidParameterValue", f"Network interface '{eni_id}' is currently in use.", 400)
     del _network_interfaces[eni_id]
     return _xml(200, "DeleteNetworkInterfaceResponse", "<return>true</return>")
 
@@ -3772,7 +3776,10 @@ def create_load_balancer_interfaces(description, subnet_ids, sg_ids):
                 {"GroupId": sg, "GroupName": _security_groups.get(sg, {}).get("GroupName", sg)}
                 for sg in sg_ids
             ],
-            "Attachment": None,
+            "RequesterManaged": True,
+            "Attachment": {"AttachmentId": "ela-attach-" + "".join(random.choices(string.hexdigits[:16], k=17)),
+                           "DeviceIndex": 1, "Status": "attached", "DeleteOnTermination": False,
+                           "InstanceOwnerId": "amazon-aws"},
         }
 
 
@@ -3804,6 +3811,8 @@ def _attach_network_interface(p):
 
 def _detach_network_interface(p):
     attachment_id = _p(p, "AttachmentId")
+    if attachment_id.startswith("ela-attach-"):
+        return _error("OperationNotPermitted", "You are not allowed to manage 'ela-attach' attachments.", 400)
     for eni in _network_interfaces.values():
         if eni.get("Attachment", {}) and eni["Attachment"].get("AttachmentId") == attachment_id:
             eni["Status"] = "available"
@@ -5046,10 +5055,13 @@ def _eni_fields_xml(eni, tag="item"):
         a = eni["Attachment"]
         attachment = f"""<attachment>
             <attachmentId>{_esc(str(a['AttachmentId']))}</attachmentId>
-            <instanceId>{_esc(str(a.get('InstanceId','')))}</instanceId>
+            {f"<instanceId>{_esc(str(a['InstanceId']))}</instanceId>" if a.get('InstanceId') else ""}
+            {f"<instanceOwnerId>{_esc(str(a['InstanceOwnerId']))}</instanceOwnerId>" if a.get('InstanceOwnerId') else ""}
             <deviceIndex>{_esc(str(a.get('DeviceIndex',0)))}</deviceIndex>
             <status>{_esc(str(a.get('Status','attached')))}</status>
-            <attachTime>{_esc(str(a.get('AttachTime','')))}</attachTime>
+            {f"<attachTime>{_esc(str(a['AttachTime']))}</attachTime>" if a.get('AttachTime') else ""}
+            {f"<deleteOnTermination>{'true' if a['DeleteOnTermination'] else 'false'}</deleteOnTermination>"
+             if 'DeleteOnTermination' in a else ""}
         </attachment>"""
     private_ip = eni['PrivateIpAddress']
     private_ips = "".join(
@@ -5065,6 +5077,7 @@ def _eni_fields_xml(eni, tag="item"):
         <ownerId>{_esc(str(eni['OwnerId']))}</ownerId>
         <status>{_esc(str(eni['Status']))}</status>
         <privateIpAddress>{_esc(str(private_ip))}</privateIpAddress>
+        <requesterManaged>{'true' if eni.get('RequesterManaged') else 'false'}</requesterManaged>
         <sourceDestCheck>{'true' if eni.get('SourceDestCheck', True) else 'false'}</sourceDestCheck>
         <interfaceType>{_esc(str(eni.get('InterfaceType', 'interface')))}</interfaceType>
         <macAddress>{_esc(str(eni['MacAddress']))}</macAddress>

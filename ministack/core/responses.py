@@ -120,8 +120,7 @@ def get_request_client_ip() -> str:
     return _request_client_ip.get()
 
 
-# Request-scoped request ID, assigned at HTTP ingress so Lambda Invoke
-# exposes the same ID in ResponseMetadata and context.aws_request_id.
+# The x-amzn-requestid of the current request.
 _request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "_request_id",
     default=None,
@@ -129,12 +128,10 @@ _request_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 
 
 def set_request_id(request_id: str | None) -> None:
-    """Set the request ID for the current request."""
     _request_id.set(request_id)
 
 
 def get_request_id() -> str | None:
-    """Return the request ID for the current request."""
     return _request_id.get()
 
 

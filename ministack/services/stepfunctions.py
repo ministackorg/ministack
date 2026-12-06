@@ -6181,16 +6181,17 @@ def _put_events_denial(input_data):
     role_arn = _execution_role_arn.get()
     if not AUTH or not role_arn:
         return
-    from ministack.core.iam_actions import eventbridge_resource_arns, identity_denial_message
+    from ministack.core.iam_actions import eventbridge_entry_checks, identity_denial_message
     from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
 
     account, region = get_account_id(), get_region()
     role = role_arn.rsplit("/", 1)[-1]
     principal = f"arn:aws:sts::{account}:assumed-role/{role}/{new_uuid().replace('-', '')}"
     policies = _gather_role_policies(role, account)
-    for bus_arn in eventbridge_resource_arns(json.dumps(input_data).encode(), region, account):
+    for bus_arn, entry_context in eventbridge_entry_checks(json.dumps(input_data).encode(), region, account):
         ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
-                          action="events:PutEvents", resource_arn=bus_arn, region=region)
+                          action="events:PutEvents", resource_arn=bus_arn, region=region,
+                          service_context=entry_context)
         if evaluate(ctx, policies).decision == "Deny":
             raise _ExecutionError(
                 "EventBridge.AmazonEventBridgeException",

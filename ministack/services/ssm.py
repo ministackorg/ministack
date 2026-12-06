@@ -141,6 +141,20 @@ def _restore_parameter_history(data) -> None:
             _parameter_history.set_scoped(account_id, region, name, history)
 
 
+def _canonicalize_restored_names() -> None:
+    for (account_id, region, name), param in list(_parameters.all_items()):
+        canonical = _canonical_name(name)
+        if canonical == name or _parameters.get_scoped(account_id, region, canonical) is not None:
+            continue
+        _parameters.pop_scoped(account_id, region, name)
+        _parameters.set_scoped(account_id, region, canonical, {**param, "Name": canonical})
+        history = _parameter_history.pop_scoped(account_id, region, name, None)
+        if history is not None:
+            for entry in history:
+                entry["Name"] = canonical
+            _parameter_history.set_scoped(account_id, region, canonical, history)
+
+
 def load_persisted_state(data):
     return _restore_state(data)
 
@@ -149,6 +163,7 @@ def _restore_state(data):
     if data:
         _parameters.update(data.get("parameters", {}))
         _restore_parameter_history(data.get("parameter_history", {}))
+        _canonicalize_restored_names()
         _tags.update(data.get("tags", {}))
         _commands.update(data.get("commands", {}))
         _service_settings.update(data.get("service_settings", {}))
@@ -170,6 +185,13 @@ def _parameter_resource(name: str) -> str:
 
 def _param_arn(name: str) -> str:
     return f"arn:aws:ssm:{get_region()}:{get_account_id()}:{_parameter_resource(name)}"
+
+
+def _canonical_name(name: str) -> str:
+    """AWS keeps a root-level name without its leading slash: /x and x are one parameter, named x."""
+    if name and len(name) > 1 and name.startswith("/") and "/" not in name[1:]:
+        return name[1:]
+    return name
 
 
 def _parameter_name_candidates(name: str) -> list[str]:
@@ -227,7 +249,10 @@ def _lookup_parameter(name_or_arn: str, *, allow_arn_region: bool = False, flexi
             return matches[0]
         return None, None
 
-    candidates = _parameter_name_candidates(name_or_arn) if flexible_name else [name_or_arn]
+    if flexible_name:
+        candidates = _parameter_name_candidates(name_or_arn)
+    else:
+        candidates = list(dict.fromkeys([_canonical_name(name_or_arn), name_or_arn]))
     for candidate in candidates:
         param = _parameters.get(candidate)
         if param:
@@ -363,18 +388,11 @@ def _put_parameter(data):
 
     value = data.get("Value", "")
 
-    existing = _parameters.get(name)
-    alternate_existing = [
-        candidate
-        for candidate in _parameter_name_candidates(name)
-        if candidate != name and candidate in _parameters
-    ]
-    if alternate_existing and not existing:
-        return error_response_json(
-            "ParameterAlreadyExists",
-            "The parameter already exists. To overwrite this value, set the overwrite option in the request to true.",
-            400,
-        )
+    if "/" in name and not name.startswith("/"):
+        return error_response_json("ValidationException", "Parameter name must be a fully qualified name.", 400)
+
+    existing_key, existing = _lookup_parameter(name)
+    name = _canonical_name(name)
     if existing and not overwrite:
         return error_response_json(
             "ParameterAlreadyExists",
@@ -423,6 +441,11 @@ def _put_parameter(data):
         "Labels": [],
     }
 
+    if existing_key and existing_key != name:
+        _parameters.pop(existing_key, None)
+        _parameter_history[name] = _parameter_history.pop(existing_key, [])
+        for entry in _parameter_history[name]:
+            entry["Name"] = name
     _parameters[name] = record
 
     history_entry = {
@@ -561,6 +584,8 @@ def _select_parameter(name_or_arn):
         param = _public_parameter(base)
     if not param:
         return None, "ParameterNotFound"
+    if name and not base.startswith("arn:"):
+        param = {**param, "Name": base}
     if selector is None:
         return param, None
     history = _parameter_history.get(name) or []
@@ -700,7 +725,7 @@ def _delete_parameters(data):
             for arn in {param["ARN"], tag_arn}:
                 if arn:
                     _tags.pop(arn, None)
-            deleted.append(name)
+            deleted.append(param["Name"])
         else:
             invalid.append(name)
     return json_response({"DeletedParameters": deleted, "InvalidParameters": invalid})
@@ -738,7 +763,8 @@ def _describe_parameters(data):
         key = f.get("Key", "")
         values = f.get("Values", [])
         if key == "Name" and values:
-            candidates = [p for p in candidates if p["Name"] in values]
+            wanted = {_canonical_name(v) for v in values}
+            candidates = [p for p in candidates if p["Name"] in wanted]
         elif key == "Type" and values:
             candidates = [p for p in candidates if p["Type"] in values]
 
@@ -787,7 +813,7 @@ def _apply_filter(param, key, option, values):
     if key == "Name":
         target = param["Name"]
         if option == "Equals":
-            return target in values
+            return target in {_canonical_name(v) for v in values}
         elif option == "Contains":
             return any(v in target for v in values)
         elif option == "BeginsWith":
@@ -797,7 +823,7 @@ def _apply_filter(param, key, option, values):
     elif key == "KeyId":
         return param.get("KeyId", "") in values
     elif key == "Path":
-        name = param["Name"]
+        name = param["Name"] if param["Name"].startswith("/") else f"/{param['Name']}"
         for v in values:
             prefix = v if v.endswith("/") else v + "/"
             if name.startswith(prefix):
@@ -815,9 +841,10 @@ def _apply_filter(param, key, option, values):
 
 
 def _get_parameter_history(data):
-    name = data.get("Name")
+    requested = data.get("Name")
+    name, _param = _lookup_parameter(requested)
     if name not in _parameter_history:
-        return error_response_json("ParameterNotFound", f"Parameter {name} not found", 400)
+        return error_response_json("ParameterNotFound", f"Parameter {requested} not found", 400)
 
     with_decryption = data.get("WithDecryption", False)
     max_results = data.get("MaxResults", 50)
@@ -864,8 +891,10 @@ def _label_parameter_version(data):
     version = data.get("ParameterVersion")
     labels = data.get("Labels", [])
 
-    if name not in _parameter_history:
+    key, _param = _lookup_parameter(name)
+    if key not in _parameter_history:
         return error_response_json("ParameterNotFound", f"Parameter {name} not found", 400)
+    name = key
 
     history = _parameter_history[name]
     if version is None:

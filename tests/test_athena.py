@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import urllib.parse
 import urllib.request
 import uuid as _uuid_mod
 
@@ -1504,3 +1505,45 @@ def test_athena_reads_avro_tables(athena, glue, s3, tmp_path):
     })
     assert _athena_rows(athena, "SELECT id, name FROM rows ORDER BY id", {"Database": database}) == (
         "SUCCEEDED", [["1", "a"], ["2", "b"]])
+
+
+def _athena_rest(method, path, body=None):
+    """A REST-JSON Athena request, signed as botocore 1.44.17 and later send it."""
+    import urllib.error
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    data = json.dumps(body).encode() if body is not None else b""
+    request = AWSRequest(method=method, url=endpoint + path, data=data,
+                         headers={"Content-Type": "application/json"} if body is not None else {})
+    SigV4Auth(Credentials("test", "test"), "athena", "us-east-1").add_auth(request)
+    prepared = request.prepare()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                prepared.url, data=data or None, headers=dict(prepared.headers), method=method)) as response:
+            return response.status, json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def test_athena_rest_json_routes():
+    """Athena answers the REST-JSON routes botocore 1.44.17 and later send, with no X-Amz-Target."""
+    name = f"rest-json-{_uuid_mod.uuid4().hex[:8]}"
+    arn = f"arn:aws:athena:us-east-1:000000000000:workgroup/{name}"
+    assert _athena_rest("POST", "/workgroups", {"Name": name, "Tags": [{"Key": "k", "Value": "v"}]})[0] == 200
+    try:
+        status, listed = _athena_rest("GET", "/workgroups?MaxResults=50")
+        assert status == 200 and name in [w["Name"] for w in listed["WorkGroups"]]
+        assert _athena_rest("GET", f"/workgroups/{name}")[1]["WorkGroup"]["Name"] == name
+        encoded = urllib.parse.quote(arn, safe="")
+        assert _athena_rest("GET", f"/tags/{encoded}")[1]["Tags"] == [{"Key": "k", "Value": "v"}]
+        assert _athena_rest("DELETE", f"/tags/{encoded}?TagKeys=k")[0] == 200
+        assert _athena_rest("GET", f"/tags/{encoded}")[1]["Tags"] == []
+    finally:
+        assert _athena_rest("DELETE", f"/workgroups/{name}?RecursiveDeleteOption=true")[0] == 200
+    status, error = _athena_rest("GET", f"/workgroups/{name}")
+    assert (status, error["__type"]) == (400, "InvalidRequestException")

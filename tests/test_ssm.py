@@ -303,8 +303,50 @@ def test_ssm_get_parameters_by_path_root_non_recursive(ssm):
 
     resp = ssm.get_parameters_by_path(Path="/", Recursive=False)
     names = [p["Name"] for p in resp["Parameters"]]
-    assert "/toplevel" in names
+    assert "toplevel" in names
     assert "/nested/deep" not in names
+
+
+def test_ssm_root_level_name_is_one_parameter_without_the_slash(ssm):
+    run = _uuid_mod.uuid4().hex[:8]
+    slash, bare = f"/slash-{run}", f"bare-{run}"
+    ssm.put_parameter(Name=slash, Value="v1", Type="String")
+    ssm.put_parameter(Name=bare, Value="v1", Type="String")
+    try:
+        with pytest.raises(ClientError) as dup:
+            ssm.put_parameter(Name=f"/{bare}", Value="v", Type="String")
+        assert dup.value.response["Error"]["Code"] == "ParameterAlreadyExists"
+        with pytest.raises(ClientError) as nested:
+            ssm.put_parameter(Name=f"bare2-{run}/child", Value="v", Type="String")
+        assert nested.value.response["Error"]["Message"] == "Parameter name must be a fully qualified name."
+        assert ssm.put_parameter(Name=slash[1:], Value="v2", Type="String", Overwrite=True)["Version"] == 2
+
+        arn = ssm.get_parameter(Name=slash)["Parameter"]["ARN"]
+        assert arn.endswith(f":parameter/slash-{run}")
+        for name in (slash, slash[1:], bare, f"/{bare}"):
+            got = ssm.get_parameter(Name=name)["Parameter"]
+            assert got["Name"] == name and got["ARN"].endswith(f":parameter/{name.lstrip('/')}")
+        got = ssm.get_parameters(Names=[slash, slash[1:]])["Parameters"]
+        assert sorted(p["Name"] for p in got) == sorted([slash, slash[1:]])
+
+        names = [p["Name"] for p in ssm.describe_parameters(
+            ParameterFilters=[{"Key": "Name", "Option": "Contains", "Values": [run]}])["Parameters"]]
+        assert sorted(names) == [bare, slash[1:]]
+        assert [p["Name"] for p in ssm.describe_parameters(
+            ParameterFilters=[{"Key": "Name", "Values": [slash]}])["Parameters"]] == [slash[1:]]
+        assert [(h["Name"], h["Version"]) for h in ssm.get_parameter_history(Name=slash)["Parameters"]] == [
+            (slash[1:], 1), (slash[1:], 2)]
+        assert ssm.label_parameter_version(Name=slash, Labels=["l1"])["ParameterVersion"] == 2
+        listed = [p["Name"] for page in ssm.get_paginator("get_parameters_by_path").paginate(Path="/", Recursive=False)
+                  for p in page["Parameters"] if run in p["Name"]]
+        assert sorted(listed) == [bare, slash[1:]]
+
+        ssm.delete_parameter(Name=slash[1:])
+        with pytest.raises(ClientError):
+            ssm.get_parameter(Name=slash)
+        assert ssm.delete_parameters(Names=[f"/{bare}"])["DeletedParameters"] == [bare]
+    finally:
+        ssm.delete_parameters(Names=[slash, bare])
 
 
 def test_ssm_get_parameters_by_path_root_includes_names_without_leading_slash(ssm):
@@ -723,7 +765,7 @@ def test_ssm_delete_rejects_parameter_arn(ssm):
     ssm.delete_parameter(Name=name)
 
 
-def test_ssm_put_rejects_slash_variant_duplicate(ssm):
+def test_ssm_slash_variant_is_the_same_parameter(ssm):
     name = f"mr-ssm-duplicate-{_uuid_mod.uuid4().hex[:8]}"
     ssm.put_parameter(Name=name, Value="bare", Type="String")
 
@@ -731,11 +773,8 @@ def test_ssm_put_rejects_slash_variant_duplicate(ssm):
         ssm.put_parameter(Name=f"/{name}", Value="path", Type="String")
     assert exc.value.response["Error"]["Code"] == "ParameterAlreadyExists"
 
-    with pytest.raises(ClientError) as exc:
-        ssm.put_parameter(Name=f"/{name}", Value="path", Type="String", Overwrite=True)
-    assert exc.value.response["Error"]["Code"] == "ParameterAlreadyExists"
-
-    assert ssm.get_parameter(Name=name)["Parameter"]["Value"] == "bare"
+    assert ssm.put_parameter(Name=f"/{name}", Value="path", Type="String", Overwrite=True)["Version"] == 2
+    assert ssm.get_parameter(Name=name)["Parameter"]["Value"] == "path"
     ssm.delete_parameter(Name=name)
 
 
@@ -1670,7 +1709,10 @@ def test_ssm_get_parameters_is_authorized_on_each_named_parameter(ssm, auth_enab
     account = boto3.client("sts", endpoint_url=os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566"),
                            aws_access_key_id="test", aws_secret_access_key="test",
                            region_name="us-east-1").get_caller_identity()["Account"]
-    arn = lambda name: f"arn:aws:ssm:us-east-1:{account}:parameter{name}"
+
+    def arn(name):
+        return f"arn:aws:ssm:us-east-1:{account}:parameter{name}"
+
     for name in (a, b):
         ssm.put_parameter(Name=name, Value="v", Type="String")
     user = iam_user(policy={"Version": "2012-10-17", "Statement": [{

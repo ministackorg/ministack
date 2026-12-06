@@ -3512,9 +3512,8 @@ def test_sfn_integration_events_put_events(sfn, eb, sqs):
 
 @pytest.mark.auth_contract
 def test_sfn_integration_events_put_events_denied_to_role_contract(auth_enabled, sfn, eb, iam):
-    """Under AUTH=true, events:putEvents runs as the execution role: an explicit Deny on events:PutEvents
-    fails the task with EventBridge's AccessDeniedException (AWS capture 2026-11-12, us-east-2). Without the
-    Deny, and with AUTH off, the event is put."""
+    """Under AUTH=true an explicit Deny on the execution role fails events:putEvents; a Deny whose condition
+    excludes the entry's source does not."""
     name = f"sfn-pe-deny-{_uuid_mod.uuid4().hex[:8]}"
     eb.create_event_bus(Name=name)
     trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow",
@@ -3543,7 +3542,10 @@ def test_sfn_integration_events_put_events_denied_to_role_contract(auth_enabled,
         else:
             assert desc["status"] == "SUCCEEDED"
 
-        iam.delete_role_policy(RoleName=name, PolicyName="deny")
+        iam.put_role_policy(RoleName=name, PolicyName="deny", PolicyDocument=json.dumps({
+            "Version": "2012-10-17", "Statement": [{
+                "Effect": "Deny", "Action": "events:PutEvents", "Resource": "*",
+                "Condition": {"StringNotEquals": {"events:source": "probe"}}}]}))
         desc = _wait_sfn(sfn, sfn.start_execution(stateMachineArn=sm_arn)["executionArn"])
         assert desc["status"] == "SUCCEEDED"
         assert json.loads(desc["output"])["FailedEntryCount"] == 0

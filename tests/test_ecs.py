@@ -4803,8 +4803,7 @@ def test_pinned_platform_pull_failure_says_the_pull_failed(caplog):
 
 @pytest.mark.data_plane
 def test_ecs_container_runs_the_task_definitions_entry_point(ecs):
-    """entryPoint replaces the image's entry point and gets the command as its arguments: the
-    shell runs the script and the task stops with its exit code, as a Fargate task does on AWS."""
+    """entryPoint replaces the image's entry point and the command becomes its arguments."""
     cluster = f"entrypoint-{_uuid_mod.uuid4().hex[:8]}"
     family = f"{cluster}-td"
     ecs.create_cluster(clusterName=cluster)
@@ -4821,7 +4820,6 @@ def test_ecs_container_runs_the_task_definitions_entry_point(ecs):
         assert task()["stopCode"] == "EssentialContainerExited"
         assert task()["containers"][0]["exitCode"] == 3
     finally:
-        # A container that exits by itself stays until the reaper's grace period ends.
         import docker
         for container in docker.from_env().containers.list(
                 all=True, filters={"label": f"com.amazonaws.ecs.task-arn={task_arn}"}):
