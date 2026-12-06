@@ -6598,6 +6598,62 @@ def _policy_resource_arn(func_name: str, qualifier: str | None) -> str:
     return resource_arn
 
 
+_POLICY_RESOURCE_ARN_PATTERN = (
+    r"arn:(aws[a-zA-Z-]*)?:lambda:(eusc-)?[a-z]{2}((-gov)|(-iso([a-z]?)))?-[a-z]+-\d{1}:\d{12}:"
+    r"(function:[a-zA-Z0-9-_]+(:(\$LATEST(\.PUBLISHED)?|[a-zA-Z0-9-_])+)?|runtime/[a-zA-Z0-9-_./]+)"
+)
+_POLICY_RESOURCE_ARN_RE = re.compile(_POLICY_RESOURCE_ARN_PATTERN)
+_STATEMENT_KEY_ORDER = ("Sid", "Effect", "Principal", "NotPrincipal", "Action", "NotAction",
+                        "Resource", "NotResource", "Condition")
+
+
+def _empty_policy() -> dict:
+    return {"Version": "2012-10-17", "Id": "default", "Statement": []}
+
+
+def _policy_slots(func: dict) -> dict:
+    """Lambda keeps one resource policy per function, version and alias, keyed by qualifier ("" = unqualified)."""
+    slots = func.get("qualified_policies")
+    if slots is None:
+        # State from before per-qualifier policies kept qualified statements in the function's policy.
+        slots = func["qualified_policies"] = {}
+        base = func["config"]["FunctionArn"] + ":"
+        kept = []
+        for stmt in func["policy"]["Statement"]:
+            resource = stmt.get("Resource")
+            if isinstance(resource, str) and resource.startswith(base):
+                slots.setdefault(resource[len(base):], _empty_policy())["Statement"].append(stmt)
+            else:
+                kept.append(stmt)
+        func["policy"]["Statement"] = kept
+    return slots
+
+
+def _policy_for(func: dict, qualifier: str | None, create: bool = False) -> dict | None:
+    if not qualifier:
+        _policy_slots(func)
+        return func["policy"]
+    slots = _policy_slots(func)
+    if create and qualifier not in slots:
+        slots[qualifier] = _empty_policy()
+    return slots.get(qualifier)
+
+
+def _store_policy(func: dict, qualifier: str | None, policy: dict) -> None:
+    if qualifier:
+        _policy_slots(func)[qualifier] = policy
+    else:
+        _policy_slots(func)
+        func["policy"] = policy
+
+
+def _policy_revision(func: dict, qualifier: str | None, bump: bool = False) -> str:
+    revisions = func.setdefault("policy_revisions", {})
+    if bump or (qualifier or "") not in revisions:
+        revisions[qualifier or ""] = new_uuid()
+    return revisions[qualifier or ""]
+
+
 def _add_permission(
     func_name: str,
     data: dict,
@@ -6616,8 +6672,9 @@ def _add_permission(
         return err
     func = _functions[func_name]
     sid = data.get("StatementId", new_uuid())
+    policy = _policy_for(func, qualifier, create=True)
 
-    for stmt in func["policy"]["Statement"]:
+    for stmt in policy["Statement"]:
         if stmt.get("Sid") == sid:
             return error_response_json(
                 "ResourceConflictException",
@@ -6664,8 +6721,9 @@ def _add_permission(
     if condition:
         statement["Condition"] = condition
 
-    func["policy"]["Statement"].append(statement)
-    return json_response({"Statement": json.dumps(statement)}, 201)
+    policy["Statement"].append(statement)
+    _policy_revision(func, qualifier, bump=True)
+    return json_response({"Statement": json.dumps(statement, separators=(",", ":"))}, 201)
 
 
 def _remove_permission(
@@ -6684,56 +6742,89 @@ def _remove_permission(
     err = _validate_function_qualifier_exists(func_name, qualifier)
     if err:
         return err
-    resource_arn = _policy_resource_arn(func_name, qualifier) if qualifier else None
     func = _functions[func_name]
-    before = len(func["policy"]["Statement"])
-    func["policy"]["Statement"] = [
-        s
-        for s in func["policy"]["Statement"]
-        if s.get("Sid") != sid or (resource_arn is not None and s.get("Resource") != resource_arn)
-    ]
-    if len(func["policy"]["Statement"]) == before:
+    policy = _policy_for(func, qualifier) or _empty_policy()
+    before = len(policy["Statement"])
+    policy["Statement"] = [s for s in policy["Statement"] if s.get("Sid") != sid]
+    if len(policy["Statement"]) == before:
         return error_response_json(
             "ResourceNotFoundException",
             "No policy is associated with the given resource.",
             404,
         )
+    _policy_revision(func, qualifier, bump=True)
     return 204, {}, b""
 
 
 def function_policy_for_arn(resource_arn: str) -> tuple[dict, str] | None:
     """The function's resource policy and owner account, for the identity check."""
     _, sep, ref = resource_arn.partition(":function:")
-    func = _functions.get(_resolve_request_scoped_name(unquote(ref))) if sep else None
+    if not sep:
+        return None
+    name, _, qualifier = unquote(ref).partition(":")
+    func = _functions.get(_resolve_request_scoped_name(name))
     if func is None:
         return None
-    return func["policy"], get_account_id()
+    return _policy_for(func, qualifier) or _empty_policy(), get_account_id()
+
+
+_RESOURCE_NOT_FOUND_MSG = "The resource you requested does not exist."
+_POLICY_SYNTAX_MSG = "Policy has syntax errors."
+_POLICY_REVISION_MSG = (
+    "The value of RevisionId provided doesn't match the policy's latest revision ID. "
+    "Use the GetResourcePolicy API action to retrieve the current revision ID and try again."
+)
+
+
+def _resource_arn_error(resource_arn: str):
+    if _POLICY_RESOURCE_ARN_RE.fullmatch(resource_arn or ""):
+        return None
+    return error_response_json(
+        "ValidationException",
+        f"1 validation error detected: Value '{resource_arn}' at 'resourceArn' failed to satisfy constraint: "
+        f"Member must satisfy regular expression pattern: {_POLICY_RESOURCE_ARN_PATTERN}",
+        400,
+    )
 
 
 def _resource_policy_target(resource_arn: str):
-    """Resolve a function ARN (unqualified, version or alias) for the
-    resource-policy operations, which accept only complete ARNs."""
-    _, sep, _ref = resource_arn.partition(":function:")
-    if not sep or not resource_arn.startswith("arn:") or "*" in resource_arn:
-        return None, None, error_response_json(
-            "InvalidParameterValueException",
-            "The resource ARN must be a complete Lambda function ARN.",
-            400,
-        )
     func_name, qualifier = _resolve_request_scoped_name_and_qualifier(resource_arn)
-    if func_name not in _functions:
-        return None, None, error_response_json(
-            "ResourceNotFoundException",
-            f"Function not found: {resource_arn}",
-            404,
-        )
-    err = _validate_function_qualifier_exists(func_name, qualifier)
-    if err:
-        return None, None, err
+    if func_name not in _functions or (qualifier and _validate_function_qualifier_exists(func_name, qualifier)):
+        return None, None, error_response_json("ResourceNotFoundException", _RESOURCE_NOT_FOUND_MSG, 404)
     return func_name, qualifier, None
 
 
+def _normalized_policy(raw, resource_arn: str, qualified: bool) -> dict | None:
+    """The document as Lambda stores it, or None when Lambda answers "Policy has syntax errors."."""
+    try:
+        policy = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(policy, dict) or not isinstance(policy.get("Statement"), list) or not policy["Statement"]:
+        return None
+    allowed = {resource_arn} if qualified else {resource_arn, f"{resource_arn}:*"}
+    statements = []
+    for stmt in policy["Statement"]:
+        if not isinstance(stmt, dict):
+            return None
+        resources = stmt.get("Resource")
+        resources = [resources] if isinstance(resources, str) else resources
+        if not isinstance(resources, list) or not resources or any(r not in allowed for r in resources):
+            return None
+        ordered = {k: stmt[k] for k in _STATEMENT_KEY_ORDER if k in stmt}
+        ordered.update({k: v for k, v in stmt.items() if k not in ordered})
+        statements.append(copy.deepcopy(ordered))
+    out = {"Version": policy.get("Version", "2012-10-17")}
+    if "Id" in policy:
+        out["Id"] = policy["Id"]
+    out["Statement"] = statements
+    return out
+
+
 def _get_resource_policy(resource_arn: str):
+    err = _resource_arn_error(resource_arn)
+    if err:
+        return err
     func_name, qualifier, err = _resource_policy_target(resource_arn)
     if err:
         return err
@@ -6741,56 +6832,39 @@ def _get_resource_policy(resource_arn: str):
 
 
 def _put_resource_policy(resource_arn: str, data: dict):
-    """PutResourcePolicy replaces the whole resource-based policy."""
-    func_name, _qualifier, err = _resource_policy_target(resource_arn)
+    """PutResourcePolicy replaces the resource policy of that one function, version or alias."""
+    err = _resource_arn_error(resource_arn)
     if err:
         return err
-    raw = data.get("Policy")
-    try:
-        policy = json.loads(raw) if isinstance(raw, str) else None
-    except json.JSONDecodeError:
-        policy = None
-    if not isinstance(policy, dict) or not isinstance(policy.get("Statement"), list) or not policy["Statement"]:
-        return error_response_json(
-            "InvalidParameterValueException",
-            "The policy must be a JSON policy document with at least one statement.",
-            400,
-        )
+    _, _, ref = resource_arn.partition(":function:")
+    policy = _normalized_policy(data.get("Policy"), resource_arn, ":" in ref)
+    if policy is None:
+        return error_response_json("InvalidParameterValueException", _POLICY_SYNTAX_MSG, 400)
+    func_name, qualifier, err = _resource_policy_target(resource_arn)
+    if err:
+        return err
     func = _functions[func_name]
     expected = data.get("RevisionId")
-    if expected and expected != func["config"]["RevisionId"]:
-        return error_response_json(
-            "PreconditionFailedException",
-            "The Revision Id provided does not match the latest Revision Id.",
-            412,
-        )
-    func["policy"] = {
-        "Version": policy.get("Version", "2012-10-17"),
-        "Id": policy.get("Id", "default"),
-        "Statement": copy.deepcopy(policy["Statement"]),
-    }
-    func["config"]["RevisionId"] = new_uuid()
-    return json_response(
-        {
-            "Policy": json.dumps(func["policy"]),
-            "RevisionId": func["config"]["RevisionId"],
-        }
-    )
+    if expected and expected != _policy_revision(func, qualifier):
+        return error_response_json("PreconditionFailedException", _POLICY_REVISION_MSG, 412)
+    _store_policy(func, qualifier, policy)
+    return json_response({"Policy": json.dumps(policy, separators=(",", ":")),
+                          "RevisionId": _policy_revision(func, qualifier, bump=True)})
 
 
 def _delete_resource_policy(resource_arn: str, query_params: dict | None = None):
-    func_name, _qualifier, err = _resource_policy_target(resource_arn)
+    err = _resource_arn_error(resource_arn)
+    if err:
+        return err
+    func_name, qualifier, err = _resource_policy_target(resource_arn)
     if err:
         return err
     func = _functions[func_name]
-    if not func["policy"]["Statement"]:
-        return error_response_json(
-            "ResourceNotFoundException",
-            "No policy is associated with the given resource.",
-            404,
-        )
-    func["policy"] = {"Version": "2012-10-17", "Id": "default", "Statement": []}
-    func["config"]["RevisionId"] = new_uuid()
+    expected = _qp_first(query_params or {}, "RevisionId")
+    if expected and expected != _policy_revision(func, qualifier):
+        return error_response_json("PreconditionFailedException", _POLICY_REVISION_MSG, 412)
+    _store_policy(func, qualifier, _empty_policy())
+    _policy_revision(func, qualifier, bump=True)
     return 204, {}, b""
 
 
@@ -6810,20 +6884,13 @@ def _get_policy(
     if err:
         return err
     func = _functions[func_name]
-    policy = copy.deepcopy(func["policy"])
-    if qualifier:
-        resource_arn = _policy_resource_arn(func_name, qualifier)
-        policy["Statement"] = [s for s in policy["Statement"] if s.get("Resource") == resource_arn]
-        if not policy["Statement"]:
-            return error_response_json(
-                "ResourceNotFoundException",
-                "No policy is associated with the given resource.",
-                404,
-            )
+    policy = _policy_for(func, qualifier)
+    if not policy or not policy["Statement"]:
+        return error_response_json("ResourceNotFoundException", _RESOURCE_NOT_FOUND_MSG, 404)
     return json_response(
         {
-            "Policy": json.dumps(policy),
-            "RevisionId": func["config"]["RevisionId"],
+            "Policy": json.dumps(policy, separators=(",", ":")),
+            "RevisionId": _policy_revision(func, qualifier),
         }
     )
 

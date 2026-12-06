@@ -5706,7 +5706,7 @@ def test_cfn_lambda_image_package_type(cfn, lam):
 
 
 def test_cfn_lambda_permission_qualified_arn_uses_base_function_policy(cfn, lam):
-    """Qualified FunctionName refs should add permission to the base function policy."""
+    """A qualified FunctionName adds the permission to that alias's own policy."""
     suffix = _uuid_mod.uuid4().hex[:8]
     fn = f"cfn-perm-qualified-{suffix}"
     stack_name = f"cfn-lambda-perm-qualified-{suffix}"
@@ -5742,10 +5742,12 @@ def test_cfn_lambda_permission_qualified_arn_uses_base_function_policy(cfn, lam)
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE"
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
+        policy = json.loads(lam.get_policy(FunctionName=fn, Qualifier="live")["Policy"])
         statements = policy["Statement"]
         assert len(statements) == 1
         assert statements[0]["Resource"] == alias_arn
+        with pytest.raises(ClientError):
+            lam.get_policy(FunctionName=fn)
     finally:
         try:
             cfn.delete_stack(StackName=stack_name)
@@ -6310,8 +6312,7 @@ def test_cfn_lambda_provisioners_do_not_tail_resolve_wrong_service_arns(cfn, lam
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
-        assert policy["Statement"] == []
+        assert _lambda_policy_statements(lam, fn) == []
 
         versions = lam.list_versions_by_function(FunctionName=fn)["Versions"]
         assert [v["Version"] for v in versions] == ["$LATEST"]
@@ -6373,8 +6374,7 @@ def test_cfn_lambda_provisioners_reject_missing_bare_qualifier(cfn, lam):
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
-        assert policy["Statement"] == []
+        assert _lambda_policy_statements(lam, fn) == []
         assert lam.list_aliases(FunctionName=fn)["Aliases"] == []
         assert lam.list_event_source_mappings(FunctionName=fn)["EventSourceMappings"] == []
     finally:
@@ -27818,13 +27818,14 @@ def test_cfn_lambda_permission_qualified_arn_update_replaces_on_the_qualified_re
         cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_permission_template(alias_arn))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
-        assert [s["Resource"] for s in _lambda_policy_statements(lam, fn_name)] == [alias_arn]
+        assert [s["Resource"] for s in _lambda_policy_statements(lam, f"{fn_name}:live")] == [alias_arn]
+        assert _lambda_policy_statements(lam, fn_name) == []
 
         cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_permission_template(
             alias_arn, Principal="events.amazonaws.com"))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
-        statements = _lambda_policy_statements(lam, fn_name)
+        statements = _lambda_policy_statements(lam, f"{fn_name}:live")
         assert len(statements) == 1
         assert statements[0]["Sid"].startswith(f"{stack_name}-Perm-")
         assert statements[0]["Resource"] == alias_arn

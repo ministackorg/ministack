@@ -7,8 +7,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **RDS — `RDS_HOST` for a database you run** — without Docker, an instance or cluster reported `MINISTACK_HOST` with nothing behind it. With `RDS_HOST` set, every instance, cluster, read replica and restored instance reports that host with its own `Port`, so clients connect to your database. It is ignored when Docker is available, and MiniStack only checks the port answers, logging a warning when it does not.
+
 ### Fixed
-- **SSM — `GetParametersByPath` on `/` and names without a leading slash** — a parameter whose name has no leading slash, such as `my-param`, was left out of `GetParametersByPath` with `Path` `/`. It is now listed as a root-level parameter, with `Recursive` `true` or `false`. Contributed by @ThiagoCampos-OS.
+- **SSM — `GetParametersByPath` on `/` and names without a leading slash** — a parameter whose name has no leading slash, such as `my-param`, was left out of `GetParametersByPath` with `Path` `/`. It is now listed as a root-level parameter, with `Recursive` `true` or `false`. A root-level name is kept without its leading slash, so `/my-param` and `my-param` are one parameter named `my-param`: `GetParametersByPath`, `DescribeParameters`, `GetParameterHistory` and `DeleteParameters` return `my-param`, `GetParameter` and `GetParameters` echo the spelling requested, and `PutParameter` with `Overwrite` through either spelling updates it. A name with a slash but no leading slash, such as `app/key`, answers `ValidationException` `Parameter name must be a fully qualified name.` Contributed by @ThiagoCampos-OS.
 - **EventBridge — API destination retries and dead-letter queue** — a failed call was logged and the event dropped. A timeout, `409`, `429` or `5xx` is now retried with doubling backoff within the target's `RetryPolicy`, then the event goes to its `DeadLetterConfig` queue with `ERROR_CODE` `UNKNOWN`, `EXHAUSTED_RETRY_CONDITION` and `RETRY_ATTEMPTS`. A `400` goes there at once with `INVALID_PARAMETER`, and any other status, a `401` on an API key or basic connection, or an inactive destination with `SDK_CLIENT_ERROR`. Reported by @hchan-varicent.
 
 ## [1.5.46] — 2026-11-30
