@@ -20,7 +20,9 @@ import base64
 import binascii
 import copy
 import csv
+import datetime
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -48,6 +50,7 @@ from ministack.core.responses import (
 )
 from ministack.services._dynamodb_keywords import AWS_KEYWORDS, PartiqlError
 from ministack.services._dynamodb_keywords import parse_statement as parse_partiql_statement
+from ministack.services._dynamodb_keywords import statement_fingerprint as partiql_statement_fingerprint
 
 logger = logging.getLogger("dynamodb")
 
@@ -670,17 +673,24 @@ def _attribute_value_size(value: dict) -> int:
 _DDB_PAGE_SIZE_BYTES = 1_048_576
 
 
+def _start_key_type_error(table, esk) -> bool:
+    """An ExclusiveStartKey attribute whose type is not the one its key schema declares."""
+    for name, av in esk.items():
+        expected = _get_attr_type(table, name)
+        if not (isinstance(av, dict) and len(av) == 1) or (expected and next(iter(av)) != expected):
+            return True
+    return False
+
+
 def _paginate_evaluated_items(items, limit, table, index_name=None):
-    """One Query/Scan page: up to ``Limit`` items, stopping before the item
-    that would take the data read past 1 MB. Index reads count the index
-    entry (its projected attributes). Returns (page, stopped_at_boundary)."""
+    """One Query/Scan page: up to ``Limit`` items, ending on the item that takes the data read past
+    1 MB, which is returned (AWS capture via paritysuite, 2026-11-29). An index read that fetches
+    nothing counts the index entry. Returns (page, stopped_at_boundary)."""
     page = []
     page_bytes = 0
     for item in items:
         entry = _apply_index_projection(item, table, index_name) if index_name else item
         item_bytes = _item_size_bytes(entry)
-        if page and page_bytes + item_bytes > _DDB_PAGE_SIZE_BYTES:
-            return page, True
         page.append(item)
         page_bytes += item_bytes
         if (limit is not None and len(page) >= int(limit)) or page_bytes >= _DDB_PAGE_SIZE_BYTES:
@@ -936,6 +946,18 @@ def _sweep_closed_streams() -> None:
     for (account_id, region, arn), closed in _closed_streams.all_items():
         if closed["ClosedAt"] < cutoff:
             _closed_streams.pop_scoped(account_id, region, arn, None)
+
+
+def stream_shard_id(stream_arn: str) -> str:
+    """The one shard of a stream: shardId-<20 digits>-<8 hex>, its own to each stream."""
+    digest = hashlib.sha256(stream_arn.encode("utf-8")).hexdigest()
+    return f"shardId-{int(digest[8:24], 16) % 10 ** 20:020d}-{digest[:8]}"
+
+
+def closed_streams_for(table_name: str) -> list:
+    """(arn, closed stream) of a table's earlier streams still within retention."""
+    _sweep_closed_streams()
+    return [(arn, c) for arn, c in _closed_streams.items() if c.get("TableName") == table_name]
 
 
 def closed_stream(stream_arn: str) -> dict | None:
@@ -1364,11 +1386,9 @@ _OLDER_VALIDATION_REGIONS = frozenset(("eu-south-2", "me-central-1"))
 _OLDER_BATCH_GET_REGIONS = frozenset(("me-central-1",))
 _ECHOING_SCAN_REGIONS = frozenset(("me-central-1",))  # paritysuite.org split registry, 2026-11-14
 # Regions where UpdateItem accepts a 32-level ExpressionAttributeValue (same registry, 2026-11-14).
-_DEEP_EAV_REGIONS = frozenset((
-    "af-south-1", "ap-east-2", "ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1", "ap-south-2",
-    "ap-southeast-1", "ap-southeast-3", "ap-southeast-4", "ap-southeast-5", "ap-southeast-6", "ap-southeast-7",
-    "ca-central-1", "eu-central-1", "eu-central-2", "eu-north-1", "eu-south-1", "eu-west-1", "eu-west-2",
-    "il-central-1", "sa-east-1", "us-east-2"))
+# Regions still refusing a 32-level ExpressionAttributeValue in UpdateItem validation (paritysuite
+# split update-item-nesting-depth-expression-value, 2026-11-21 sweep).
+_SHALLOW_EAV_REGIONS = frozenset(("me-central-1",))
 
 
 def _older_validation_region() -> bool:
@@ -1473,7 +1493,7 @@ def _expected_error(expected) -> str | None:
             return f"Value must be provided when Exists is true for Attribute: {name}"
         if cond.get("Exists") is False and has_value:
             return f"Value cannot be used when Exists is false for Attribute: {name}"
-        if op and not has_value and not has_list:
+        if op and op not in ("NULL", "NOT_NULL") and not has_value and not has_list:
             return f"Value or AttributeValueList must be used with ComparisonOperator: {op} for Attribute: {name}"
         if op == "BETWEEN" and len(cond.get("AttributeValueList") or []) != 2:
             return "Invalid number of argument(s) for the BETWEEN ComparisonOperator"
@@ -1547,6 +1567,9 @@ _VALID_ATTR_TYPES = {"S", "N", "B"}
 _VALID_KEY_TYPES = {"HASH", "RANGE"}
 _VALID_BILLING_MODES = {"PROVISIONED", "PAY_PER_REQUEST"}
 _VALID_TABLE_CLASSES = {"STANDARD", "STANDARD_INFREQUENT_ACCESS"}
+_INVALID_TABLE_CLASS = ("Invalid table-class parameter provided. Please try again with a valid table-class value: "
+                        "[STANDARD, STANDARD_INFREQUENT_ACCESS].")
+_STREAM_VIEW_TYPES = ("NEW_IMAGE", "OLD_IMAGE", "NEW_AND_OLD_IMAGES", "KEYS_ONLY")
 _VALID_PROJECTION_TYPES = {"ALL", "KEYS_ONLY", "INCLUDE"}
 
 
@@ -1656,7 +1679,17 @@ def _create_table(data):
             if not isinstance(iname, str):
                 continue
             failures.extend(_name_constraint_errors(iname, f"{member}.{position}.member.indexName", False))
+    view_type = (data.get("StreamSpecification") or {}).get("StreamViewType")
+    if view_type is not None and view_type not in _STREAM_VIEW_TYPES:
+        failures.append((view_type, "streamSpecification.streamViewType",
+                         f"Member must satisfy enum value set: [{', '.join(_STREAM_VIEW_TYPES)}]"))
+    sse_type = (data.get("SSESpecification") or {}).get("SSEType")
+    if sse_type is not None and sse_type not in ("AES256", "KMS"):
+        failures.append((sse_type, "sSESpecification.sSEType", "Member must satisfy enum value set: [AES256, KMS]"))
     err = _multi_validation_error(failures)
+    if err:
+        return err
+    err = _tags_error(data.get("Tags") or [])
     if err:
         return err
     vector_indexes = data.get("VectorIndexes") or []
@@ -1702,20 +1735,23 @@ def _create_table(data):
     # TableClass validation.
     table_class = data.get("TableClass")
     if table_class is not None and table_class not in _VALID_TABLE_CLASSES:
-        return error_response_json("ValidationException",
-            f"1 validation error detected: Value '{table_class}' at 'tableClass' failed to satisfy constraint: Member must satisfy enum value set: [STANDARD, STANDARD_INFREQUENT_ACCESS]", 400)
+        return error_response_json("ValidationException", _INVALID_TABLE_CLASS, 400)
     # ProvisionedThroughput required when PROVISIONED.
     pt = data.get("ProvisionedThroughput")
     if billing_mode == "PROVISIONED":
         if not pt or not isinstance(pt, dict):
             return error_response_json("ValidationException",
-                "One or more parameter values were invalid: ProvisionedThroughput must be specified when BillingMode is PROVISIONED", 400)
+                "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must both be "
+                "specified when BillingMode is PROVISIONED", 400)
         if int(pt.get("ReadCapacityUnits", 0)) <= 0 or int(pt.get("WriteCapacityUnits", 0)) <= 0:
             return error_response_json("ValidationException",
                 "One or more parameter values were invalid: ReadCapacityUnits and WriteCapacityUnits must be greater than zero", 400)
     elif pt is not None:
         return error_response_json("ValidationException",
             "One or more parameter values were invalid: Neither ReadCapacityUnits nor WriteCapacityUnits can be specified when BillingMode is PAY_PER_REQUEST", 400)
+    if sse_type == "AES256":
+        return error_response_json("ValidationException",
+            "One or more parameter values were invalid: SSEType AES256 is not supported", 400)
 
     gsis = copy.deepcopy(data.get("GlobalSecondaryIndexes", []))
     lsis = copy.deepcopy(data.get("LocalSecondaryIndexes", []))
@@ -1867,12 +1903,17 @@ def _delete_table(data):
     if _tables[name].get("DeletionProtectionEnabled"):
         return error_response_json("ValidationException",
             "Table is protected against deletion. To delete the table, disable deletion protection.", 400)
-    if any(_vector_phase(v) != "active" for v in _tables[name].get("VectorIndexes") or []):
+    if any(_vector_phase(v) != "active" for v in _tables[name].get("VectorIndexes") or []) \
+            or any(_gsi_creating(_tables[name], g["IndexName"]) for g in _tables[name].get("GlobalSecondaryIndexes") or []):
         return error_response_json("ResourceInUseException",
             "Attempt to change a resource which is still in use: Cannot delete table while indexes are being "
             "created, updated, or deleted.", 400)
     desc = _table_description(name)
     desc["TableStatus"] = "DELETING"
+    # DeleteTable's answer leaves out the schema, the indexes and the creation time (AWS capture).
+    for field in ("KeySchema", "AttributeDefinitions", "CreationDateTime",
+                  "GlobalSecondaryIndexes", "LocalSecondaryIndexes"):
+        desc.pop(field, None)
     remaining = [r for r in _replica_group(_tables[name]) if r != get_region()]
     deleted = _tables.pop(name)
     if remaining:
@@ -2040,6 +2081,8 @@ def _update_table(data):
     err = _multi_validation_error(failures)
     if err:
         return err
+    if "TableClass" in data and data["TableClass"] not in _VALID_TABLE_CLASSES:
+        return error_response_json("ValidationException", _INVALID_TABLE_CLASS, 400)
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
         return error_response_json("ResourceNotFoundException", f"Requested resource not found: Table: {name} not found", 400)
@@ -2059,8 +2102,14 @@ def _update_table(data):
             "GlobalSecondaryIndexUpdates, SSESpecification, ReplicaUpdates or TableClass "
             "is required", 400)
 
+    err = _gsi_updates_error(name, table, data)
+    if err:
+        return err
+
     if "StreamSpecification" in data and not _stream_enabled(data) and not _stream_enabled(table):
         return error_response_json("ValidationException", f"Table has no stream to disable: TableName: {name}", 400)
+    if "StreamSpecification" in data and _stream_enabled(data) and _stream_enabled(table):
+        return error_response_json("ValidationException", f"Table already has an enabled stream: TableName: {name}", 400)
 
     current_billing = table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED")
     new_billing = data.get("BillingMode")
@@ -2129,9 +2178,6 @@ def _update_table(data):
     # TableClass change round-trip.
     if "TableClass" in data:
         tc = data["TableClass"]
-        if tc not in _VALID_TABLE_CLASSES:
-            return error_response_json("ValidationException",
-                f"1 validation error detected: Value '{tc}' at 'tableClass' failed to satisfy constraint: Member must satisfy enum value set: [STANDARD, STANDARD_INFREQUENT_ACCESS]", 400)
         table["TableClassSummary"] = {"TableClass": tc, "LastUpdateDateTime": int(time.time())}
     # OnDemandThroughput change round-trip.
     if "OnDemandThroughput" in data:
@@ -2154,6 +2200,10 @@ def _update_table(data):
         if "Create" in update:
             gsi_def = copy.deepcopy(update["Create"])
             idx_name = gsi_def.get("IndexName")
+            if idx_name in existing_idx_names and _gsi_creating(table, idx_name):
+                return error_response_json("ResourceInUseException",
+                    f"Attempt to change a resource which is still in use: Index is being created.  Table: {name} "
+                    f"Index: {idx_name}", 400)
             if idx_name in existing_idx_names:
                 return error_response_json("ValidationException",
                     f"Attempting to create a duplicate index: {idx_name}", 400)
@@ -2162,7 +2212,9 @@ def _update_table(data):
                 if k.get("AttributeName") not in defined_attrs:
                     return error_response_json("ValidationException",
                         f"One or more parameter values were invalid: AttributeDefinitions does not contain {k.get('AttributeName')} referenced by GSI {idx_name}", 400)
-            gsi_def.setdefault("IndexStatus", "ACTIVE")
+            gsi_def["IndexStatus"] = "CREATING"
+            gsi_def["Backfilling"] = False
+            gsi_def["_online_since"] = time.time()
             gsi_billing = table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED")
             gsi_def.setdefault(
                 "ProvisionedThroughput",
@@ -2215,8 +2267,83 @@ def _update_table(data):
     return json_response({"TableDescription": _table_description(name)})
 
 
+# An index added by UpdateTable is CREATING for a moment before it is ACTIVE (AWS takes minutes).
+_GSI_CREATE_SECONDS = 2.0
+
+
+def _gsi_creating(table, index_name) -> bool:
+    gsi = next((g for g in table.get("GlobalSecondaryIndexes") or [] if g.get("IndexName") == index_name), None)
+    started = gsi.get("_online_since") if gsi else None
+    if started is None:
+        return False
+    if time.time() - started < _GSI_CREATE_SECONDS:
+        return True
+    gsi.pop("_online_since", None)
+    gsi.pop("Backfilling", None)
+    gsi["IndexStatus"] = "ACTIVE"
+    return False
+
+
+def finish_gsi_builds(table):
+    """End every index build on the table at once, for callers that wait for ACTIVE."""
+    for gsi in table.get("GlobalSecondaryIndexes") or []:
+        if gsi.get("_online_since") is not None:
+            gsi["_online_since"] = 0
+            _gsi_creating(table, gsi["IndexName"])
+
+
+_ONE_INDEX_AT_A_TIME = "Subscriber limit exceeded: Only 1 online index can be created or deleted simultaneously per table"
+
+
+def _gsi_updates_error(name, table, data):
+    """What UpdateTable refuses in GlobalSecondaryIndexUpdates before anything changes (AWS capture via
+    paritysuite): more than one create or delete, a repeated attribute definition, a new index's key
+    schema, projection and throughput, and an Update of an index the table does not have."""
+    updates = [u for u in data.get("GlobalSecondaryIndexUpdates") or [] if isinstance(u, dict)]
+    if sum(1 for u in updates if "Create" in u or "Delete" in u) > 1:
+        return error_response_json("LimitExceededException", _ONE_INDEX_AT_A_TIME, 400)
+    seen = set()
+    for definition in data.get("AttributeDefinitions") or []:
+        attr = (definition or {}).get("AttributeName")
+        if attr in seen:
+            return error_response_json("ValidationException", f"Attribute Name is duplicated: {attr}", 400)
+        seen.add(attr)
+    billing = data.get("BillingMode") or table.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED")
+    existing = {g["IndexName"] for g in table.get("GlobalSecondaryIndexes") or []}
+    invalid = "One or more parameter values were invalid: "
+    for update in updates:
+        create = update.get("Create")
+        if isinstance(create, dict):
+            index = create.get("IndexName")
+            schema = create.get("KeySchema") or []
+            if schema and schema[0].get("KeyType") != "HASH":
+                return error_response_json("ValidationException",
+                    "Invalid KeySchema: The first KeySchemaElement is not a HASH key type", 400)
+            projection = create.get("Projection") or {}
+            ptype = projection.get("ProjectionType", "ALL")
+            if ptype == "INCLUDE" and not projection.get("NonKeyAttributes"):
+                return error_response_json("ValidationException",
+                    invalid + "ProjectionType is INCLUDE, but NonKeyAttributes is not specified", 400)
+            if ptype in ("KEYS_ONLY", "ALL") and projection.get("NonKeyAttributes"):
+                return error_response_json("ValidationException",
+                    invalid + f"ProjectionType is {ptype}, but NonKeyAttributes is specified", 400)
+            if billing == "PROVISIONED" and not create.get("ProvisionedThroughput"):
+                return error_response_json("ValidationException",
+                    invalid + f"Both ReadCapacityUnits and WriteCapacityUnits must be specified for index: {index}", 400)
+            if billing == "PAY_PER_REQUEST" and create.get("ProvisionedThroughput"):
+                return error_response_json("ValidationException",
+                    invalid + f"Neither ReadCapacityUnits nor WriteCapacityUnits can be specified for index: {index} "
+                    "when BillingMode is PAY_PER_REQUEST", 400)
+        target = update.get("Update")
+        if isinstance(target, dict) and target.get("IndexName") not in existing:
+            return error_response_json("ResourceNotFoundException",
+                f"Requested resource not found: Index {target.get('IndexName')} for table {name}", 400)
+    return None
+
+
 def _table_description(name):
     t = _tables[name]
+    _restoring(t)
     desc = {
         "TableName": t["TableName"],
         "KeySchema": t["KeySchema"],
@@ -2232,7 +2359,11 @@ def _table_description(name):
     if t.get("BillingModeSummary"):
         desc["BillingModeSummary"] = t["BillingModeSummary"]
     if t.get("GlobalSecondaryIndexes"):
-        desc["GlobalSecondaryIndexes"] = t["GlobalSecondaryIndexes"]
+        building = [_gsi_creating(t, g["IndexName"]) for g in t["GlobalSecondaryIndexes"]]
+        desc["GlobalSecondaryIndexes"] = [{k: v for k, v in g.items() if not k.startswith("_")}
+                                          for g in t["GlobalSecondaryIndexes"]]
+        if any(building) and desc["TableStatus"] == "ACTIVE":
+            desc["TableStatus"] = "UPDATING"
     if t.get("LocalSecondaryIndexes"):
         desc["LocalSecondaryIndexes"] = t["LocalSecondaryIndexes"]
     if t.get("VectorIndexes"):
@@ -2246,6 +2377,8 @@ def _table_description(name):
         desc["LatestStreamArn"] = t["LatestStreamArn"]
     if t.get("SSEDescription"):
         desc["SSEDescription"] = t["SSEDescription"]
+    if t.get("RestoreSummary"):
+        desc["RestoreSummary"] = dict(t["RestoreSummary"])
     if t.get("TableClassSummary"):
         desc["TableClassSummary"] = t["TableClassSummary"]
     if t.get("OnDemandThroughput"):
@@ -2570,7 +2703,7 @@ def _get_item(data):
             result["Item"] = _apply_projection(item, data)
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
-    _add_consumed_capacity(result, data, name, read_bytes=_item_size_bytes(item) if item else 0)
+    _add_consumed_capacity(result, data, name, read_bytes=_billed_item_bytes(table, item) if item else 0)
     return json_response(result)
 
 
@@ -2680,10 +2813,15 @@ def _update_item(data):
                 f'Invalid UpdateExpression: Syntax error; token: "{_ue_tokens[0]}", near: "{_near}"', 400)
         if syntax := _update_syntax_error(_ue_pre):
             return error_response_json("ValidationException", "1 validation error detected: " + syntax, 400)
+    bad_name = next((k for k in data.get("ExpressionAttributeNames") or {}
+                     if not re.fullmatch(r"#[A-Za-z0-9_]+", str(k))), None)
+    if bad_name is not None:
+        return error_response_json("ValidationException",
+            f'ExpressionAttributeNames contains invalid key: Syntax error; key: "{bad_name}"', 400)
     err = _envelope_condition_refs(_validate_expression_attrs(data, ("ConditionExpression", "UpdateExpression"), "envelope"))
     if err:
         return err
-    first_limit = _DDB_MAX_NESTING_DEPTH + 1 if get_region() in _DEEP_EAV_REGIONS else _DDB_MAX_NESTING_DEPTH
+    first_limit = _DDB_MAX_NESTING_DEPTH if get_region() in _SHALLOW_EAV_REGIONS else _DDB_MAX_NESTING_DEPTH + 1
     err = _value_nesting_error(data.get("ExpressionAttributeValues") or {}, first_limit)
     if err:
         return err
@@ -2762,6 +2900,9 @@ def _update_item(data):
                     if isinstance(u, dict) and (u.get("Action") or "PUT") in ("PUT", "ADD") and u.get("Value") is not None)
         if given > _DDB_ITEM_MAX_BYTES:
             return error_response_json("ValidationException", _UPDATE_SIZE_MSG, 400)
+        if any(isinstance(u, dict) and u.get("Value") is not None and _nesting_level(u["Value"]) > _DDB_MAX_NESTING_DEPTH
+               for u in attribute_updates.values()):
+            return error_response_json("ValidationException", f"1 validation error detected: {_NESTING_MSG}", 400)
         try:
             item = _apply_attribute_updates(item, attribute_updates)
         except _AttributeUpdatesValidationError as exc:
@@ -2778,12 +2919,25 @@ def _update_item(data):
     err = _validate_item(item, table.get("pk_name"), table.get("sk_name"), _UPDATE_SIZE_MSG)
     if err:
         return err
+    # An index key the update leaves alone but the item already holds with the wrong type (AWS capture).
+    if update_expr and existing is not None and _index_key_type_reason(table, item):
+        for index_name, hashes, ranges in _index_key_schemas(table):
+            for key_name in hashes + ranges:
+                if (key_name in item and key_name not in {u[0] if isinstance(u, tuple) else u for u in updated_attrs}
+                        and item[key_name] == existing.get(key_name)
+                        and not _index_key_types_hold(table, item, [key_name])
+                        and not _gsi_creating(table, index_name)):
+                    return error_response_json("ValidationException",
+                        "The update expression attempted to update the secondary index key to unsupported type", 400)
     # Validate GSI/LSI key attribute types and values after the update is applied.
     err = _validate_index_key_values(table, item, update_expr=bool(data.get("UpdateExpression")))
     if err:
         return err
 
-    stores = existing is not None or not (update_expr and _update_only_takes_away(update_expr))
+    takes_away = (_update_only_takes_away(update_expr) if update_expr
+                  else bool(attribute_updates) and all(isinstance(u, dict) and u.get("Action") == "DELETE"
+                                                       for u in attribute_updates.values()))
+    stores = existing is not None or not takes_away
     if stores:
         _set_item(table, pk_val, sk_val, item)
         _emit_stream_event(name, "MODIFY" if old_item else "INSERT", old_item, item)
@@ -2893,9 +3047,12 @@ def _query(data):
     if idx_req:
         known = {g["IndexName"] for g in table.get("GlobalSecondaryIndexes", [])} | \
                 {l["IndexName"] for l in table.get("LocalSecondaryIndexes", [])}
-        if idx_req not in known:
+        if idx_req not in known or _gsi_creating(table, idx_req):
             return error_response_json("ValidationException",
                 f"The table does not have the specified index: {idx_req}", 400)
+        err = _index_read_error(table, idx_req, data, query=True)
+        if err:
+            return err
     # AWS-canonical: empty KeyConditionExpression is rejected BEFORE the
     # unused-EAV check (EAV is presumed valid in this case — the empty
     # expression is the load-bearing error).
@@ -3003,7 +3160,8 @@ def _query(data):
             required.add(table["sk_name"])
         if index_name:
             required.update(hash_names + range_names)
-        if not required.issubset(esk.keys()):
+        required.discard(None)
+        if set(esk) != required or _start_key_type_error(table, esk):
             return error_response_json("ValidationException",
                 "The provided starting key is invalid", 400)
 
@@ -3107,6 +3265,9 @@ def _query(data):
         # An ExclusiveStartKey must itself satisfy the key condition — AWS
         # rejects a cursor whose sort value falls outside the range predicate
         # (it could never have been issued by a previous page of this query).
+        if esk and [_extract_key_val(esk.get(n)) for n in hash_names] != pk_vals:
+            return error_response_json("ValidationException",
+                "The provided starting key is outside query boundaries based on provided conditions", 400)
         if esk and sk_name:
             try:
                 esk_matches = _evaluate_condition(key_cond, esk, eav, ean, slot="KeyConditionExpression")
@@ -3160,7 +3321,8 @@ def _query(data):
     # AWS returns a LastEvaluatedKey whenever it stopped *because of* the
     # limit — including when the results end exactly at the limit, since it
     # doesn't look ahead. The follow-up page then returns 0 items and no key.
-    candidates, has_more = _paginate_evaluated_items(candidates, limit, table, index_name)
+    fetch = _lsi_fetches(table, index_name, data) if index_name else False
+    candidates, has_more = _paginate_evaluated_items(candidates, limit, table, None if fetch else index_name)
 
     scanned_count = len(candidates)
     query_filter = data.get("QueryFilter")
@@ -3168,7 +3330,9 @@ def _query(data):
         filtered = [it for it in candidates if _evaluate_legacy_filter(it, query_filter)]
     elif filter_expr:
         try:
-            filtered = [it for it in candidates if _evaluate_condition(filter_expr, it, eav, ean, slot="FilterExpression")]
+            filtered = [it for it in candidates if _evaluate_condition(
+                filter_expr, it if fetch else _apply_index_projection(it, table, index_name), eav, ean,
+                slot="FilterExpression")]
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
     else:
@@ -3182,7 +3346,7 @@ def _query(data):
             # (when querying a GSI/LSI), then apply any user ProjectionExpression
             # / AttributesToGet. AWS only exposes attributes the index actually
             # projects through index reads.
-            stage1 = [_apply_index_projection(it, table, index_name) for it in filtered]
+            stage1 = [it if fetch else _apply_index_projection(it, table, index_name) for it in filtered]
             projected = [_apply_projection(it, data) for it in stage1]
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
@@ -3200,7 +3364,8 @@ def _query(data):
                     lek.setdefault(k, candidates[-1][k])
         result["LastEvaluatedKey"] = lek
 
-    _add_consumed_capacity(result, data, name, index_name=data.get("IndexName"))
+    _add_consumed_capacity(result, data, name, index_name=index_name,
+                           read_units=_read_charge(table, index_name, data, candidates, fetch))
     return json_response(result)
 
 
@@ -3231,9 +3396,12 @@ def _scan(data):
         if idx_req in {v["IndexName"] for v in table.get("VectorIndexes") or []}:
             return error_response_json("ValidationException",
                 "Scan operation not supported on this index type", 400)
-        if idx_req not in known:
+        if idx_req not in known or _gsi_creating(table, idx_req):
             return error_response_json("ValidationException",
                 f"The table does not have the specified index: {idx_req}", 400)
+        err = _index_read_error(table, idx_req, data, query=False)
+        if err:
+            return err
     # Pre-validate redundant parens on FilterExpression — AWS rejects at parse
     # time, so the error must fire even when the table is empty.
     _fexpr = (data.get("FilterExpression") or "").strip()
@@ -3347,7 +3515,8 @@ def _scan(data):
         if is_gsi:
             # Sparse GSI semantics: items lacking ANY of the index's key
             # attributes (hash, or range on a composite GSI) don't appear.
-            all_items = [it for it in all_items if all(n in it for n in idx_hashes + idx_ranges)]
+            all_items = [it for it in all_items if all(n in it for n in idx_hashes + idx_ranges)
+                         and _index_key_types_hold(table, it, idx_hashes + idx_ranges)]
         else:
             # LSI: items lacking the index's RANGE attribute don't appear.
             if sk_name_idx:
@@ -3381,7 +3550,8 @@ def _scan(data):
             required.add(table["sk_name"])
         if index_name:
             required.update(idx_hashes + idx_ranges)
-        if not required.issubset(esk.keys()):
+        required.discard(None)
+        if set(esk) != required or _start_key_type_error(table, esk):
             return error_response_json("ValidationException", "The provided starting key is invalid" + (
                 ": The provided key element does not match the schema" if echoing else ""), 400)
         if index_name:
@@ -3395,7 +3565,8 @@ def _scan(data):
 
     # Same LastEvaluatedKey semantics as Query: stopping exactly at the limit
     # still yields a key, because AWS doesn't look ahead.
-    all_items, has_more = _paginate_evaluated_items(all_items, limit, table, index_name)
+    fetch = _lsi_fetches(table, index_name, data) if index_name else False
+    all_items, has_more = _paginate_evaluated_items(all_items, limit, table, None if fetch else index_name)
 
     scanned_count = len(all_items)
 
@@ -3405,7 +3576,9 @@ def _scan(data):
         filtered = [it for it in all_items if _evaluate_legacy_filter(it, scan_filter)]
     elif filter_expr:
         try:
-            filtered = [it for it in all_items if _evaluate_condition(filter_expr, it, eav, ean, slot="FilterExpression")]
+            filtered = [it for it in all_items if _evaluate_condition(
+                filter_expr, it if fetch else _apply_index_projection(it, table, index_name), eav, ean,
+                slot="FilterExpression")]
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
     else:
@@ -3415,7 +3588,7 @@ def _scan(data):
         result = {"Count": len(filtered), "ScannedCount": scanned_count}
     else:
         try:
-            stage1 = [_apply_index_projection(it, table, index_name) for it in filtered]
+            stage1 = [it if fetch else _apply_index_projection(it, table, index_name) for it in filtered]
             projected = [_apply_projection(it, data) for it in stage1]
         except ValueError as exc:
             return error_response_json("ValidationException", str(exc), 400)
@@ -3433,7 +3606,8 @@ def _scan(data):
                     lek.setdefault(k, all_items[-1][k])
         result["LastEvaluatedKey"] = lek
 
-    _add_consumed_capacity(result, data, name, index_name=data.get("IndexName"))
+    _add_consumed_capacity(result, data, name, index_name=index_name,
+                           read_units=_read_charge(table, index_name, data, all_items, fetch))
     return json_response(result)
 
 
@@ -3549,6 +3723,13 @@ def _java_hash_set_order(names):
     return sorted(names, key=lambda n: (bucket(n), names.index(n)))
 
 
+def _pq_index_token_state(token):
+    try:
+        return json.loads(base64.b64decode(token).decode("utf-8"))
+    except Exception:
+        return None
+
+
 def _partiql_select_index(table, parsed, data):
     """Serve SELECT ... FROM "table"."index" per real DynamoDB (paritysuite):
     membership and projection follow the index; an LSI reaches back to the
@@ -3585,6 +3766,50 @@ def _partiql_select_index(table, parsed, data):
         view_attrs = set(key_names) | set(table_keys)
         if ptype == "INCLUDE":
             view_attrs |= set(proj.get("NonKeyAttributes") or [])
+
+    idx_pk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "HASH"), None)
+    idx_sk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "RANGE"), None)
+    idx_table = {"pk_name": idx_pk, "sk_name": idx_sk, "AttributeDefinitions": table.get("AttributeDefinitions")}
+    refused_branch = None
+    where = parsed.get("where")
+    if view_attrs is not None and where is not None and where[0] == "or":
+        if _pq_read_plan(idx_table, parsed)[1] == _PQ_OVERLAPPING:
+            return error_response_json("ValidationException", _PQ_OVERLAPPING, 400)
+        # An OR branch keyed on the index that filters on what the index lacks is read last, and
+        # refused when the read reaches it (AWS capture via paritysuite, 2026-11-30).
+        branches, stack = [], [where]
+        while stack:
+            node = stack.pop()
+            if node[0] == "or":
+                stack.extend((node[2], node[1]))
+            else:
+                branches.append(node)
+        allowed, missing = [], []
+        for branch in branches:
+            branch_keyed, roots = False, []
+            for conjunct in _pq_and_conjuncts(branch):
+                atoms = _pq_conditions(conjunct)
+                if atoms and all(a in key_names for a, _op, _v in atoms):
+                    branch_keyed = True
+                else:
+                    roots.extend(_pq_path_roots(conjunct))
+            lacking = [a for a in roots if a not in view_attrs]
+            if branch_keyed and lacking:
+                missing.extend(lacking)
+            else:
+                allowed.append(branch)
+        if missing:
+            refused_branch = error_response_json("ValidationException",
+                f"One or more parameter values were invalid: Secondary index {index_name} does not project "
+                f"one or more filter attributes: [{', '.join(dict.fromkeys(missing))}]", 400)
+            token = data.get("NextToken")
+            if not allowed or (token and (_pq_index_token_state(token) or {}).get("r")):
+                return refused_branch
+            reduced = allowed[0]
+            for branch in allowed[1:]:
+                reduced = ("or", reduced, branch)
+            parsed = {**parsed, "where": reduced, "conditions": _pq_conditions(reduced),
+                      "where_fn": lambda item, _w=reduced: _pq_truthy(_pq_eval(_w, item))}
 
     conditions = parsed.get("conditions") or []
     keyed = any(attr in key_names for attr, _op, _v in conditions)
@@ -3631,10 +3856,7 @@ def _partiql_select_index(table, parsed, data):
     members.sort(key=_order_key)
 
     # A set of index keys (an OR or IN) reads each key in turn, each charged on its own.
-    idx_pk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "HASH"), None)
-    idx_sk = next((k.get("AttributeName") for k in idx.get("KeySchema") or [] if k.get("KeyType") == "RANGE"), None)
-    plan, plan_err = _pq_read_plan(
-        {"pk_name": idx_pk, "sk_name": idx_sk, "AttributeDefinitions": table.get("AttributeDefinitions")}, parsed)
+    plan, plan_err = _pq_read_plan(idx_table, parsed)
     segmented = not plan_err and plan is not None and len(plan) > 1
 
     token = data.get("NextToken")
@@ -3695,6 +3917,8 @@ def _partiql_select_index(table, parsed, data):
         else:
             items.append(_index_view(it))
 
+    if refused_branch is not None and not next_token:
+        next_token = _pq_token(table, {"i": index_name, "r": 1})
     payload = {"Items": items}
     if next_token:
         payload["NextToken"] = next_token
@@ -3834,6 +4058,27 @@ def _pq_or_conjunct_errors(table, where):
     return None
 
 
+def _pq_or_pairs_scan(table, where):
+    """Two or more ANDed ORs, each offering a different sort key value or a filter, read the whole
+    table (AWS capture via paritysuite, 2026-11-30)."""
+    sk = table.get("sk_name")
+    if not sk or where[0] != "and":
+        return False
+    ors = [c for c in _pq_and_conjuncts(where) if c[0] == "or"]
+    if len(ors) < 2:
+        return False
+    keys = {table.get("pk_name"), sk}
+    offered = []
+    for group in ors:
+        raw = _pq_key_dnf_raw(group, keys) or []
+        values = [v for b in raw for a, op, v in b if a == sk and op == "="]
+        if not values or [] not in raw:
+            return False
+        offered.append(values)
+    return not any(_ddb_equals(v, w) for i, a in enumerate(offered) for b in offered[i + 1:]
+                   for v in a for w in b)
+
+
 def _pq_key_dnf_raw(node, keys):
     """The branches of a single OR, without folding a branch that reads as true into the rest."""
     if node[0] != "or":
@@ -3850,7 +4095,7 @@ def _pq_read_plan(table, parsed):
     err = _pq_or_conjunct_errors(table, where)
     if err:
         return None, err
-    if where is None:
+    if where is None or _pq_or_pairs_scan(table, where):
         return None, None
     branches = _pq_key_dnf(where, {pk, sk} - {None})
     if branches is None:
@@ -4053,9 +4298,9 @@ def _partiql_select_paged(table, parsed, data):
         start = int(state.get("o", 0))
         page = rows[start:] if limit is None else rows[start:start + limit]
         read = page
-        if limit is not None and start + len(page) < len(rows):
+        if limit is not None and len(page) == limit:
             next_state = {"o": start + len(page)}
-        units = rate * max(4, -(-sum(_item_size_bytes(r) for r in page) // 4096))
+        units = rate * max(1 if state else 4, -(-sum(_item_size_bytes(r) for r in page) // 4096))
     else:
         descending = bool(parsed.get("order") and parsed["order"][1])
         partitions = lambda value: (table["items"].get(_extract_key_val(value)) or {}).values()  # noqa: E731
@@ -4533,7 +4778,7 @@ def _execute_transaction(data):
     signature = None
     if crt:
         prior = _txn_token_lookup(crt)
-        signature = {k: v for k, v in data.items() if k != "ClientRequestToken"}
+        signature = _token_signature(data)
         if prior is not None:
             if prior.get("signature") == signature:
                 replay = {k: v for k, v in prior.get("response", {}).items() if k != "ConsumedCapacity"}
@@ -4541,13 +4786,15 @@ def _execute_transaction(data):
                     consumed = []
                     for tname, sizes in (prior.get("sizes") or {}).items():
                         read_units = sum(2.0 * max(1.0, float(-(-sz // 4096))) for sz in sizes)
-                        consumed.append({"TableName": tname, "CapacityUnits": read_units,
-                                         "ReadCapacityUnits": read_units})
+                        entry = {"TableName": tname, "CapacityUnits": read_units, "ReadCapacityUnits": read_units}
+                        if data.get("ReturnConsumedCapacity") == "INDEXES":
+                            entry["Table"] = {"CapacityUnits": read_units, "ReadCapacityUnits": read_units}
+                        consumed.append(entry)
                     if consumed:
                         replay["ConsumedCapacity"] = consumed
                 return json_response(replay)
             return error_response_json("IdempotentParameterMismatchException",
-                "Request token already in use for another request with a different payload", 400)
+                _TOKEN_MISMATCH_MSG, 400)
 
     # Parse every statement and detect duplicate-INSERT pre-emptively so the
     # whole transaction is rejected (matches AWS semantics — all-or-nothing).
@@ -4674,8 +4921,10 @@ def _execute_transaction(data):
         consumed = []
         for tname, sizes in txn_sizes.items():
             write_units = sum(2.0 * _capacity_kb(sz) for sz in sizes)
-            consumed.append({"TableName": tname, "CapacityUnits": write_units,
-                             "WriteCapacityUnits": write_units})
+            entry = {"TableName": tname, "CapacityUnits": write_units, "WriteCapacityUnits": write_units}
+            if rc == "INDEXES":
+                entry["Table"] = {"CapacityUnits": write_units, "WriteCapacityUnits": write_units}
+            consumed.append(entry)
         result["ConsumedCapacity"] = consumed
     if crt:
         _txn_token_store(crt, {"signature": signature, "response": result, "sizes": txn_sizes})
@@ -5008,6 +5257,8 @@ def _batch_write_item(data):
         return err
     # Total request count cap (25 per BatchWriteItem call).
     total = sum(len(v) for v in request_items.values())
+    if total > _DDB_BATCH_WRITE_MAX and all(len(v) <= _DDB_BATCH_WRITE_MAX for v in request_items.values()):
+        return error_response_json("ValidationException", "Too many items requested for the BatchWriteItem call", 400)
     if total > _DDB_BATCH_WRITE_MAX:
         # AWS dumps the full RequestItems map in Java-toString shape:
         # `{<tableName>=[<WriteRequest>, ...]}`. Match the structural envelope.
@@ -5096,6 +5347,20 @@ def _batch_write_item(data):
                     _emit_stream_event(_normalize_table_name(table_name), "REMOVE", old_item, None)
                 _accumulate_write_capacity(cap, table, old_item, None)
     result = {"UnprocessedItems": unprocessed}
+    if data.get("ReturnItemCollectionMetrics") == "SIZE":
+        # One entry per item collection written in a table with a local secondary index (AWS capture).
+        metrics = {}
+        for table_name, requests in request_items.items():
+            table = _tables.get(_normalize_table_name(table_name)) or {}
+            if not table.get("LocalSecondaryIndexes"):
+                continue
+            pk_name, seen = table.get("pk_name"), []
+            for req in requests:
+                source = (req.get("PutRequest") or {}).get("Item") or (req.get("DeleteRequest") or {}).get("Key") or {}
+                if pk_name in source and source[pk_name] not in seen:
+                    seen.append(source[pk_name])
+            metrics[table_name] = [{"ItemCollectionKey": {pk_name: v}, "SizeEstimateRangeGB": [0.0, 1.0]} for v in seen]
+        result["ItemCollectionMetrics"] = metrics
     rc = data.get("ReturnConsumedCapacity", "NONE")
     if rc != "NONE":
         consumed = []
@@ -5257,9 +5522,7 @@ def _transact_write_items(data):
     crt = data.get("ClientRequestToken")
     if crt:
         prior = _txn_token_lookup(crt)
-        # Drop the ClientRequestToken from the payload signature so equality
-        # is on the actual transaction body.
-        signature = {k: v for k, v in data.items() if k != "ClientRequestToken"}
+        signature = _token_signature(data)
         if prior is not None:
             if prior.get("signature") == signature:
                 # A same-token replay does not re-apply the writes; AWS reports
@@ -5272,13 +5535,15 @@ def _transact_write_items(data):
                     consumed = []
                     for tname, sizes in (prior.get("sizes") or {}).items():
                         read_units = sum(2.0 * max(1.0, float(-(-sz // 4096))) for sz in sizes)
-                        consumed.append({"TableName": tname, "CapacityUnits": read_units,
-                                         "ReadCapacityUnits": read_units})
+                        entry = {"TableName": tname, "CapacityUnits": read_units, "ReadCapacityUnits": read_units}
+                        if rc_replay == "INDEXES":
+                            entry["Table"] = {"CapacityUnits": read_units, "ReadCapacityUnits": read_units}
+                        consumed.append(entry)
                     if consumed:
                         replay["ConsumedCapacity"] = consumed
                 return json_response(replay)
             return error_response_json("IdempotentParameterMismatchException",
-                "Request token already in use for another request with a different payload", 400)
+                _TOKEN_MISMATCH_MSG, 400)
     # Up-front input errors are a ValidationException; wrong-typed keys and update type errors cancel.
     seen_targets = set()
     for transact in items_list:
@@ -5488,8 +5753,9 @@ def _transact_write_items(data):
         txn_sizes[tname] = sizes
         if rc != "NONE":
             total = write_units + sum(gsi_units.values()) + sum(lsi_units.values())
-            entry = {"TableName": tname, "CapacityUnits": total, "WriteCapacityUnits": write_units}
+            entry = {"TableName": tname, "CapacityUnits": total, "WriteCapacityUnits": total}
             if rc == "INDEXES":
+                entry["Table"] = {"CapacityUnits": write_units, "WriteCapacityUnits": write_units}
                 if gsi_units:
                     entry["GlobalSecondaryIndexes"] = {n: {"CapacityUnits": u, "WriteCapacityUnits": u} for n, u in gsi_units.items()}
                 if lsi_units:
@@ -5497,6 +5763,13 @@ def _transact_write_items(data):
                 if vector_bytes:
                     entry["VectorIndexes"] = {n: {"VectorWriteRequestBytes": b} for n, b in vector_bytes.items()}
             consumed.append(entry)
+        if data.get("ReturnItemCollectionMetrics") == "SIZE" and tbl.get("LocalSecondaryIndexes"):
+            for old_it, new_it in effects:
+                metrics = {}
+                _add_item_collection_metrics(metrics, data, tbl, new_it or old_it, None)
+                if metrics:
+                    result.setdefault("ItemCollectionMetrics", {}).setdefault(tname, []).append(
+                        metrics["ItemCollectionMetrics"])
     if rc != "NONE" and consumed:
         result["ConsumedCapacity"] = consumed
     if crt:
@@ -5505,6 +5778,31 @@ def _transact_write_items(data):
 
 
 _txn_idempotency = AccountRegionScopedDict()
+_TOKEN_MISMATCH_MSG = "Specified idempotent token was used with different request parameters within the idempotency window"
+
+
+def _token_signature(data):
+    """What a ClientRequestToken is tied to: the request without the token, NONE spelt or left out
+    alike, numbers by value and tables by name or ARN alike (AWS capture, 2026-11-30)."""
+    def canon(v, key=None):
+        if isinstance(v, dict):
+            if len(v) == 1 and "N" in v and isinstance(v["N"], str):
+                return {"N": _ddb_canonicalize_number(v["N"]) or v["N"]}
+            if len(v) == 1 and "NS" in v and isinstance(v["NS"], list):
+                return {"NS": sorted(_ddb_canonicalize_number(n) or n for n in v["NS"] if isinstance(n, str))}
+            return {k: canon(x, k) for k, x in v.items()}
+        if isinstance(v, list):
+            return [canon(x) for x in v]
+        if key == "TableName" and isinstance(v, str):
+            return _normalize_table_name(v)
+        if key == "Statement" and isinstance(v, str):
+            return partiql_statement_fingerprint(v)
+        return v
+    sig = {k: v for k, v in data.items() if k != "ClientRequestToken"}
+    for opt in ("ReturnConsumedCapacity", "ReturnItemCollectionMetrics"):
+        if sig.get(opt) == "NONE":
+            sig.pop(opt)
+    return canon(sig)
 _TXN_TOKEN_TTL = 600  # "valid for 10 minutes after the first request that uses it is completed"
 _txn_token_sweep_at = 0.0
 
@@ -5617,9 +5915,9 @@ def _transact_get_items(data):
         if not tbl:
             responses.append({})
             continue
-        # TransactGetItems consumes 2x RCU per item (vs 1 for a regular Get).
-        per_table_units[tname] = per_table_units.get(tname, 0.0) + 2.0
         item = _get_item_by_key(tbl, get_op.get("Key", {}))
+        # Twice a strongly consistent read of the whole item, per 4 KB (AWS capture via paritysuite).
+        per_table_units[tname] = per_table_units.get(tname, 0.0) + 2.0 * _read_blocks(_item_size_bytes(item) if item else 0)
         if item:
             proj = get_op.get("ProjectionExpression")
             ean = get_op.get("ExpressionAttributeNames", {})
@@ -5645,11 +5943,6 @@ def _transact_get_items(data):
             # it can only read from the base table).
             if rc == "INDEXES":
                 entry["Table"] = {"CapacityUnits": units, "ReadCapacityUnits": units}
-                if _tables.get(tname, {}).get("GlobalSecondaryIndexes"):
-                    entry["GlobalSecondaryIndexes"] = {
-                        gsi["IndexName"]: {"CapacityUnits": units, "ReadCapacityUnits": units}
-                        for gsi in _tables[tname].get("GlobalSecondaryIndexes", [])
-                    }
             consumed.append(entry)
         result["ConsumedCapacity"] = consumed
     return json_response(result)
@@ -5853,48 +6146,45 @@ def _update_ttl(data):
 # Continuous backups / PITR
 # ---------------------------------------------------------------------------
 
-def _describe_continuous_backups(data):
-    name = _normalize_table_name(data.get("TableName"))
-    if name not in _tables:
-        return error_response_json("ResourceNotFoundException", f"Table {name} not found", 400)
+def _continuous_backups_description(name):
     pitr_enabled = _pitr_settings.get(name, False)
     pitr_desc: dict = {
         "PointInTimeRecoveryStatus": "ENABLED" if pitr_enabled else "DISABLED",
     }
     if pitr_enabled:
         pitr_desc["RecoveryPeriodInDays"] = 35 if pitr_enabled is True else pitr_enabled
-    # AWS only meaningfully populates the restorable-date-time fields when PITR
-    # is enabled; emitting `0` (Unix epoch 1970) misleads SDK consumers that
-    # parse them into datetimes. Omit when disabled.
-    if pitr_enabled:
-        now = int(time.time())
-        pitr_desc["EarliestRestorableDateTime"] = now
-        pitr_desc["LatestRestorableDateTime"] = now
+        table = _tables[name]
+        if table.get("_pitr") is None:
+            table["_pitr"] = {"since": time.time(), "base": copy.deepcopy(dict(table["items"])), "log": []}
+        earliest, latest = _pitr_window(table)
+        pitr_desc["EarliestRestorableDateTime"] = earliest
+        pitr_desc["LatestRestorableDateTime"] = latest
     return json_response({
         "ContinuousBackupsDescription": {
             "ContinuousBackupsStatus": "ENABLED",
             "PointInTimeRecoveryDescription": pitr_desc,
         }
     })
+
+
+def _describe_continuous_backups(data):
+    name = _normalize_table_name(data.get("TableName"))
+    if name not in _tables:
+        return error_response_json("TableNotFoundException", f"Table not found: {name}", 400)
+    return _continuous_backups_description(name)
 
 
 def _update_continuous_backups(data):
     name = _normalize_table_name(data.get("TableName"))
     if name not in _tables:
-        return error_response_json("ResourceNotFoundException", f"Table {name} not found", 400)
+        return error_response_json("TableNotFoundException", f"Table not found: {name}", 400)
     spec = data.get("PointInTimeRecoverySpecification", {})
     enabled = spec.get("PointInTimeRecoveryEnabled", False)
     # Stored as the recovery period in days when enabled, False when disabled.
     _pitr_settings[name] = int(spec.get("RecoveryPeriodInDays") or 35) if enabled else False
-    pitr_desc = {"PointInTimeRecoveryStatus": "ENABLED" if enabled else "DISABLED"}
-    if enabled:
-        pitr_desc["RecoveryPeriodInDays"] = _pitr_settings[name]
-    return json_response({
-        "ContinuousBackupsDescription": {
-            "ContinuousBackupsStatus": "ENABLED",
-            "PointInTimeRecoveryDescription": pitr_desc,
-        }
-    })
+    if not enabled:
+        _tables[name].pop("_pitr", None)
+    return _continuous_backups_description(name)
 
 
 # ---------------------------------------------------------------------------
@@ -5939,17 +6229,45 @@ def _validate_tag_arn(arn: str) -> tuple | None:
     tname = _table_name_from_arn(arn)
     if not tname or tname not in _tables:
         return error_response_json("ResourceNotFoundException",
-            f"Requested resource not found: ResourceArn: {arn}", 400)
+            f"Requested resource not found: ResourceArn: {arn} not found", 400)
+    return None
+
+
+_MAX_TABLE_TAGS = 50
+_TOO_MANY_TAGS = "Number of Tags exceed the current limit for the provided ResourceArn"
+
+
+def _tags_error(tags):
+    """A repeated key, more than 50 keys, or a key starting aws: (AWS capture, 2026-11-30)."""
+    seen = set()
+    for tag in tags:
+        key = tag.get("Key") if isinstance(tag, dict) else None
+        if key in seen:
+            return error_response_json("ValidationException",
+                f"Duplicate Tag Keys provided as input: Duplicate Tag Key found {key}", 400)
+        seen.add(key)
+    if len(seen) > _MAX_TABLE_TAGS:
+        return error_response_json("ValidationException", _TOO_MANY_TAGS, 400)
+    for key in seen:
+        if isinstance(key, str) and key.startswith("aws:"):
+            return error_response_json("ValidationException",
+                f"Tag Key cannot be prefixed with aws:, Key: {key}", 400)
     return None
 
 
 def _tag_resource(data):
     arn = data.get("ResourceArn", "")
+    tags = data.get("Tags", [])
+    if isinstance(arn, str) and _dynamodb_arn_spec(arn) is not None:
+        err = _tags_error(tags)
+        if err:
+            return err
     err = _validate_tag_arn(arn)
     if err:
         return err
-    tags = data.get("Tags", [])
     existing = _tags.setdefault(arn, [])
+    if len({t["Key"] for t in existing} | {t["Key"] for t in tags}) > _MAX_TABLE_TAGS:
+        return error_response_json("ValidationException", _TOO_MANY_TAGS, 400)
     key_map = {t["Key"]: i for i, t in enumerate(existing)}
     for tag in tags:
         if tag["Key"] in key_map:
@@ -6006,7 +6324,7 @@ def _validate_kinesis_destination_request(data: dict) -> tuple[str | None, str |
         return None, None, error_response_json("ValidationException", "The parameter 'TableName' is required but was not present in the request", 400)
     if table_name not in _tables:
         return None, None, error_response_json(
-            "ResourceNotFoundException", f"Table not found: {table_name}", 400
+            "ResourceNotFoundException", f"Requested resource not found: Table: {table_name} not found", 400
         )
     if not stream_arn:
         return None, None, error_response_json("ValidationException", "StreamArn is required", 400)
@@ -6040,8 +6358,9 @@ def _enable_kinesis_streaming_destination(data):
         for d in dests:
             if d.get("StreamArn") == stream_arn and d.get("DestinationStatus") == "ACTIVE":
                 return error_response_json(
-                    "ResourceInUseException",
-                    f"Table {table_name} already has an active Kinesis streaming destination for {stream_arn}",
+                    "ValidationException",
+                    "Table is not in a valid state to enable Kinesis Streaming Destination: "
+                    "EnableKinesisStreamingDestination must be DISABLED or ENABLE_FAILED to perform ENABLE operation.",
                     400,
                 )
 
@@ -6090,8 +6409,9 @@ def _disable_kinesis_streaming_destination(data):
         )
         if not target:
             return error_response_json(
-                "ResourceNotFoundException",
-                f"No active Kinesis streaming destination for {stream_arn} on {table_name}",
+                "ValidationException",
+                "Table is not in a valid state to enable Kinesis Streaming Destination: "
+                "KinesisStreamingDestination must be ACTIVE to perform DISABLE operation.",
                 400,
             )
         target["DestinationStatus"] = "DISABLED"
@@ -6116,7 +6436,7 @@ def _describe_kinesis_streaming_destination(data):
         return error_response_json("ValidationException", "The parameter 'TableName' is required but was not present in the request", 400)
     if table_name not in _tables:
         return error_response_json(
-            "ResourceNotFoundException", f"Table not found: {table_name}", 400
+            "ResourceNotFoundException", f"Requested resource not found: Table: {table_name} not found", 400
         )
     dests = _kinesis_destinations.get(table_name, [])
     return json_response({
@@ -6154,6 +6474,13 @@ def _update_kinesis_streaming_destination(data):
             (d for d in dests if d.get("StreamArn") == stream_arn and d.get("DestinationStatus") == "ACTIVE"),
             None,
         )
+        if not any(d.get("StreamArn") == stream_arn for d in dests):
+            return error_response_json(
+                "ValidationException",
+                "Table is not in a valid state to enable Kinesis Streaming Destination: "
+                f"No streaming destination with streamArn: {stream_arn} found for table with tableName: {table_name}",
+                400,
+            )
         if not target:
             return error_response_json(
                 "ResourceNotFoundException",
@@ -6498,11 +6825,66 @@ def table_policy_for_arn(arn: str) -> tuple[str, str] | None:
     return (entry or {}).get("Policy") or "", spec.account_id
 
 
-def _resource_arn_exists(arn: str) -> bool:
+_POLICY_DOC_KEYS = ("Version", "Id", "Statement")
+_POLICY_STATEMENT_KEYS = ("Sid", "Effect", "Principal", "NotPrincipal", "Action", "NotAction",
+                          "Resource", "NotResource", "Condition")
+_POLICY_NOT_FOUND = "Resource-based policy not found for the provided ResourceArn: "
+
+
+def _ordered(obj, keys):
+    return {**{k: obj[k] for k in keys if k in obj}, **{k: v for k, v in obj.items() if k not in keys}}
+
+
+def _stored_policy(policy: str) -> str:
+    """The document as DynamoDB keeps it: compact, keys in a fixed order, a one-element Action as a
+    string (AWS capture via paritysuite, 2026-11-30)."""
+    try:
+        doc = json.loads(policy)
+    except ValueError:
+        return policy
+    if not isinstance(doc, dict):
+        return policy
+    statements = doc.get("Statement")
+    if isinstance(statements, list):
+        fixed = []
+        for st in statements:
+            if isinstance(st, dict):
+                if isinstance(st.get("Action"), list) and len(st["Action"]) == 1:
+                    st = {**st, "Action": st["Action"][0]}
+                st = _ordered(st, _POLICY_STATEMENT_KEYS)
+            fixed.append(st)
+        doc = {**doc, "Statement": fixed}
+    return json.dumps(_ordered(doc, _POLICY_DOC_KEYS), separators=(",", ":"))
+
+
+def _policy_target_error(arn):
+    """(error, table name) for a ResourceArn: not an ARN, not DynamoDB's, or a table that does not exist."""
+    if not isinstance(arn, str) or not arn.startswith("arn:"):
+        return error_response_json("ValidationException",
+            f"One or more parameter values were invalid: ARNs must start with 'arn:': {arn}", 400), None
+    spec = _dynamodb_arn_spec(arn)
+    if spec is None or not spec.resource.startswith("table/"):
+        return error_response_json("ValidationException",
+            f"One or more parameter values were invalid: Invalid resource Arn: {arn}", 400), None
     name = _table_name_from_arn(arn)
-    if not name:
-        return False
-    return name in _tables
+    if not name or name not in _tables:
+        return error_response_json("ResourceNotFoundException",
+            f"Requested resource not found: Table: {name} not found", 400), None
+    return None, name
+
+
+def _revision_error(expected, existing, table_name):
+    if expected is None or (expected == "NO_POLICY" and existing is None):
+        return None
+    if existing is None:
+        return error_response_json("PolicyNotFoundException",
+            f"{_POLICY_NOT_FOUND}Requested update for policy with revision id {expected}, "
+            f"but table {table_name} has no associated policy.", 400)
+    if existing.get("RevisionId") != expected:
+        return error_response_json("PolicyNotFoundException",
+            f"{_POLICY_NOT_FOUND}Requested update for policy with revision id {expected}, but the policy "
+            f"associated to target table {table_name} has revision id {existing.get('RevisionId')}.", 400)
+    return None
 
 
 def _put_resource_policy(data):
@@ -6514,26 +6896,21 @@ def _put_resource_policy(data):
     if not policy:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'policy' failed to satisfy constraint: Member must not be null", 400)
-    if not _resource_arn_exists(arn):
-        return error_response_json("ResourceNotFoundException",
-            f"Requested resource not found: ResourceArn: {arn} not found", 400)
-    # 20 KB limit per botocore documentation on ResourcePolicy shape.
-    if len(policy.encode("utf-8")) > 20 * 1024:
-        return error_response_json("LimitExceededException",
-            "Resource-based policy exceeds the 20 KB maximum size", 400)
-    expected = data.get("ExpectedRevisionId")
+    err, table_name = _policy_target_error(arn)
+    if err:
+        return err
+    if len(policy.encode("utf-8")) > 20480:
+        return error_response_json("ValidationException",
+            "One or more parameter values were invalid: Maximum policy size of 20480 bytes exceeded", 400)
     existing = _resource_policies.get(arn)
-    if expected is not None:
-        if expected == "NO_POLICY":
-            if existing is not None:
-                return error_response_json("PolicyNotFoundException",
-                    "The expected revision id NO_POLICY does not match the policy's actual revision id", 400)
-        else:
-            if existing is None or existing.get("RevisionId") != expected:
-                return error_response_json("PolicyNotFoundException",
-                    "The expected revision id does not match the policy's actual revision id", 400)
+    err = _revision_error(data.get("ExpectedRevisionId"), existing, table_name)
+    if err:
+        return err
+    stored = _stored_policy(policy)
+    if existing is not None and existing.get("Policy") == stored:
+        return json_response({"RevisionId": existing["RevisionId"]})
     new_rev = new_uuid()
-    _resource_policies[arn] = {"Policy": policy, "RevisionId": new_rev}
+    _resource_policies[arn] = {"Policy": stored, "RevisionId": new_rev}
     return json_response({"RevisionId": new_rev})
 
 
@@ -6542,13 +6919,12 @@ def _get_resource_policy(data):
     if not arn:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'resourceArn' failed to satisfy constraint: Member must not be null", 400)
-    if not _resource_arn_exists(arn):
-        return error_response_json("ResourceNotFoundException",
-            f"Requested resource not found: ResourceArn: {arn} not found", 400)
+    err, _ = _policy_target_error(arn)
+    if err:
+        return err
     entry = _resource_policies.get(arn)
     if not entry:
-        return error_response_json("PolicyNotFoundException",
-            f"No resource-based policy found for resource {arn}", 400)
+        return error_response_json("PolicyNotFoundException", f"{_POLICY_NOT_FOUND}{arn}", 400)
     return json_response({"Policy": entry["Policy"], "RevisionId": entry["RevisionId"]})
 
 
@@ -6557,21 +6933,17 @@ def _delete_resource_policy(data):
     if not arn:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'resourceArn' failed to satisfy constraint: Member must not be null", 400)
-    if not _resource_arn_exists(arn):
-        return error_response_json("ResourceNotFoundException",
-            f"Requested resource not found: ResourceArn: {arn} not found", 400)
-    expected = data.get("ExpectedRevisionId")
+    err, table_name = _policy_target_error(arn)
+    if err:
+        return err
     existing = _resource_policies.get(arn)
-    if expected is not None:
-        if existing is None or existing.get("RevisionId") != expected:
-            return error_response_json("PolicyNotFoundException",
-                "The expected revision id does not match the policy's actual revision id", 400)
+    err = _revision_error(data.get("ExpectedRevisionId"), existing, table_name)
+    if err:
+        return err
     if existing is None:
-        # Per AWS: empty RevisionId in response when no policy was attached.
-        return json_response({"RevisionId": ""})
-    rev = existing["RevisionId"]
+        return json_response({})
     _resource_policies.pop(arn, None)
-    return json_response({"RevisionId": rev})
+    return json_response({"RevisionId": existing["RevisionId"]})
 
 
 # ---------------------------------------------------------------------------
@@ -6591,11 +6963,20 @@ def _import_arn(table_arn: str) -> str:
     return f"{table_arn}/import/{int(time.time() * 1000):014d}-{new_uuid()[:8]}"
 
 
+def _public(desc):
+    return {k: v for k, v in desc.items() if not k.startswith("_")}
+
+
 def _export_table_to_point_in_time(data):
     table_arn = data.get("TableArn")
     if not table_arn:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'tableArn' failed to satisfy constraint: Member must not be null", 400)
+    fmt = data.get("ExportFormat") or "DYNAMODB_JSON"
+    if fmt not in ("DYNAMODB_JSON", "ION"):
+        return error_response_json("ValidationException",
+            f"1 validation error detected: Value '{fmt}' at 'exportFormat' failed to satisfy constraint: "
+            "Member must satisfy enum value set: [ION, DYNAMODB_JSON]", 400)
     table_name = _table_name_from_arn(table_arn)
     if not table_name or table_name not in _tables:
         return error_response_json("TableNotFoundException",
@@ -6604,17 +6985,28 @@ def _export_table_to_point_in_time(data):
     if not s3_bucket:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 's3Bucket' failed to satisfy constraint: Member must not be null", 400)
-    fmt = data.get("ExportFormat") or "DYNAMODB_JSON"
-    if fmt not in ("DYNAMODB_JSON", "ION"):
-        return error_response_json("ValidationException",
-            f"Invalid ExportFormat: {fmt}. Valid values: DYNAMODB_JSON, ION", 400)
     export_type = data.get("ExportType") or "FULL_EXPORT"
     client_token = data.get("ClientToken")
-    # Idempotency: an existing export with the same ClientToken returns the same description.
+    signature = json.dumps({k: v for k, v in data.items() if k != "ClientToken"}, sort_keys=True, default=str)
+    # Idempotency: the same ClientToken returns the same export, or a conflict when the request differs.
     if client_token:
         for desc in _exports.values():
             if desc.get("ClientToken") == client_token:
-                return json_response({"ExportDescription": desc})
+                if desc.get("_signature", signature) != signature:
+                    return error_response_json("ExportConflictException",
+                        "Export conflict: Duplicate request detected with conflicting parameters", 400)
+                return json_response({"ExportDescription": _public(desc)})
+    if data.get("ExportTime") is not None:
+        try:
+            when = float(data["ExportTime"])
+        except (TypeError, ValueError):
+            when = _parse_iso_timestamp(data["ExportTime"])
+        table = _tables[table_name]
+        if when is None or when > time.time() or when < table.get("CreationDateTime", 0):
+            return error_response_json("InvalidExportTimeException", "Export Time is invalid", 400)
+        if table.get("_pitr") and when < _pitr_window(table)[0]:
+            return error_response_json("InvalidExportTimeException",
+                "Point in Time Recovery is not available for specified export time", 400)
     now = time.time()
     arn = _export_arn(table_arn)
     desc = {
@@ -6639,8 +7031,9 @@ def _export_table_to_point_in_time(data):
         desc["S3SseKmsKeyId"] = data["S3SseKmsKeyId"]
     if client_token:
         desc["ClientToken"] = client_token
+    desc["_signature"] = signature
     _exports[arn] = desc
-    return json_response({"ExportDescription": desc})
+    return json_response({"ExportDescription": _public(desc)})
 
 
 def _describe_export(data):
@@ -6651,7 +7044,7 @@ def _describe_export(data):
     desc = _exports.get(arn)
     if not desc:
         return error_response_json("ExportNotFoundException",
-            f"Export not found: {arn}", 400)
+            f"Export not found: Export not found: {arn}", 400)
     if desc.get("ExportStatus") == "IN_PROGRESS" and (time.time() - desc.get("StartTime", 0)) >= _EXPORT_COMPLETE_AFTER_SEC:
         table_name = _table_name_from_arn(desc["TableArn"])
         table = _tables.get(table_name)
@@ -6661,7 +7054,7 @@ def _describe_export(data):
         desc["ExportStatus"] = "COMPLETED"
         desc["EndTime"] = time.time()
         desc["ExportManifest"] = f"AWSDynamoDB/{arn.split('/')[-1]}/manifest-summary.json"
-    return json_response({"ExportDescription": desc})
+    return json_response({"ExportDescription": _public(desc)})
 
 
 def _list_exports(data):
@@ -7084,7 +7477,7 @@ def _describe_import(data):
     desc = _imports.get(arn)
     if not desc:
         return error_response_json("ImportNotFoundException",
-            f"Import not found: {arn}", 400)
+            f"Import not found: Import with arn: {arn} doesn't exist", 400)
     # An import restored from a snapshot has no worker behind it.
     if (desc.get("ImportStatus") == "IN_PROGRESS" and desc.get("_orphaned")
             and (time.time() - desc.get("StartTime", 0)) >= _IMPORT_COMPLETE_AFTER_SEC):
@@ -7174,7 +7567,8 @@ def _create_backup(data):
         },
         "SourceTableFeatureDetails": {
             "LocalSecondaryIndexes": table.get("LocalSecondaryIndexes", []),
-            "GlobalSecondaryIndexes": table.get("GlobalSecondaryIndexes", []),
+            "GlobalSecondaryIndexes": [{k: v for k, v in g.items() if not k.startswith("_")}
+                                       for g in table.get("GlobalSecondaryIndexes", [])],
             "StreamDescription": table.get("StreamSpecification"),
             "TimeToLiveDescription": {k: v for k, v in (_ttl_settings.get(name) or {}).items() if not k.startswith("_")} or None,
             "SSEDescription": table.get("SSEDescription"),
@@ -7207,10 +7601,14 @@ def _delete_backup(data):
     if not arn:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'backupArn' failed to satisfy constraint: Member must not be null", 400)
-    desc = _backups.pop(arn, None)
+    desc = _backups.get(arn)
     if not desc:
         return error_response_json("BackupNotFoundException", f"Backup not found: {arn}", 400)
+    if any((t.get("RestoreSummary") or {}).get("SourceBackupArn") == arn and _restoring(t) for t in _tables.values()):
+        return error_response_json("BackupInUseException", f"Backup is being used to restore table: {arn}", 400)
+    _backups.pop(arn, None)
     public = {k: v for k, v in desc.items() if not k.startswith("_")}
+    public["BackupDetails"] = {**public["BackupDetails"], "BackupStatus": "DELETED"}
     return json_response({"BackupDescription": _drop_none(public)})
 
 
@@ -7261,8 +7659,10 @@ def _restore_table_from_backup(data):
     if not desc:
         return error_response_json("BackupNotFoundException", f"Backup not found: {arn}", 400)
     if target in _tables:
-        return error_response_json("TableAlreadyExistsException",
-            f"Target table {target} already exists", 400)
+        if _restoring(_tables[target]):
+            return error_response_json("TableInUseException",
+                f"Table: {target} is already being restored from backup: {arn}", 400)
+        return error_response_json("TableAlreadyExistsException", f"Table already exists: {target}", 400)
     src = desc.get("SourceTableDetails", {})
     feat = desc.get("SourceTableFeatureDetails", {})
     attr_defs = desc.get("_attribute_definitions") or _tables.get(src.get("TableName"), {}).get("AttributeDefinitions", [])
@@ -7280,30 +7680,91 @@ def _restore_table_from_backup(data):
     _items_replaced(_tables[target])
     # AWS attaches a RestoreSummary to the response — clients (Terraform, the
     # AWS SDK) read SourceBackupArn / RestoreInProgress to track the restore.
-    _tables[target]["RestoreSummary"] = {
+    _start_restore(_tables[target], {
         "SourceBackupArn": arn,
-        "SourceTableArn": _tables[target].get("TableArn", ""),
+        "SourceTableArn": src.get("TableArn") or _tables[target].get("TableArn", ""),
         "RestoreDateTime": int(time.time()),
-        "RestoreInProgress": True,
-    }
-    td = _table_description(target)
-    td["RestoreSummary"] = _tables[target]["RestoreSummary"]
-    return json_response({"TableDescription": td})
+    })
+    return json_response({"TableDescription": _table_description(target)})
+
+
+# A restore is CREATING for a moment before the table is ACTIVE (AWS takes minutes).
+_RESTORE_COMPLETE_AFTER_SEC = 2.0
+
+
+def _start_restore(table, summary):
+    table["TableStatus"] = "CREATING"
+    table["_restoring_until"] = time.time() + _RESTORE_COMPLETE_AFTER_SEC
+    table["RestoreSummary"] = {**summary, "RestoreInProgress": True}
+
+
+def _restoring(table) -> bool:
+    """Whether a restore into the table is still running; one that has finished leaves it ACTIVE."""
+    until = table.get("_restoring_until")
+    if until is None:
+        return False
+    if time.time() < until:
+        return True
+    table.pop("_restoring_until", None)
+    table["TableStatus"] = "ACTIVE"
+    table["RestoreSummary"]["RestoreInProgress"] = False
+    return False
+
+
+def _iso_restore_time(ts):
+    """A time as a restore refusal quotes it: milliseconds only when there are some."""
+    millis = round(ts * 1000)
+    text = datetime.datetime.fromtimestamp(millis // 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    return text + (f".{millis % 1000:03d}" if millis % 1000 else "") + "Z"
+
+
+def _parse_iso_timestamp(value):
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _restore_table_to_point_in_time(data):
     src_name = data.get("SourceTableName") or _normalize_table_name(data.get("SourceTableArn") or "")
     target = data.get("TargetTableName")
-    if not src_name or src_name not in _tables:
-        return error_response_json("TableNotFoundException",
-            f"Source table not found: {data.get('SourceTableName') or data.get('SourceTableArn')}", 400)
     if not target:
         return error_response_json("ValidationException",
             "1 validation error detected: Value null at 'targetTableName' failed to satisfy constraint: Member must not be null", 400)
-    if target in _tables:
-        return error_response_json("TableAlreadyExistsException",
-            f"Target table {target} already exists", 400)
+    use_latest = bool(data.get("UseLatestRestorableTime"))
+    requested = data.get("RestoreDateTime")
+    if use_latest and requested is not None:
+        return error_response_json("ValidationException",
+            "Invalid Request: Both RestoreDateTime and UseLatestRestorableTime cannot be set for point-in-time restore "
+            "request. Please specify either RestoreDateTime time or UseLatestRestorableTime", 400)
+    if not use_latest and requested is None:
+        return error_response_json("ValidationException",
+            "Invalid Request: Either one of RestoreDateTime or UseLatestRestorableTime must be specified, but not both", 400)
+    if not src_name or src_name not in _tables:
+        return error_response_json("TableNotFoundException", f"Table not found: {src_name}", 400)
     src = _tables[src_name]
+    if not _pitr_settings.get(src_name) or src.get("_pitr") is None:
+        return error_response_json("PointInTimeRecoveryUnavailableException",
+            f"Point in time recovery is not enabled for table '{src_name}'", 400)
+    now = time.time()
+    earliest, latest = _pitr_window(src, now)
+    if use_latest:
+        when = latest
+    else:
+        try:
+            when = float(requested)
+        except (TypeError, ValueError):
+            when = _parse_iso_timestamp(requested)
+        if when is None or when < earliest or when > now:
+            shown = _iso_restore_time(when) if when is not None else requested
+            return error_response_json("InvalidRestoreTimeException",
+                f"RestoreDateTime '{shown}' must be within EarliestRestorableDateTime '{_iso_restore_time(earliest)}' "
+                f"and LatestRestorableDateTime '{_iso_restore_time(latest)}' for table '{src_name}'", 400)
+    if target in _tables:
+        if _restoring(_tables[target]):
+            return error_response_json("TableInUseException",
+                f"Table is in the process of being created: {target}", 400)
+        return error_response_json("TableAlreadyExistsException", f"Table already exists: {target}", 400)
     create_req = _restore_create_request(
         target, src.get("KeySchema", []), src.get("AttributeDefinitions", []),
         data.get("BillingModeOverride") or src.get("BillingModeSummary", {}).get("BillingMode", "PROVISIONED"),
@@ -7313,8 +7774,9 @@ def _restore_table_to_point_in_time(data):
     status, _, body = _create_table(create_req)
     if status != 200:
         return status, {"Content-Type": "application/x-amz-json-1.0"}, body
-    _tables[target]["items"] = defaultdict(dict, copy.deepcopy(dict(src.get("items", {}))))
+    _tables[target]["items"] = defaultdict(dict, _pitr_items_at(src, when))
     _items_replaced(_tables[target])
+    _start_restore(_tables[target], {"SourceTableArn": src["TableArn"], "RestoreDateTime": when})
     return json_response({"TableDescription": _table_description(target)})
 
 
@@ -8100,6 +8562,8 @@ def _apply_update_expression(item, expr, attr_values, attr_names, updated_attrs=
         elif clause == "ADD":
             op_type = _operand_type(value)
             if existing is None:
+                if op_type == "N":
+                    value = {"N": _ddb_canonicalize_number(value["N"]) or value["N"]}
                 (appends if in_list else replaces).append((container, last, _copy_attribute_value(value)))
                 continue
             if _operand_type(existing) != op_type:
@@ -8506,6 +8970,8 @@ def _index_key_type_reason(table: dict, item: dict) -> str | None:
                  for ad in (table.get("AttributeDefinitions") or [])}
     for idx in (table.get("GlobalSecondaryIndexes") or []) + (table.get("LocalSecondaryIndexes") or []):
         idx_name = idx.get("IndexName")
+        if _gsi_creating(table, idx_name):
+            continue
         for ks in (idx.get("KeySchema") or []):
             key_name = ks.get("AttributeName")
             if not key_name or key_name not in item:
@@ -8735,7 +9201,8 @@ def _restore_create_request(target, key_schema, attr_defs, billing_mode, through
                                     ("VectorIndexes", "VectorIndexOverride", vector_indexes)):
         chosen = data[override] if data.get(override) is not None else source
         if chosen:
-            create_req[field] = copy.deepcopy(chosen)
+            create_req[field] = [{k: copy.deepcopy(v) for k, v in idx.items() if not k.startswith("_")}
+                                 for idx in chosen]
     referenced = {k.get("AttributeName") for k in key_schema}
     for idx in create_req.get("GlobalSecondaryIndexes", []) + create_req.get("LocalSecondaryIndexes", []):
         referenced |= {k.get("AttributeName") for k in idx.get("KeySchema") or []}
@@ -8868,24 +9335,241 @@ def _vector_write_bytes(table: dict, old_item: dict | None, new_item: dict | Non
     return charged
 
 
-def _vector_condition_terms(expr: str, attr_names: dict, attr_values: dict, vix: dict):
-    """Parse `a = :v AND b = :w` into [(name, value)], or return an error message."""
-    comparator_error = "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
-    terms = []
-    for part in re.split(r"\s+AND\s+", expr.strip(), flags=re.IGNORECASE):
-        match = re.fullmatch(r"\s*(#?[A-Za-z0-9_]+)\s*(<>|<=|>=|=|<|>)\s*(:[A-Za-z0-9_]+)\s*", part)
-        lhs = match.group(1) if match else re.split(r"[\s<>=(]", part.strip(), maxsplit=1)[0]
-        name = attr_names.get(lhs, lhs) if lhs.startswith("#") else lhs
-        if name and name not in _vector_search_attrs(vix):
+_SEARCH_RANGE_OPS = {"<", "<=", ">", ">="}
+_SEARCH_FUNCTIONS = {"attribute_exists", "attribute_not_exists"}
+
+
+class _SearchConditionError(Exception):
+    pass
+
+
+def _parse_search_condition(tokens, attr_names):
+    """A SearchConditionExpression as a tree: ("or"|"and", [nodes]), ("not", node), ("cmp", op, l, r),
+    ("between", a, lo, hi), ("in", a, [operands]), ("fn", name, [operands]). Operands are ("attr", name)
+    or ("val", ref)."""
+    pos = [0]
+    comparator = "Invalid SearchConditionExpression: Invalid comparator used in SearchConditionExpression"
+
+    def peek():
+        return tokens[pos[0]]
+
+    def take():
+        tok = tokens[pos[0]]
+        pos[0] += 1
+        return tok
+
+    def word(tok, *words):
+        return tok[0] == "IDENT" and tok[1].upper() in words
+
+    def operand():
+        tok = take()
+        if tok[0] == "VALUE_REF":
+            return ("val", tok[1])
+        if tok[0] == "NAME_REF":
+            return ("attr", attr_names.get(tok[1], tok[1]))
+        if tok[0] == "IDENT" and not word(tok, "AND", "OR", "NOT", "BETWEEN", "IN"):
+            return ("attr", tok[1])
+        raise _SearchConditionError(comparator)
+
+    def primary():
+        tok = peek()
+        if tok[0] == "LPAREN":
+            take()
+            node = disjunction()
+            if take()[0] != "RPAREN":
+                raise _SearchConditionError(comparator)
+            return node
+        if tok[0] == "IDENT" and tokens[pos[0] + 1][0] == "LPAREN" and not word(tok, "AND", "OR", "NOT"):
+            take()
+            take()
+            args = [operand()]
+            while peek()[0] == "COMMA":
+                take()
+                args.append(operand())
+            if take()[0] != "RPAREN":
+                raise _SearchConditionError(comparator)
+            node = ("fn", tok[1], args)
+            if peek()[0] in ("EQ", "NE", "LT", "LE", "GT", "GE"):
+                op = take()[1]
+                return ("cmp", op, node, operand())
+            return node
+        left = operand()
+        tok = take()
+        if tok[0] in ("EQ", "NE", "LT", "LE", "GT", "GE"):
+            return ("cmp", tok[1], left, operand())
+        if word(tok, "BETWEEN"):
+            lo = operand()
+            if not word(take(), "AND"):
+                raise _SearchConditionError(comparator)
+            return ("between", left, lo, operand())
+        if word(tok, "IN"):
+            if take()[0] != "LPAREN":
+                raise _SearchConditionError(comparator)
+            values = [operand()]
+            while peek()[0] == "COMMA":
+                take()
+                values.append(operand())
+            if take()[0] != "RPAREN":
+                raise _SearchConditionError(comparator)
+            return ("in", left, values)
+        raise _SearchConditionError(comparator)
+
+    def negation():
+        if word(peek(), "NOT"):
+            take()
+            return ("not", negation())
+        return primary()
+
+    def conjunction():
+        nodes = [negation()]
+        while word(peek(), "AND"):
+            take()
+            nodes.append(negation())
+        return nodes[0] if len(nodes) == 1 else ("and", nodes)
+
+    def disjunction():
+        nodes = [conjunction()]
+        while word(peek(), "OR"):
+            take()
+            nodes.append(conjunction())
+        return nodes[0] if len(nodes) == 1 else ("or", nodes)
+
+    tree = disjunction()
+    if peek()[0] != "EOF":
+        raise _SearchConditionError(comparator)
+    return tree
+
+
+def _search_nodes(node):
+    """Every node of the tree, in the order the expression writes them."""
+    out, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        if n[0] in ("or", "and"):
+            stack.extend(reversed(n[1]))
+        elif n[0] == "not":
+            stack.append(n[1])
+        elif n[0] == "cmp":
+            stack.extend(c for c in (n[3], n[2]) if c[0] == "fn")
+    return out
+
+
+def _search_av_text(av):
+    (kind, value), = av.items()
+    return f"AttributeValue: {{{kind}:{value}}}"
+
+
+def _vector_condition(expr, attr_names, attr_values, vix, table):
+    """(predicate over an index entry, error message) for a SearchConditionExpression (AWS capture via
+    paritysuite, 2026-11-30 and 2026-12-02)."""
+    invalid = "Invalid SearchConditionExpression: "
+    if len(expr.encode("utf-8")) > _DDB_EXPR_MAX_BYTES:
+        return None, invalid + "Expression size has exceeded the maximum allowed size;"
+    tokens = _tokenize(expr)
+    err = _check_redundant_parens(tokens, "SearchConditionExpression")
+    if err:
+        return None, err
+    try:
+        tree = _parse_search_condition(tokens, attr_names)
+    except _SearchConditionError as e:
+        return None, str(e)
+    nodes = _search_nodes(tree)
+    for n in nodes:
+        if n[0] == "fn" and n[1] not in _SEARCH_FUNCTIONS:
+            return None, invalid + f"The function is not allowed in a search condition; function: {n[1]}"
+    conditions = [n for n in nodes if n[0] in ("cmp", "between", "in") or (n[0] == "fn" and n[1] in _SEARCH_FUNCTIONS)]
+    operators = sum(1 if n[0] in ("cmp", "between", "in", "not", "fn") else len(n[1]) - 1
+                    for n in nodes if n[0] != "fn" or n[1] in _SEARCH_FUNCTIONS)
+    if operators > 300:
+        return None, invalid + f"The expression contains too many operators; operator count: {operators}"
+    if len(conditions) > 50:
+        return None, invalid + f"The expression contains too many conditions; number of conditions: {len(conditions)}, maximum: 50"
+    operands = []
+    for n in conditions:
+        operands.extend(n[2:4] if n[0] == "cmp" else n[1:4] if n[0] == "between" else [n[1], *n[2]] if n[0] == "in" else n[2])
+    for o in operands:
+        if o[0] == "val" and o[1] not in attr_values:
+            return None, invalid + f"An expression attribute value used in expression is not defined; attribute value: {o[1]}"
+    for n in conditions:
+        if n[0] == "in" and len(n[2]) > 100:
+            return None, invalid + f"The IN operator is provided with too many operands; number of operands: {len(n[2])}"
+        if n[0] in ("in", "between"):
+            rest = n[2] if n[0] == "in" else [n[2], n[3]]
+            if n[1] in rest:
+                shown = n[1][1] if n[1][0] == "attr" else n[1][1]
+                return None, invalid + ("The first operand must be distinct from the remaining operands for this operator "
+                                        f"or function; operator: {n[0].upper()}, first operand: [{shown}]")
+        if n[0] == "between" and n[2][0] == n[3][0] == "val":
+            lo, hi = attr_values[n[2][1]], attr_values[n[3][1]]
+            bounds = f"lower bound operand: {_search_av_text(lo)}, upper bound operand: {_search_av_text(hi)}"
+            if next(iter(lo)) != next(iter(hi)):
+                return None, invalid + f"The BETWEEN operator requires same data type for lower and upper bounds; {bounds}"
+            if _compare_ddb(lo, ">", hi):
+                return None, invalid + ("The BETWEEN operator requires upper bound to be greater than or equal to "
+                                        f"lower bound; {bounds}")
+    schema = _vector_search_attrs(vix)
+    for o in operands:
+        if o[0] == "attr" and o[1] not in schema:
             return None, ("SearchConditionExpression must not contain any attributes that is not in SearchSchema. "
-                          f"Invalid attribute: {name}")
-        if not match or match.group(2) != "=":
-            return None, comparator_error
-        if match.group(3) not in attr_values:
-            return None, ("Invalid SearchConditionExpression: An expression attribute value used in expression "
-                          f"is not defined; attribute value: {match.group(3)}")
-        terms.append((name, attr_values[match.group(3)]))
-    return terms, None
+                          f"Invalid attribute: {o[1]}")
+    hash_attr = _vector_hash_attr(vix)
+    if hash_attr:
+        if ("attr", hash_attr) not in operands:
+            return None, "SearchConditionExpression must have all HASH attributes in configured SearchSchema"
+        top = tree[1] if tree[0] == "and" else [tree]
+        allowed = {id(n) for n in top if n[0] == "cmp" and n[1] == "=" and ("attr", hash_attr) in n[2:4]}
+        for n in conditions:
+            named = n[2:4] if n[0] == "cmp" else n[1:4] if n[0] == "between" else [n[1], *n[2]] if n[0] == "in" else n[2]
+            if ("attr", hash_attr) in named and id(n) not in allowed:
+                return None, f"SearchConditionExpression must use = on the HASH attribute, not inside OR or NOT; HASH attribute: {hash_attr}"
+    for n in conditions:
+        if (n[0] == "cmp" and n[1] in _SEARCH_RANGE_OPS) or n[0] == "between":
+            for o in (n[2:4] if n[0] == "cmp" else n[1:2]):
+                if o[0] == "attr" and o[1] != hash_attr and _get_attr_type(table, o[1]) != "N":
+                    op = n[1] if n[0] == "cmp" else "BETWEEN"
+                    return None, ("SearchConditionExpression allows this operator only on Number (N) attributes; "
+                                  f"operator: {op}, attribute: {o[1]}, attribute type: {_get_attr_type(table, o[1])}")
+
+    def value(o, entry):
+        return entry.get(o[1]) if o[0] == "attr" else attr_values[o[1]]
+
+    def key(av, exact):
+        (kind, v), = av.items()
+        if kind == "N":
+            return kind, (Decimal(v) if exact else float(v))
+        return kind, v
+
+    def compare(op, a, b, exact):
+        if a is None or b is None or len(a) != 1 or len(b) != 1 or next(iter(a)) != next(iter(b)):
+            return op == "<>"
+        x, y = key(a, exact)[1], key(b, exact)[1]
+        return {"=": x == y, "<>": x != y, "<": x < y, "<=": x <= y, ">": x > y, ">=": x >= y}[op]
+
+    def exact_for(*ops):
+        return any(o[0] == "attr" and o[1] == hash_attr for o in ops)
+
+    def holds(n, entry):
+        kind = n[0]
+        if kind == "and":
+            return all(holds(c, entry) for c in n[1])
+        if kind == "or":
+            return any(holds(c, entry) for c in n[1])
+        if kind == "not":
+            return not holds(n[1], entry)
+        if kind == "fn":
+            present = n[2][0][0] == "attr" and n[2][0][1] in entry
+            return present if n[1] == "attribute_exists" else not present
+        if kind == "cmp":
+            return compare(n[1], value(n[2], entry), value(n[3], entry), exact_for(n[2], n[3]))
+        if kind == "between":
+            v, exact = value(n[1], entry), exact_for(n[1])
+            return v is not None and compare(">=", v, value(n[2], entry), exact) \
+                and compare("<=", v, value(n[3], entry), exact)
+        v, exact = value(n[1], entry), exact_for(n[1])
+        return v is not None and any(compare("=", v, value(o, entry), exact) for o in n[2])
+
+    return (lambda entry: holds(tree, entry)), None
 
 
 def _vector_score(fn: str, query: list, vector: list) -> float:
@@ -8914,6 +9598,15 @@ def _search_vectors_shape_error(data) -> tuple | None:
     if "TableName" not in data:
         return error_response_json("ValidationException", f"missing field `TableName` at line 1 column {len(body)}", 400)
     return None
+
+
+# VectorSearchRequestBytes: the larger of 1024 and a fixed part plus, per result, 66 bytes and each
+# stored attribute at its value's size plus 2 (3 past 127 bytes); a returned vector adds 4 bytes a
+# dimension and 1. The fixed part moved between 18 and 32 bytes a dimension in the captures (AWS
+# capture via paritysuite, 2026-11-30).
+_VECTOR_SEARCH_FLOOR_BYTES = 1024
+_VECTOR_SEARCH_RESULT_BYTES = 66
+_VECTOR_SEARCH_FIXED_BYTES_PER_DIMENSION = 24
 
 
 def _search_vectors(data):
@@ -8968,10 +9661,10 @@ def _search_vectors(data):
         return error_response_json("ValidationException",
             f"Input search vector dimension {len(query)} does not match vector index dimension {vix['Dimensions']}", 400)
     condition = data.get("SearchConditionExpression")
-    terms = []
+    passes = None
     if condition:
-        terms, msg = _vector_condition_terms(condition, data.get("ExpressionAttributeNames") or {},
-                                             data.get("ExpressionAttributeValues") or {}, vix)
+        passes, msg = _vector_condition(condition, data.get("ExpressionAttributeNames") or {},
+                                        data.get("ExpressionAttributeValues") or {}, vix, table)
         if msg:
             return error_response_json("ValidationException", msg, 400)
     elif _vector_hash_attr(vix):
@@ -8980,26 +9673,29 @@ def _search_vectors(data):
 
     attr = vix["VectorAttribute"]["AttributeName"]
     scored = []
-    candidates = 0
     for item in (it for bucket in list(table["items"].values()) for it in list(bucket.values())):
         entry = _vector_entry(table, vix, item)
-        if entry is None or any(entry.get(k) != v for k, v in terms):
+        if entry is None or (passes is not None and not passes(entry)):
             continue
-        candidates += 1
         vector = [float(v["N"]) for v in entry[attr]["L"]]
         scored.append((_vector_score(vix["DistanceFunction"], query, vector), entry))
     scored.sort(key=lambda pair: -pair[0] if vix["DistanceFunction"] == "DOT_PRODUCT" else pair[0])
     results = []
+    searched = _VECTOR_SEARCH_FIXED_BYTES_PER_DIMENSION * vix["Dimensions"]
     for score, entry in scored[:top_k]:
         if data.get("ProjectionExpression"):
             shown = _project_item(entry, data["ProjectionExpression"], data.get("ExpressionAttributeNames") or {})
         else:
             shown = {k: v for k, v in entry.items() if k != attr}
         results.append({"Item": shown, "Score": score})
+        searched += _VECTOR_SEARCH_RESULT_BYTES + sum(
+            _attribute_value_size(v) + (3 if _attribute_value_size(v) >= 128 else 2)
+            for k, v in entry.items() if k != attr)
+        if attr in shown:
+            searched += 4 * vix["Dimensions"] + 1
     result = {"SearchResults": results}
     if data.get("ReturnConsumedCapacity", "NONE") != "NONE":
-        result["ConsumedCapacity"] = {
-            "VectorSearchRequestBytes": float(4 * vix["Dimensions"] * (candidates + 1))}
+        result["ConsumedCapacity"] = {"VectorSearchRequestBytes": float(max(_VECTOR_SEARCH_FLOOR_BYTES, searched))}
     return json_response(result)
 
 
@@ -9330,6 +10026,90 @@ def _apply_projection(item, data):
     return item
 
 
+def _projection_top_names(data) -> set:
+    proj = data.get("ProjectionExpression")
+    if proj:
+        toks = [t for t in _tokenize(proj) if t[0] != "EOF"]
+        ean = data.get("ExpressionAttributeNames", {})
+        return {p[0] for p in (_parse_path_from_tokens(part, ean) for part in _split_by_comma(toks)) if p}
+    return set(data.get("AttributesToGet") or [])
+
+
+def _filter_top_names(data) -> list:
+    """Top-level attribute names a FilterExpression or QueryFilter reads, in written order."""
+    names = list((data.get("QueryFilter") or data.get("ScanFilter") or {}).keys())
+    expr = data.get("FilterExpression")
+    if isinstance(expr, str) and expr.strip():
+        tokens = _tokenize(expr)
+        ean = data.get("ExpressionAttributeNames") or {}
+        for i, tok in enumerate(tokens):
+            if i and tokens[i - 1][0] in ("DOT",):
+                continue
+            if tok[0] == "NAME_REF":
+                names.append(ean.get(tok[1], tok[1]))
+            elif (tok[0] == "IDENT" and tok[1].upper() not in ("AND", "OR", "NOT", "BETWEEN", "IN")
+                  and tokens[i + 1][0] != "LPAREN"):
+                names.append(tok[1])
+    return list(dict.fromkeys(names))
+
+
+def _index_read_error(table, index_name, data, query):
+    """What a Query or Scan of a secondary index that does not project everything refuses (AWS capture
+    via paritysuite): Select ALL_ATTRIBUTES or a projection naming an unprojected attribute on a global
+    index, and a Query filter on an unprojected attribute of either kind."""
+    gsi = next((i for i in table.get("GlobalSecondaryIndexes") or [] if i.get("IndexName") == index_name), None)
+    idx = gsi or next((i for i in table.get("LocalSecondaryIndexes") or [] if i.get("IndexName") == index_name), None)
+    if not idx or (idx.get("Projection") or {}).get("ProjectionType", "ALL") == "ALL":
+        return None
+    invalid = "One or more parameter values were invalid: "
+    if gsi and data.get("Select") == "ALL_ATTRIBUTES":
+        return error_response_json("ValidationException",
+            invalid + f"Select type ALL_ATTRIBUTES is not supported for global secondary index {index_name} "
+            "because its projection type is not ALL", 400)
+    def unheld(names):
+        held = set(_apply_index_projection({n: True for n in names}, table, index_name))
+        return [n for n in names if n not in held]
+    if gsi:
+        try:
+            missing = unheld(list(_projection_top_names(data)))
+        except Exception:
+            missing = []
+        if missing:
+            return error_response_json("ValidationException",
+                invalid + f"Global secondary index {index_name} does not project [{', '.join(_java_hash_set_order(missing))}]", 400)
+    if query:
+        missing = unheld(_filter_top_names(data))
+        if missing:
+            return error_response_json("ValidationException",
+                invalid + f"Secondary index {index_name} does not project one or more filter attributes: "
+                f"[{', '.join(missing)}]", 400)
+    return None
+
+
+def _lsi_fetches(table, index_name, data) -> bool:
+    """A read of a local secondary index that asks for what the index does not hold fetches each
+    whole item from the table."""
+    idx = next((i for i in table.get("LocalSecondaryIndexes") or [] if i.get("IndexName") == index_name), None)
+    if not idx or (idx.get("Projection") or {}).get("ProjectionType", "ALL") == "ALL":
+        return False
+    if data.get("Select") == "ALL_ATTRIBUTES":
+        return True
+    held = set(_apply_index_projection({n: True for n in _projection_top_names(data)}, table, index_name))
+    return bool(_projection_top_names(data) - held)
+
+
+def _read_charge(table, index_name, data, page, fetch):
+    """(table units, index units) of a Query or Scan page. The bytes read are added up and rounded to
+    4 KB once; a fetch from the table rounds each item on its own (AWS capture via paritysuite)."""
+    per_block = 1.0 if data.get("ConsistentRead") else 0.5
+    if not index_name:
+        return _read_blocks(sum(_item_size_bytes(it) for it in page)) * per_block, 0.0
+    index_units = _read_blocks(sum(_item_size_bytes(_apply_index_projection(it, table, index_name))
+                                   for it in page)) * per_block
+    table_units = sum(_read_blocks(_item_size_bytes(it)) for it in page) * per_block if fetch else 0.0
+    return table_units, index_units
+
+
 def _apply_index_projection(item, table, index_name):
     """Restrict an item to the attributes that the queried index actually
     projects. AWS GSIs/LSIs declare a Projection of ALL / KEYS_ONLY / INCLUDE
@@ -9613,6 +10393,12 @@ def _index_partition(item, hashes, ranges):
     return tuple(_extract_key_val(item[n]) for n in hashes)
 
 
+def _index_key_types_hold(table, item, names) -> bool:
+    """An item whose index key is of another type than the definition is left out of the index."""
+    types = {ad.get("AttributeName"): ad.get("AttributeType") for ad in table.get("AttributeDefinitions") or []}
+    return all(n not in types or (isinstance(item.get(n), dict) and types[n] in item[n]) for n in names)
+
+
 def _index_members(table):
     members = table.get(_INDEX_MEMBERS)
     if members is None:
@@ -9622,7 +10408,7 @@ def _index_members(table):
             for base_pk, sk_map in table["items"].items():
                 for base_sk, item in sk_map.items():
                     partition = _index_partition(item, hash_key, range_key)
-                    if partition is not None:
+                    if partition is not None and _index_key_types_hold(table, item, hash_key + range_key):
                         partitions.setdefault(partition, {})[(base_pk, base_sk)] = None
         table[_INDEX_MEMBERS] = members
     return members
@@ -9637,7 +10423,7 @@ def _index_item(table, base_pk, base_sk, item, add):
             table.pop(_INDEX_MEMBERS, None)
             return
         partition = _index_partition(item, hash_key, range_key)
-        if partition is None:
+        if partition is None or not _index_key_types_hold(table, item, hash_key + range_key):
             continue
         partitions = members[name]
         if add:
@@ -9658,6 +10444,7 @@ def _set_item(table, pk_val, sk_val, item):
         table["TableSizeBytes"] = table["ItemCount"] * 200
     table["items"].setdefault(pk_val, {})[sk_val] = item
     _index_item(table, pk_val, sk_val, item, add=True)
+    _pitr_record(table, pk_val, sk_val, item)
     return old_item
 
 
@@ -9671,7 +10458,40 @@ def _remove_item(table, pk_val, sk_val):
         _index_item(table, pk_val, sk_val, old_item, add=False)
         table["ItemCount"] = max(0, table.get("ItemCount", 0) - 1)
         table["TableSizeBytes"] = table["ItemCount"] * 200
+        _pitr_record(table, pk_val, sk_val, None)
     return old_item
+
+
+def _pitr_record(table, pk_val, sk_val, item):
+    """Each write to a table with PITR, kept so a restore can rebuild any moment in the window."""
+    history = table.get("_pitr")
+    if history is not None:
+        history["log"].append([time.time(), pk_val, sk_val, copy.deepcopy(item)])
+
+
+def _pitr_items_at(table, when):
+    history = table["_pitr"]
+    items = copy.deepcopy(history["base"])
+    for ts, pk_val, sk_val, item in history["log"]:
+        if ts > when:
+            break
+        if item is None:
+            items.get(pk_val, {}).pop(sk_val, None)
+            if pk_val in items and not items[pk_val]:
+                del items[pk_val]
+        else:
+            items.setdefault(pk_val, {})[sk_val] = copy.deepcopy(item)
+    return items
+
+
+def _pitr_window(table, now=None):
+    """(earliest, latest) restorable times: the earliest is the whole second PITR was enabled in, the
+    latest stays there for five minutes and then follows five minutes behind (AWS capture via
+    paritysuite)."""
+    now = time.time() if now is None else now
+    days = _pitr_settings.get(table["TableName"]) or 35
+    earliest = max(float(int(table["_pitr"]["since"])), float(int(now - days * 86400)))
+    return earliest, max(earliest, now - 300)
 
 
 def _items_replaced(table):
@@ -9780,7 +10600,9 @@ def _evaluate_expected(item, expected, conditional_operator="AND"):
 
         op = cond["ComparisonOperator"]
         attr_vals = cond.get("AttributeValueList", [])
-        results.append(_check_legacy_comparison(item_val, op, attr_vals))
+        # NOT_CONTAINS in Expected needs an attribute to look in (AWS capture).
+        results.append(item_val is not None if op == "NOT_CONTAINS" and item_val is None
+                       else _check_legacy_comparison(item_val, op, attr_vals))
 
     if conditional_operator == "OR":
         return any(results) if results else True
@@ -9965,7 +10787,7 @@ def _read_blocks(nbytes: int) -> int:
 
 
 def _add_consumed_capacity(result, data, table_name, write=False, old_item=None,
-                           new_item=None, index_name=None, read_bytes=0):
+                           new_item=None, index_name=None, read_bytes=0, read_units=None):
     rc = data.get("ReturnConsumedCapacity", "NONE")
     if rc == "NONE":
         return
@@ -9988,7 +10810,13 @@ def _add_consumed_capacity(result, data, table_name, write=False, old_item=None,
         # Eventually-consistent reads cost 0.5 RCU; strongly-consistent 1.0.
         consistent = data.get("ConsistentRead", False)
         table_units = _read_blocks(read_bytes) * (1.0 if consistent else 0.5)
-        if index_name:
+        if read_units is not None:
+            table_units, index_units = read_units
+            if index_name:
+                kind = "GlobalSecondaryIndexes" if any(
+                    i.get("IndexName") == index_name for i in table.get("GlobalSecondaryIndexes", []) or []) else None
+                (gsi_units if kind else lsi_units)[index_name] = index_units
+        elif index_name:
             # The index carries the read; the base table's share is 0.
             names_gsi = {i.get("IndexName") for i in table.get("GlobalSecondaryIndexes", []) or []}
             names_lsi = {i.get("IndexName") for i in table.get("LocalSecondaryIndexes", []) or []}

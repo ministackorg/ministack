@@ -2210,6 +2210,8 @@ def _ddb_update_call(data):
     resp = _dynamodb._update_table(data)
     if resp[0] >= 400:
         raise ValueError(f"AWS::DynamoDB::Table update failed: {resp[2]!r}")
+    # CloudFormation completes the update only once an added index is ACTIVE.
+    _dynamodb.finish_gsi_builds(_dynamodb._tables.get(data["TableName"]) or {})
 
 
 def _ddb_update(physical_id, old_props, new_props, stack_name, logical_id=None):

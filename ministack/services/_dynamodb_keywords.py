@@ -173,6 +173,23 @@ def number_limit_error(text):
     return None
 
 
+def statement_fingerprint(text):
+    """A statement as DynamoDB compares it for a ClientRequestToken: spacing and keyword case aside,
+    and numbers by value."""
+    try:
+        tokens = _tokenize(text)
+    except PartiqlError:
+        return text
+    out = []
+    for kind, value, _, _ in tokens:
+        if kind == "num":
+            value = canonical_number(value)
+        elif kind == "id" and value.upper() in _RESERVED:
+            value = value.upper()
+        out.append(value)
+    return out
+
+
 def canonical_number(text):
     d = Decimal(text)
     return "0" if d == 0 else format(d.normalize(), "f")

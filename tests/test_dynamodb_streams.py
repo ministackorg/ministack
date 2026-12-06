@@ -15,7 +15,11 @@ import pytest
 from botocore.exceptions import ClientError
 
 # MiniStack exposes a single synthetic shard per stream; its id matches this.
-_DEFAULT_SHARD_ID = "shardId-00000000000000000000-00000000"
+_ABSENT_SHARD_ID = "shardId-00000000000000000000-00000000"
+
+
+def _shard(ddb_streams, arn):
+    return ddb_streams.describe_stream(StreamArn=arn)["StreamDescription"]["Shards"][0]["ShardId"]
 
 
 def _make_table(ddb, name, view_type="NEW_AND_OLD_IMAGES", stream_enabled=True):
@@ -155,7 +159,7 @@ def test_latest_iterator_skips_existing_records(ddb, ddb_streams):
     ddb.put_item(TableName="StreamsLatest", Item={"pk": {"S": "before"}})
 
     iterator = ddb_streams.get_shard_iterator(
-        StreamArn=arn, ShardId=_DEFAULT_SHARD_ID, ShardIteratorType="LATEST",
+        StreamArn=arn, ShardId=_shard(ddb_streams, arn), ShardIteratorType="LATEST",
     )["ShardIterator"]
 
     ddb.put_item(TableName="StreamsLatest", Item={"pk": {"S": "after"}})
@@ -173,7 +177,7 @@ def test_at_and_after_sequence_number(ddb, ddb_streams):
         ddb.put_item(TableName="StreamsSeq", Item={"pk": {"S": f"k{i}"}})
 
     trim = ddb_streams.get_shard_iterator(
-        StreamArn=arn, ShardId=_DEFAULT_SHARD_ID, ShardIteratorType="TRIM_HORIZON",
+        StreamArn=arn, ShardId=_shard(ddb_streams, arn), ShardIteratorType="TRIM_HORIZON",
     )["ShardIterator"]
     all_records = _collect_all(ddb_streams, trim)
     assert len(all_records) == 3
@@ -181,7 +185,7 @@ def test_at_and_after_sequence_number(ddb, ddb_streams):
 
     at_iter = ddb_streams.get_shard_iterator(
         StreamArn=arn,
-        ShardId=_DEFAULT_SHARD_ID,
+        ShardId=_shard(ddb_streams, arn),
         ShardIteratorType="AT_SEQUENCE_NUMBER",
         SequenceNumber=middle_seq,
     )["ShardIterator"]
@@ -190,7 +194,7 @@ def test_at_and_after_sequence_number(ddb, ddb_streams):
 
     after_iter = ddb_streams.get_shard_iterator(
         StreamArn=arn,
-        ShardId=_DEFAULT_SHARD_ID,
+        ShardId=_shard(ddb_streams, arn),
         ShardIteratorType="AFTER_SEQUENCE_NUMBER",
         SequenceNumber=middle_seq,
     )["ShardIterator"]
@@ -206,7 +210,7 @@ def test_get_records_limit_and_next_iterator(ddb, ddb_streams):
         ddb.put_item(TableName="StreamsPage", Item={"pk": {"S": f"k{i}"}})
 
     iterator = ddb_streams.get_shard_iterator(
-        StreamArn=arn, ShardId=_DEFAULT_SHARD_ID, ShardIteratorType="TRIM_HORIZON",
+        StreamArn=arn, ShardId=_shard(ddb_streams, arn), ShardIteratorType="TRIM_HORIZON",
     )["ShardIterator"]
 
     first = ddb_streams.get_records(ShardIterator=iterator, Limit=2)
@@ -229,7 +233,7 @@ def test_keys_only_view_omits_images(ddb, ddb_streams):
     arn = _stream_arn(ddb, "StreamsKeysOnly")
 
     iterator = ddb_streams.get_shard_iterator(
-        StreamArn=arn, ShardId=_DEFAULT_SHARD_ID, ShardIteratorType="TRIM_HORIZON",
+        StreamArn=arn, ShardId=_shard(ddb_streams, arn), ShardIteratorType="TRIM_HORIZON",
     )["ShardIterator"]
 
     ddb.put_item(TableName="StreamsKeysOnly", Item={"pk": {"S": "k"}, "x": {"N": "1"}})
@@ -249,7 +253,7 @@ def test_old_image_only_view(ddb, ddb_streams):
     arn = _stream_arn(ddb, "StreamsOldImg")
 
     iterator = ddb_streams.get_shard_iterator(
-        StreamArn=arn, ShardId=_DEFAULT_SHARD_ID, ShardIteratorType="TRIM_HORIZON",
+        StreamArn=arn, ShardId=_shard(ddb_streams, arn), ShardIteratorType="TRIM_HORIZON",
     )["ShardIterator"]
 
     ddb.put_item(TableName="StreamsOldImg", Item={"pk": {"S": "k"}, "v": {"S": "1"}})
@@ -276,7 +280,7 @@ def test_get_shard_iterator_missing_sequence_number(ddb, ddb_streams):
     with pytest.raises(ClientError) as exc:
         ddb_streams.get_shard_iterator(
             StreamArn=arn,
-            ShardId=_DEFAULT_SHARD_ID,
+            ShardId=_shard(ddb_streams, arn),
             ShardIteratorType="AT_SEQUENCE_NUMBER",
         )
     assert exc.value.response["Error"]["Code"] == "ValidationException"
@@ -291,7 +295,7 @@ def test_get_shard_iterator_rejects_invalid_or_wrong_service_arn(ddb_streams, st
     with pytest.raises(ClientError) as exc:
         ddb_streams.get_shard_iterator(
             StreamArn=stream_arn,
-            ShardId=_DEFAULT_SHARD_ID,
+            ShardId=_ABSENT_SHARD_ID,
             ShardIteratorType="TRIM_HORIZON",
         )
     assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
@@ -441,7 +445,7 @@ def _json(response):
 def _iterator(streams_service, arn, iterator_type, **kwargs):
     resp = streams_service._get_shard_iterator({
         "StreamArn": arn,
-        "ShardId": _DEFAULT_SHARD_ID,
+        "ShardId": streams_service._ddb.stream_shard_id(arn),
         "ShardIteratorType": iterator_type,
         **kwargs,
     })
@@ -522,7 +526,7 @@ def test_expired_sequence_number_is_no_longer_addressable(streams_state):
 
     resp = streams_service._get_shard_iterator({
         "StreamArn": arn,
-        "ShardId": _DEFAULT_SHARD_ID,
+        "ShardId": streams_service._ddb.stream_shard_id(arn),
         "ShardIteratorType": "AT_SEQUENCE_NUMBER",
         "SequenceNumber": "0",
     })
