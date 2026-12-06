@@ -973,6 +973,10 @@ def _start_query_execution(data):
         output_location = wg_output or client_output
     else:
         output_location = client_output or wg_output
+    managed = wg_config.get("ManagedQueryResultsConfiguration") or {}
+    if not output_location and managed.get("Enabled"):
+        # Athena-managed results: AWS owns the storage and needs no location from the caller.
+        output_location = f"s3://aws-athena-query-results-{get_account_id()}-{get_region()}/"
     if not output_location:
         return error_response_json(
             "InvalidRequestException",
@@ -1459,6 +1463,11 @@ async def _save_query_results(query_id):
     output_location = execution["ResultConfiguration"]["OutputLocation"]
     p = urlparse(output_location)
     bucket_name = p.netloc
+    # A workgroup with Athena-managed results falls back to a default location
+    # whose bucket nothing else creates, and _ensure_bucket only looks buckets
+    # up, so create it on first use.
+    if s3_svc._ensure_bucket(bucket_name) is None:
+        s3_svc._create_bucket(bucket_name, b"")
     # OutputLocation already ends in <id>.csv
     csv_key = p.path.lstrip("/")
     meta_key = f"{csv_key}.metadata"
