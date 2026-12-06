@@ -24,6 +24,7 @@ from collections import defaultdict
 
 import ministack.services.acm as _acm
 import ministack.services.alb as _alb
+import ministack.services.application_autoscaling as _aas
 import ministack.services.apigateway as _apigw_v2
 import ministack.services.apigateway_v1 as _apigw_v1
 import ministack.services.appconfig as _appconfig
@@ -15548,6 +15549,9 @@ def _location_tracker_delete(physical_id, props):
 
 # Per type, the create-only properties (Always): a change replaces the resource.
 _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
+    "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
+    "AWS::ApplicationAutoScaling::ScalingPolicy": ("PolicyName", "ResourceId", "ScalableDimension",
+                                                   "ScalingTargetId", "ServiceNamespace"),
     "AWS::Events::Archive": ("ArchiveName", "SourceArn"),
     "AWS::CloudFormation::StackSet": ("PermissionModel", "StackSetName"),
     "AWS::DocDB::DBCluster": ("AvailabilityZones", "DBClusterIdentifier", "DBSubnetGroupName", "KmsKeyId",
@@ -15683,6 +15687,84 @@ _CONDITIONALLY_REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# AWS::ApplicationAutoScaling::ScalableTarget / ScalingPolicy
+# ---------------------------------------------------------------------------
+
+def _aas_call(fn, payload):
+    status, _headers, body = fn(payload)
+    data = json.loads(body) if body else {}
+    if status >= 400:
+        code = "NotFound" if data.get("__type") == "ObjectNotFoundException" else "InvalidRequest"
+        message = data.get("Message") or data.get("message", "")
+        raise ValueError(f'Resource handler returned message: "{_sdk_error(message, "ApplicationAutoScaling", status)}" '
+                         f"(RequestToken: {new_uuid()}, HandlerErrorCode: {code})")
+    return data
+
+
+def _aas_target_payload(props):
+    payload = {k: props[k] for k in ("ServiceNamespace", "ResourceId", "ScalableDimension", "MinCapacity",
+                                     "MaxCapacity", "RoleARN", "SuspendedState") if k in props}
+    for k in ("MinCapacity", "MaxCapacity"):
+        if k in payload:
+            payload[k] = int(payload[k])
+    for k, v in (payload.get("SuspendedState") or {}).items():
+        payload["SuspendedState"][k] = v if isinstance(v, bool) else str(v).lower() == "true"
+    return payload
+
+
+def _aas_target_create(logical_id, props, stack_name):
+    physical_id = f"{props.get('ResourceId')}|{props.get('ScalableDimension')}|{props.get('ServiceNamespace')}"
+    if _aas._targets.get(_aas._key(props.get("ServiceNamespace"), props.get("ResourceId"), props.get("ScalableDimension"))):
+        raise ValueError("Resource handler returned message: \"Resource of type 'AWS::ApplicationAutoScaling::ScalableTarget' "
+                         f"with identifier '{physical_id}' already exists.\" (RequestToken: {new_uuid()}, HandlerErrorCode: AlreadyExists)")
+    payload = _aas_target_payload(props)
+    if props.get("Tags"):
+        payload["Tags"] = {t["Key"]: t["Value"] for t in props["Tags"]}
+    _aas_call(_aas.register_scalable_target, payload)
+    return f"{props['ResourceId']}|{props['ScalableDimension']}|{props['ServiceNamespace']}", {}
+
+
+def _aas_target_update(physical_id, old_props, new_props, stack_name):
+    _aas_call(_aas.register_scalable_target, _aas_target_payload(new_props))
+    return physical_id, {}
+
+
+def _aas_target_delete(physical_id, props):
+    resource_id, dimension, namespace = physical_id.split("|")
+    _aas.deregister_scalable_target({"ServiceNamespace": namespace, "ResourceId": resource_id,
+                                     "ScalableDimension": dimension})
+
+
+def _aas_policy_payload(props):
+    if props.get("ScalingTargetId"):
+        resource_id, dimension, namespace = props["ScalingTargetId"].split("|")
+    else:
+        resource_id, dimension, namespace = props.get("ResourceId"), props.get("ScalableDimension"), props.get("ServiceNamespace")
+    payload = {"PolicyName": props.get("PolicyName"), "PolicyType": props.get("PolicyType"),
+               "ServiceNamespace": namespace, "ResourceId": resource_id, "ScalableDimension": dimension}
+    for k in ("StepScalingPolicyConfiguration", "TargetTrackingScalingPolicyConfiguration",
+              "PredictiveScalingPolicyConfiguration"):
+        if k in props:
+            payload[k] = props[k]
+    return payload
+
+
+def _aas_policy_create(logical_id, props, stack_name):
+    arn = _aas_call(_aas.put_scaling_policy, _aas_policy_payload(props))["PolicyARN"]
+    return arn, {"Arn": arn}
+
+
+def _aas_policy_update(physical_id, old_props, new_props, stack_name):
+    return _aas_policy_create(physical_id, new_props, stack_name)
+
+
+def _aas_policy_delete(physical_id, props):
+    payload = _aas_policy_payload(props)
+    payload.pop("PolicyType")
+    _aas.delete_scaling_policy(payload)
+
+
 def _property_recreation(resource_type: str, name: str) -> str:
     """Classify a changed property for DescribeChangeSet, not update execution."""
     replacing = _REPLACING_PROPERTIES.get(resource_type)
@@ -15703,6 +15785,16 @@ def _replacing_change(resource_type, old_props, new_props) -> bool:
 
 
 _RESOURCE_HANDLERS = {
+    "AWS::ApplicationAutoScaling::ScalableTarget": {
+        "create": _aas_target_create,
+        "update": _aas_target_update,
+        "delete": _aas_target_delete,
+    },
+    "AWS::ApplicationAutoScaling::ScalingPolicy": {
+        "create": _aas_policy_create,
+        "update": _aas_policy_update,
+        "delete": _aas_policy_delete,
+    },
     "AWS::OpenSearchService::Domain": {
         "create": _opensearch_domain_create,
         "update": _opensearch_domain_update,

@@ -536,6 +536,11 @@ SERVICE_PATTERNS = {
     # Managed Service for Apache Flink. The v1 API (KinesisAnalytics_20150814)
     # shares the `kinesisanalytics` signing name and is not implemented, so
     # requests route on the v2 target prefix.
+    "application-autoscaling": {
+        "target_prefixes": ["AnyScaleFrontendService"],
+        "host_patterns": [r"application-autoscaling\."],
+        "credential_scope": "application-autoscaling",
+    },
     "kinesisanalyticsv2": {
         "target_prefixes": ["KinesisAnalytics_20180523"],
         "host_patterns": [r"kinesisanalytics\."],
@@ -884,6 +889,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "cur": "cur",
                 "budgets": "budgets",
                 "kinesisanalytics": "kinesisanalyticsv2",
+                "application-autoscaling": "application-autoscaling",
                 "inspector2": "inspector2",
                 "dsql": "dsql",
                 "s3tables": "s3tables",

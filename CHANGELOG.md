@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Application Auto Scaling — ECS service desired count** — `RegisterScalableTarget`, `DescribeScalableTargets`, `DeregisterScalableTarget`, `PutScalingPolicy`, `DescribeScalingPolicies` and `DeleteScalingPolicy` for `ecs:service:DesiredCount`, with `StepScaling`, `TargetTrackingScaling` and `PredictiveScaling` policies, and CloudFormation `AWS::ApplicationAutoScaling::ScalableTarget` and `AWS::ApplicationAutoScaling::ScalingPolicy`. A target `Ref` is `<ResourceId>|<ScalableDimension>|<ServiceNamespace>`, a policy `Ref` and `Arn` its ARN. Registering a service that does not exist fails "ECS service doesn't exist: service/<cluster>/<service>". Nothing scales and no CloudWatch alarms are created. Reported by @matuscongrady.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added
