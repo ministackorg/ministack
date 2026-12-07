@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from urllib.parse import quote
 
 import pytest
@@ -333,6 +334,221 @@ def test_pipes_target_this_poller_cannot_deliver_to_says_so(caplog):
         _request_region.reset(region_token)
         _pipes.reset()
         _ddb._stream_records.clear()
+
+
+BUS_ARN = "arn:aws:events:us-east-1:000000000000:event-bus/PipeBus"
+PIPE_ARN = "arn:aws:pipes:us-east-1:000000000000:pipe/PipeName"
+
+
+@pytest.fixture
+def put_events_calls(monkeypatch):
+    """The PutEvents requests a pipe makes, each answered as fully delivered."""
+    from ministack.services import eventbridge as _eb
+
+    _pipes.reset()
+    _ddb._stream_records.clear()
+    region_token = _request_region.set("us-east-1")
+    account_token = _request_account_id.set("000000000000")
+    calls = []
+
+    def _put_events(data):
+        calls.append(data)
+        return json_response({"FailedEntryCount": 0, "Entries": [{"EventId": "e"} for _ in data["Entries"]]})
+
+    monkeypatch.setattr(_eb, "_put_events", _put_events)
+    yield calls
+    _request_account_id.reset(account_token)
+    _request_region.reset(region_token)
+    _pipes.reset()
+    _ddb._stream_records.clear()
+
+
+def _event_bus_pipe(records, **pipe_fields):
+    _ddb._stream_records.set_scoped("000000000000", "us-east-1", "PipeTable", records)
+    _pipes._pipes["PipeName"] = {
+        "Name": "PipeName",
+        "Arn": PIPE_ARN,
+        "Source": _stream_arn("us-east-1"),
+        "Target": BUS_ARN,
+        "CurrentState": "RUNNING",
+        "StartingPosition": "TRIM_HORIZON",
+        **pipe_fields,
+    }
+    _pipes._positions[PIPE_ARN] = 0
+
+
+def _bus_parameters(**params):
+    return {"TargetParameters": {"EventBridgeEventBusParameters": params}}
+
+
+def test_pipes_event_bus_target_puts_one_event_per_record(put_events_calls):
+    """An `events` target gets each record as an event detail, ten records per batch by default."""
+    records = [{"eventID": f"evt-{i}", "eventSource": "aws:dynamodb"} for i in range(12)]
+    _event_bus_pipe(records)
+
+    _pipes._poll_once()
+    assert _pipes._positions[PIPE_ARN] == 10
+    _pipes._poll_once()
+
+    assert [len(c["Entries"]) for c in put_events_calls] == [10, 2]
+    entries = [e for c in put_events_calls for e in c["Entries"]]
+    assert [json.loads(e["Detail"]) for e in entries] == records
+    assert {e["EventBusName"] for e in entries} == {BUS_ARN}
+    assert {e["Source"] for e in entries} == {"Pipe PipeName"}
+    assert {e["DetailType"] for e in entries} == {"Event from aws:dynamodb"}
+    assert all("EndpointId" not in c for c in put_events_calls)
+    assert _pipes._positions[PIPE_ARN] == 12
+
+
+def test_pipes_event_bus_target_uses_its_target_parameters(put_events_calls):
+    resource = "arn:aws:dynamodb:us-east-1:000000000000:table/PipeTable"
+    _event_bus_pipe([{"eventSource": "aws:dynamodb"}], **_bus_parameters(
+        Source="orders.pipe", DetailType="OrderChanged", Resources=[resource], EndpointId="abcde.veo"))
+
+    _pipes._poll_once()
+
+    assert put_events_calls[0]["EndpointId"] == "abcde.veo"
+    entry = put_events_calls[0]["Entries"][0]
+    assert (entry["Source"], entry["DetailType"], entry["Resources"]) == (
+        "orders.pipe", "OrderChanged", [resource])
+
+
+def _stream_record(**new_image):
+    return {
+        "eventSource": "aws:dynamodb",
+        "dynamodb": {"ApproximateCreationDateTime": int(time.time()), "SizeBytes": 94, "NewImage": new_image},
+    }
+
+
+def test_pipes_event_bus_target_resolves_json_path_parameters(put_events_calls):
+    _event_bus_pipe([_stream_record(
+        type={"S": "OrderPlaced"},
+        arns={"L": [{"S": "arn:aws:s3:::a"}, {"S": "arn:aws:s3:::b"}]},
+        obj={"M": {"k": {"S": "v"}}},
+        ts={"S": "2026-12-01T12:00:00Z"},
+    )], **_bus_parameters(
+        Source="$.dynamodb.NewImage.type.S",
+        DetailType="$.dynamodb.NewImage.obj",
+        Resources=["$.dynamodb.NewImage.arns.L[*].S", "arn:aws:s3:::literal", "$.dynamodb.NewImage.missing"],
+        Time="$.dynamodb.NewImage.ts.S",
+    ))
+
+    _pipes._poll_once()
+
+    entry = put_events_calls[0]["Entries"][0]
+    assert entry["Source"] == "OrderPlaced"
+    assert entry["DetailType"] == '{"M":{"k":{"S":"v"}}}'
+    assert entry["Resources"] == ["arn:aws:s3:::a", "arn:aws:s3:::b", "arn:aws:s3:::literal", ""]
+    assert entry["Time"] == 1796126400.0
+
+
+@pytest.mark.parametrize("value, seconds", [
+    ("2026-12-01T12:00:00+00:00", 1796126400.0),
+    ("2026-12-01T07:00:00-05:00", 1796126400.0),
+    ("2026-12-01T12:00:00.123Z", 1796126400.123),
+])
+def test_pipes_event_bus_target_sends_time_as_epoch_seconds(put_events_calls, value, seconds):
+    _event_bus_pipe([_stream_record(ts={"S": value})], **_bus_parameters(Time="$.dynamodb.NewImage.ts.S"))
+
+    _pipes._poll_once()
+
+    assert put_events_calls[0]["Entries"][0]["Time"] == pytest.approx(seconds)
+
+
+def test_pipes_event_bus_target_sends_map_and_number_resources_as_strings(put_events_calls):
+    _event_bus_pipe([_stream_record(obj={"M": {"k": {"S": "v"}}})], **_bus_parameters(
+        Resources=["$.dynamodb.NewImage.obj", "$.dynamodb.SizeBytes"]))
+
+    _pipes._poll_once()
+
+    assert put_events_calls[0]["Entries"][0]["Resources"] == ['{"M":{"k":{"S":"v"}}}', "94"]
+
+
+def test_pipes_event_bus_target_sends_a_number_path_as_a_string(put_events_calls):
+    _event_bus_pipe([_stream_record()], **_bus_parameters(Source="$.dynamodb.SizeBytes"))
+
+    _pipes._poll_once()
+
+    assert put_events_calls[0]["Entries"][0]["Source"] == "94"
+
+
+@pytest.mark.parametrize("field", ["Source", "DetailType"])
+def test_pipes_event_bus_target_holds_the_batch_when_a_path_leaves_a_required_field_empty(
+        put_events_calls, caplog, field):
+    _event_bus_pipe([_stream_record()], **_bus_parameters(**{field: "$.dynamodb.NewImage.missing.S"}))
+
+    with caplog.at_level("WARNING"):
+        _pipes._poll_once()
+
+    assert put_events_calls == []
+    assert f"Parameter {field} is not valid. Reason: {field} is a required argument." in caplog.text
+    assert _pipes._positions[PIPE_ARN] == 0
+
+
+def test_pipes_event_bus_target_reads_its_batch_size(put_events_calls):
+    _event_bus_pipe([{"eventID": f"evt-{i}"} for i in range(5)],
+                    SourceParameters={"DynamoDBStreamParameters": {"BatchSize": 3}})
+
+    _pipes._poll_once()
+
+    assert [len(c["Entries"]) for c in put_events_calls] == [3]
+    assert _pipes._positions[PIPE_ARN] == 3
+
+
+def test_pipes_event_bus_target_retries_from_the_first_refused_record(put_events_calls):
+    """The events after a refused one are sent, and sent again when the retry starts at the refused record."""
+    records = [_stream_record(src={"S": "orders.1"}), _stream_record(), _stream_record(src={"S": "orders.3"})]
+    _event_bus_pipe(records, **_bus_parameters(Source="$.dynamodb.NewImage.src.S"))
+
+    _pipes._poll_once()
+    _pipes._poll_once()
+
+    assert [[e["Source"] for e in c["Entries"]] for c in put_events_calls] == [["orders.1", "orders.3"], ["orders.3"]]
+    assert _pipes._positions[PIPE_ARN] == 1
+
+
+def _assert_time_refused(put_events_calls, caplog, record, path, received):
+    _event_bus_pipe([record], **_bus_parameters(Time=path))
+
+    with caplog.at_level("WARNING"):
+        _pipes._poll_once()
+
+    assert put_events_calls == []
+    assert f"The Time parameter must be a valid timestamp. Received {received}." in caplog.text
+    assert _pipes._positions[PIPE_ARN] == 0
+
+
+def test_pipes_event_bus_target_holds_the_batch_when_time_is_an_epoch_number(put_events_calls, caplog):
+    record = _stream_record()
+    _assert_time_refused(put_events_calls, caplog, record, "$.dynamodb.ApproximateCreationDateTime",
+                         record["dynamodb"]["ApproximateCreationDateTime"])
+
+
+def test_pipes_event_bus_target_holds_the_batch_when_time_matches_nothing(put_events_calls, caplog):
+    _assert_time_refused(put_events_calls, caplog, _stream_record(), "$.dynamodb.NewImage.missing.S", "")
+
+
+@pytest.mark.parametrize("value", [
+    "2026-12-01T12:00:00", "2026-12-01 12:00:00", "2026-12-01", "Tue, 01 Dec 2026 12:00:00 GMT", "1796680460",
+])
+def test_pipes_event_bus_target_holds_the_batch_when_time_is_not_a_zoned_timestamp(put_events_calls, caplog, value):
+    _assert_time_refused(put_events_calls, caplog, _stream_record(ts={"S": value}), "$.dynamodb.NewImage.ts.S", value)
+
+
+def test_pipes_event_bus_target_stops_at_the_first_event_put_events_fails(put_events_calls, monkeypatch, caplog):
+    from ministack.services import eventbridge as _eb
+
+    _event_bus_pipe([{"eventID": "evt-1"}, {"eventID": "evt-2"}, {"eventID": "evt-3"}])
+    monkeypatch.setattr(_eb, "_put_events", lambda data: json_response({
+        "FailedEntryCount": 1,
+        "Entries": [{"EventId": "e"}, {"ErrorCode": "InternalFailure", "ErrorMessage": "x"}, {"EventId": "e"}],
+    }))
+
+    with caplog.at_level("WARNING"):
+        _pipes._poll_once()
+
+    assert "PutEvents" in caplog.text and "PipeName" in caplog.text
+    assert _pipes._positions[PIPE_ARN] == 1, "the failed record and the ones after it are retried"
 
 
 def test_pipes_poller_processes_same_name_pipes_in_each_region(monkeypatch):
@@ -742,6 +958,144 @@ def test_tag_untag_list_tags(handler_env):
     assert _pipes._pipes.get("p1")["Tags"] == {"b": "2"}
 
 
+CUSTOM_EVENT_BUS_ARN = "arn:aws:events:us-east-1:000000000000:event-busv2/orders"
+INVALID_TARGET_MESSAGE = '{"ValidationErrorFields":[{"Name":"Target","Message":"Invalid pipe target ARN"}]}'
+
+
+def test_create_pipe_refuses_a_custom_event_bus_target(handler_env):
+    status, hdrs, b = _create("p1", Target=CUSTOM_EVENT_BUS_ARN)
+    assert status == 400
+    assert hdrs["x-amzn-errortype"] == "ValidationException"
+    assert _body((status, hdrs, b))["message"] == INVALID_TARGET_MESSAGE
+    assert _pipes._pipes.get("p1") is None
+
+
+def test_update_pipe_refuses_a_custom_event_bus_target(handler_env):
+    _create("p1")
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "Target": CUSTOM_EVENT_BUS_ARN})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == INVALID_TARGET_MESSAGE
+    assert _pipes._pipes.get("p1")["Target"] == _topic_arn("us-east-1")
+
+
+OTHER_ACCOUNT_BUS_ARN = "arn:aws:events:us-east-1:111111111111:event-bus/orders"
+CROSS_ACCOUNT_MESSAGE = (
+    '{"ValidationErrorFields":[{"Name":"Target","Message":"Creating cross-account pipe is not permitted."}]}'
+)
+
+
+def test_create_pipe_refuses_another_accounts_event_bus(handler_env):
+    status, _hdrs, b = _create("p1", Target=OTHER_ACCOUNT_BUS_ARN)
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == CROSS_ACCOUNT_MESSAGE
+    assert _pipes._pipes.get("p1") is None
+
+
+def test_update_pipe_refuses_another_accounts_event_bus(handler_env):
+    _create("p1")
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "Target": OTHER_ACCOUNT_BUS_ARN})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == CROSS_ACCOUNT_MESSAGE
+    assert _pipes._pipes.get("p1")["Target"] == _topic_arn("us-east-1")
+
+
+def test_create_pipe_accepts_an_event_bus_target(handler_env):
+    status, _hdrs, _b = _create("p1", Target="arn:aws:events:us-east-1:000000000000:event-bus/orders")
+    assert status == 200
+
+
+EVENT_BUS_ARN = "arn:aws:events:us-east-1:000000000000:event-bus/orders"
+LONG_DETAIL_TYPE = "x" * 129
+REFUSED_EVENT_BUS_PARAMETERS = {
+    "fixed-time": ({"Time": "2026-12-01T12:00:00Z"}, (
+        r'[ECMA 262 regex "^\$(\.[\w/_-]+(\[(\d+|\*)\])*)*$" does not match input string "2026-12-01T12:00:00Z"]')),
+    "empty-source": ({"Source": ""}, (
+        r'[string "" is too short (length: 0, required minimum: 1), ECMA 262 regex '
+        r'"(?=[/\.\-_A-Za-z0-9]+)((?!aws\.).*)|(\$(\.[\w/_-]+(\[(\d+|\*)\])*)*)" does not match input string ""]')),
+    "long-detail-type": ({"DetailType": LONG_DETAIL_TYPE}, (
+        f'[string "{LONG_DETAIL_TYPE}" is too long (length: 129, maximum allowed: 128)]')),
+    "resource-not-an-arn": ({"Resources": ["not-an-arn"]}, (
+        r'[ECMA 262 regex "^arn:(aws[a-zA-Z0-9-]*):([a-zA-Z0-9\-]+):([a-z]{2,4}((-gov)|(-de)|(-iso([a-z]?)))?'
+        r'-[a-z]+(-\d{1})?)?:(\d{12})?:(.+)|(\$(\.[\w/_-]+(\[(\d+|\*)\])*)*)$" does not match input string '
+        r'"not-an-arn"]')),
+    "eleven-resources": ({"Resources": [f"arn:aws:s3:::r{i}" for i in range(11)]}, (
+        "[array is too long: must have at most 10 elements but instance has 11 elements]")),
+}
+
+
+@pytest.mark.parametrize("params, message", REFUSED_EVENT_BUS_PARAMETERS.values(),
+                         ids=REFUSED_EVENT_BUS_PARAMETERS.keys())
+def test_create_pipe_refuses_invalid_event_bus_parameters(handler_env, params, message):
+    status, hdrs, b = _create("p1", Target=EVENT_BUS_ARN, **_bus_parameters(**params))
+    assert status == 400
+    assert hdrs["x-amzn-errortype"] == "ValidationException"
+    assert _body((status, hdrs, b))["message"] == message
+    assert _pipes._pipes.get("p1") is None
+
+
+@pytest.mark.parametrize("params, message", REFUSED_EVENT_BUS_PARAMETERS.values(),
+                         ids=REFUSED_EVENT_BUS_PARAMETERS.keys())
+def test_update_pipe_refuses_invalid_event_bus_parameters(handler_env, params, message):
+    _create("p1", Target=EVENT_BUS_ARN)
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, **_bus_parameters(**params)})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == message
+    assert "TargetParameters" not in _pipes._pipes.get("p1")
+
+
+def test_create_pipe_accepts_a_fixed_aws_source(handler_env):
+    """The Source pattern lets `aws.capture` through; PutEvents refuses it at delivery instead."""
+    status, _hdrs, _b = _create("p1", Target=EVENT_BUS_ARN, **_bus_parameters(Source="aws.capture"))
+    assert status == 200
+
+
+BATCH_SIZE_MESSAGE = (
+    '{"ValidationErrorFields":[{"Name":"BatchSize","Message":'
+    '"The configured batch size 25 is greater than the max supported batch size 10 for target events."}]}'
+)
+
+
+def _stream_parameters(batch_size):
+    return {"SourceParameters": {"DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON",
+                                                              "BatchSize": batch_size}}}
+
+
+def test_create_pipe_refuses_an_event_bus_target_batch_size_over_ten(handler_env):
+    status, _hdrs, b = _create("p1", Target=EVENT_BUS_ARN, **_stream_parameters(25))
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == BATCH_SIZE_MESSAGE
+    assert _pipes._pipes.get("p1") is None
+
+
+def test_create_pipe_defaults_an_event_bus_target_batch_size_to_ten(handler_env):
+    _create("p1", Target=EVENT_BUS_ARN,
+            SourceParameters={"DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON"}})
+    described = _body(_req("GET", "/v1/pipes/p1"))
+    assert described["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 10
+
+
+def test_create_pipe_accepts_an_event_bus_target_batch_size_of_ten(handler_env):
+    status, _hdrs, _b = _create("p1", Target=EVENT_BUS_ARN, **_stream_parameters(10))
+    assert status == 200
+
+
+def test_update_pipe_refuses_raising_an_event_bus_target_batch_size_over_ten(handler_env):
+    _create("p1", Target=EVENT_BUS_ARN, **_stream_parameters(10))
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={
+        "RoleArn": ROLE_ARN, "SourceParameters": {"DynamoDBStreamParameters": {"BatchSize": 25}}})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == BATCH_SIZE_MESSAGE
+    assert _pipes._pipes.get("p1")["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 10
+
+
+def test_update_pipe_refuses_an_event_bus_target_for_a_batch_size_over_ten(handler_env):
+    _create("p1", **_stream_parameters(25))
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "Target": EVENT_BUS_ARN})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == BATCH_SIZE_MESSAGE
+    assert _pipes._pipes.get("p1")["Target"] == _topic_arn("us-east-1")
+
+
 def test_list_tags_unknown_arn_not_found(handler_env):
     enc = quote("arn:aws:pipes:us-east-1:000000000000:pipe/ghost", safe="")
     status, _hdrs, b = _req("GET", f"/tags/{enc}")
@@ -765,3 +1119,50 @@ def test_pipe_refuses_sns_fifo_target():
                           Target=f"arn:aws:sns:us-east-1:000000000000:{name}.fifo")
     assert exc.value.response["Error"]["Code"] == "ValidationException"
     assert exc.value.response["Error"]["Message"] == "SNS FIFO topics are not supported as a pipe target."
+
+
+def test_pipe_delivers_dynamodb_stream_records_to_an_event_bus():
+    import uuid
+
+    import boto3
+    from conftest import ENDPOINT
+    kw = dict(endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id="test", aws_secret_access_key="test")
+    ddb, events, sqs, pipes = (boto3.client(s, **kw) for s in ("dynamodb", "events", "sqs", "pipes"))
+    name = f"pipe-bus-{uuid.uuid4().hex[:8]}"
+
+    stream_arn = ddb.create_table(
+        TableName=name, BillingMode="PAY_PER_REQUEST",
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"},
+    )["TableDescription"]["LatestStreamArn"]
+    bus_arn = events.create_event_bus(Name=name)["EventBusArn"]
+    queue_url = sqs.create_queue(QueueName=name)["QueueUrl"]
+    queue_arn = sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    events.put_rule(Name=name, EventBusName=name, EventPattern=json.dumps({"source": [f"Pipe {name}"]}))
+    events.put_targets(Rule=name, EventBusName=name, Targets=[{"Id": "q", "Arn": queue_arn}])
+    try:
+        pipes.create_pipe(
+            Name=name, RoleArn="arn:aws:iam::000000000000:role/r", Source=stream_arn, Target=bus_arn,
+            SourceParameters={"DynamoDBStreamParameters": {"StartingPosition": "LATEST"}},
+        )
+        ddb.put_item(TableName=name, Item={"pk": {"S": "order-1"}})
+
+        messages = []
+        deadline = time.time() + 15
+        while not messages and time.time() < deadline:
+            messages = sqs.receive_message(QueueUrl=queue_url, WaitTimeSeconds=1).get("Messages", [])
+
+        assert messages, "the stream record never reached the bus rule's queue"
+        event = json.loads(messages[0]["Body"])
+        assert event["source"] == f"Pipe {name}"
+        assert event["detail-type"] == "Event from aws:dynamodb"
+        assert event["detail"]["eventName"] == "INSERT"
+        assert event["detail"]["dynamodb"]["NewImage"] == {"pk": {"S": "order-1"}}
+    finally:
+        pipes.delete_pipe(Name=name)
+        events.remove_targets(Rule=name, EventBusName=name, Ids=["q"])
+        events.delete_rule(Name=name, EventBusName=name)
+        events.delete_event_bus(Name=name)
+        sqs.delete_queue(QueueUrl=queue_url)
+        ddb.delete_table(TableName=name)
