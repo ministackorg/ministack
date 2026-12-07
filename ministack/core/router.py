@@ -536,6 +536,13 @@ SERVICE_PATTERNS = {
     # Managed Service for Apache Flink. The v1 API (KinesisAnalytics_20150814)
     # shares the `kinesisanalytics` signing name and is not implemented, so
     # requests route on the v2 target prefix.
+    # SageMaker control plane (JSON 1.1) and the Feature Store runtime (rest-json) both sign as
+    # `sagemaker`; one module answers both.
+    "sagemaker": {
+        "target_prefixes": ["SageMaker."],
+        "host_patterns": [r"sagemaker\."],
+        "credential_scope": "sagemaker",
+    },
     "kinesisanalyticsv2": {
         "target_prefixes": ["KinesisAnalytics_20180523"],
         "host_patterns": [r"kinesisanalytics\."],

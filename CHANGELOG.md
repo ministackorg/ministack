@@ -7,6 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **SageMaker Feature Store: feature groups.** `CreateFeatureGroup`, `DescribeFeatureGroup`, `ListFeatureGroups`, `UpdateFeatureGroup`, `DeleteFeatureGroup`, `DescribeFeatureMetadata`, `UpdateFeatureMetadata`, `AddTags`, `ListTags` and `DeleteTags` on the `sagemaker` API, with AWS's validation messages for names, storage types, reserved feature names, event time types and missing roles. Reported by @Jolley71717.
+- **SageMaker Feature Store: online store records.** `PutRecord`, `GetRecord`, `UpdateRecord`, `DeleteRecord` (`SoftDelete` and `HardDelete`), `ListRecords`, `BatchGetRecord` and `BatchWriteRecord`. The newest event time wins, TTLs expire records and `ExpiresAt` is returned on request. Reported by @Jolley71717.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added
