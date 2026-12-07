@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **EventBridge Schemas** — registries, schemas, schema versions and tags (`schemas` REST-JSON API). `JSONSchemaDraft4` and `OpenApi3` content is validated on create and update, every content change adds a version, `DescribeSchema` serves any version, and the read-only `aws.events` registry is listed under `Scope=AWS`. Reported by @kharabasz.
+
 ### Fixed
 - **Resource Groups Tagging API — Secrets Manager secrets** — `GetResources` never listed a secret, with a tag filter, `ResourceTypeFilters` `secretsmanager` or `secretsmanager:secret`, or the secret's ARN in `ResourceARNList`, and `GetTagKeys` and `GetTagValues` left out its tags. Secrets are now listed with their tags in their own region, and still while scheduled for deletion, as on AWS (us-east-2). A secret ARN with no region or no account, or one from another region in `TagResources` or `UntagResources`, is refused with `InvalidParameterException`, as for the other services the tagging API lists. Contributed by @kharabasz.
 - **ECR — repeated `PutImage` on an immutable repository** — a `PutImage` of the manifest a tag already points at answered `ImageTagAlreadyExistsException`, so a retag script that treats `ImageAlreadyExistsException` as success failed on its second run. It now answers 400 `ImageAlreadyExistsException` with AWS's message, as on AWS (us-east-2). A different manifest under the tag still answers `ImageTagAlreadyExistsException`. Contributed by @kharabasz.
