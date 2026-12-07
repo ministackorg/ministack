@@ -1443,7 +1443,7 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
     master_pass = cluster.get("_MasterUserPassword", "password")
     db_name = cluster.get("DatabaseName") or "mydb"
     endpoint = {
-        "Address": _external_host() or _MINISTACK_HOST,
+        "Address": _external_host(cluster_id) or _MINISTACK_HOST,
         "Port": int(cluster.get("Port") or _default_port(engine)),
         "HostedZoneId": cluster.get("HostedZoneId", "Z2R2ITUGPM61AM"),
     }
@@ -2852,10 +2852,11 @@ def _get_ministack_network(docker_client):
     return None
 
 
-def _external_host():
-    """RDS_HOST, when it is set and Docker is not available."""
+def _external_host(identifier=""):
+    """RDS_HOST, when it is set and Docker is not available, with `{id}` replaced by the identifier of the
+    instance or cluster that reports it (a cluster's members report their cluster's)."""
     if RDS_HOST and _get_docker() is None:
-        return RDS_HOST
+        return RDS_HOST.replace("{id}", identifier)
     return None
 
 
@@ -2870,13 +2871,14 @@ def _warn_if_unreachable(host, port, resource_id):
 
 
 def _point_unbacked_endpoints_at_rds_host():
-    host = _external_host()
-    if not host:
+    if not _external_host():
         return
     for instance in _instances.all_values():
         if not instance.get("_docker_container_id"):
+            host = _external_host(instance.get("DBClusterIdentifier") or instance.get("DBInstanceIdentifier", ""))
             instance["Endpoint"] = {**(instance.get("Endpoint") or {}), "Address": host}
     for cluster in _clusters.all_values():
+        host = _external_host(cluster.get("DBClusterIdentifier", ""))
         cluster["Endpoint"] = cluster["ReaderEndpoint"] = host
         if cluster.get("_shared_endpoint"):
             cluster["_shared_endpoint"]["Address"] = host
@@ -5528,7 +5530,7 @@ def _create_db_instance_impl(p):
 
     arn = f"arn:aws:rds:{get_region()}:{get_account_id()}:db:{db_id}"
     dbi_resource_id = f"db-{new_uuid().replace('-', '')[:20].upper()}"
-    external_host = _external_host()
+    external_host = _external_host(cluster_id_param or db_id)
     endpoint_host = external_host or _MINISTACK_HOST
     endpoint_port = port
     if external_host and not cluster_id_param:
@@ -6824,9 +6826,9 @@ def _finish_instance_reboot(instance, cluster):
 # Read Replica (stub)
 # ---------------------------------------------------------------------------
 
-def _unbacked_endpoint(inherited_port):
+def _unbacked_endpoint(db_id, inherited_port):
     """Endpoint of an instance no container backs: RDS_HOST with the inherited port, else today's stub."""
-    external_host = _external_host()
+    external_host = _external_host(db_id)
     if external_host and inherited_port:
         return {"Address": external_host, "Port": int(inherited_port), "HostedZoneId": "Z2R2ITUGPM61AM"}
     return {"Address": _MINISTACK_HOST, "Port": _next_port(), "HostedZoneId": "Z2R2ITUGPM61AM"}
@@ -6859,7 +6861,7 @@ def _create_read_replica(p):
         "DbiResourceId": f"db-{new_uuid().replace('-', '')[:20].upper()}",
         "InstanceCreateTime": _format_time(time.time()),
         "ReadReplicaDBInstanceIdentifiers": [],
-        "Endpoint": _unbacked_endpoint((source.get("Endpoint") or {}).get("Port")),
+        "Endpoint": _unbacked_endpoint(replica_id, (source.get("Endpoint") or {}).get("Port")),
         "TagList": [],
         "_docker_container_id": None,
     })
@@ -6901,7 +6903,7 @@ def _restore_from_snapshot(p):
         "DBInstanceStatus": "available",
         "MasterUsername": snap.get("MasterUsername", "admin"),
         "DBName": snap.get("DBName", ""),
-        "Endpoint": _unbacked_endpoint(snap.get("Port")),
+        "Endpoint": _unbacked_endpoint(db_id, snap.get("Port")),
         "AllocatedStorage": snap.get("AllocatedStorage", 20),
         "InstanceCreateTime": _format_time(time.time()),
         "PreferredBackupWindow": "03:00-04:00",
@@ -7224,8 +7226,9 @@ def _create_db_cluster_impl(p):
         "DatabaseName": database_name,
         "NetworkType": _p(p, "NetworkType") or "IPV4",
         "EngineLifecycleSupport": _p(p, "EngineLifecycleSupport") or "open-source-rds-extended-support",
-        "Endpoint": _external_host() or f"{cluster_id}.cluster-{unique_suffix}.{get_region()}.rds.amazonaws.com",
-        "ReaderEndpoint": (_external_host()
+        "Endpoint": (_external_host(cluster_id)
+                     or f"{cluster_id}.cluster-{unique_suffix}.{get_region()}.rds.amazonaws.com"),
+        "ReaderEndpoint": (_external_host(cluster_id)
                            or f"{cluster_id}.cluster-ro-{unique_suffix}.{get_region()}.rds.amazonaws.com"),
         "Port": port,
         "MultiAZ": _p(p, "MultiAZ") == "true",
@@ -7291,7 +7294,7 @@ def _create_db_cluster_impl(p):
     _cluster_param_group(cluster["DBClusterParameterGroup"])  # a default group exists once a cluster uses it
     _clusters[cluster_id] = cluster
     if _external_host():
-        _warn_if_unreachable(_external_host(), port, cluster_id)
+        _warn_if_unreachable(_external_host(cluster_id), port, cluster_id)
     if global_cluster:
         is_first_member = not global_cluster.get("GlobalClusterMembers")
         _attach_cluster_to_global(global_cluster, cluster, is_writer=is_first_member)

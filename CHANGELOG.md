@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **RDS — `RDS_HOST` can name a server for each instance** — `RDS_HOST` gave every instance and cluster the same host. `{id}` in its value is now replaced by the identifier of the instance or cluster (a cluster's members report their cluster's), so `RDS_HOST={id}.db.internal` points each one at its own server. A value without `{id}` works as before.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added

@@ -906,7 +906,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 | `REDIS_HOST` | `redis` | Redis host for ElastiCache fallback |
 | `REDIS_PORT` | `6379` | Redis port for ElastiCache fallback |
 | `RDS_BASE_PORT` | `15432` | Starting host port for RDS containers |
-| `RDS_HOST` | _(unset)_ | Without Docker, RDS instances and clusters report this host, with their own `Port`, as their endpoint, so clients reach a database you run. Ignored when Docker is available. MiniStack never connects to it beyond a reachability check that only logs a warning |
+| `RDS_HOST` | _(unset)_ | Without Docker, RDS instances and clusters report this host, with their own `Port`, as their endpoint, so clients reach a database you run. `{id}` in the value is replaced by the identifier of the instance or cluster (a cluster's members report their cluster's), so each can name its own server: `RDS_HOST={id}.db.internal`. Ignored when Docker is available. MiniStack never connects to it beyond a reachability check that only logs a warning |
 | `RDS_TMPFS_SIZE` | `256m` | Tmpfs size for RDS database containers (when `RDS_PERSIST=0`). Set to `2g` or higher for large databases |
 | `GLUE_DOCKER_IMAGE` | (auto by `GlueVersion`) | Override the `amazon/aws-glue-libs` PySpark image used for Spark Glue jobs. Defaults: `glue_libs_4.0.0_image_01` (GlueVersion 4.0), `glue_libs_3.0.0_image_01` (GlueVersion 3.0) |
 | `RDS_PERSIST` | `0` | Set `1` to use Docker named volumes for RDS containers instead of tmpfs. Storage grows dynamically with no fixed cap |

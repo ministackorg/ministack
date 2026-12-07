@@ -19560,6 +19560,53 @@ def test_rds_host_applies_to_state_restored_without_docker(_rds_without_docker, 
     assert m._clusters["old-aurora"]["Endpoint"] == m._clusters["old-aurora"]["ReaderEndpoint"] == "db.example.internal"
 
 
+def test_rds_host_names_a_server_for_each_instance_and_cluster_by_its_identifier(_rds_without_docker, monkeypatch):
+    m, probes = _rds_without_docker
+    monkeypatch.setattr(m, "RDS_HOST", "{id}-rw.db.internal")
+    base = {"Engine": "postgres", "DBInstanceClass": "db.t3.micro", "MasterUsername": "admin",
+            "MasterUserPassword": "password123", "Port": "5433"}
+    m._create_db_instance({"DBInstanceIdentifier": "pg-a", **base})
+    m._create_db_instance({"DBInstanceIdentifier": "pg-b", **base})
+    assert m._instances["pg-a"]["Endpoint"]["Address"] == "pg-a-rw.db.internal"
+    assert m._instances["pg-b"]["Endpoint"]["Address"] == "pg-b-rw.db.internal"
+    assert m._instances["pg-b"]["Endpoint"]["Port"] == 5433
+
+    # A replica and a restored instance are servers of their own.
+    m._create_read_replica({"DBInstanceIdentifier": "pg-b-replica", "SourceDBInstanceIdentifier": "pg-b"})
+    assert m._instances["pg-b-replica"]["Endpoint"]["Address"] == "pg-b-replica-rw.db.internal"
+    m._create_db_snapshot({"DBInstanceIdentifier": "pg-b", "DBSnapshotIdentifier": "pg-b-snap"})
+    m._restore_from_snapshot({"DBInstanceIdentifier": "pg-b-restored", "DBSnapshotIdentifier": "pg-b-snap"})
+    assert m._instances["pg-b-restored"]["Endpoint"]["Address"] == "pg-b-restored-rw.db.internal"
+
+    # A cluster's members report their cluster's server.
+    m._create_db_cluster({"DBClusterIdentifier": "aurora-c", "Engine": "aurora-postgresql",
+                          "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_instance({"DBInstanceIdentifier": "aurora-c-1", "DBClusterIdentifier": "aurora-c",
+                           "DBInstanceClass": "db.r6g.large", "Engine": "aurora-postgresql"})
+    cluster = m._clusters["aurora-c"]
+    assert cluster["Endpoint"] == cluster["ReaderEndpoint"] == "aurora-c-rw.db.internal"
+    assert m._instances["aurora-c-1"]["Endpoint"]["Address"] == "aurora-c-rw.db.internal"
+
+    assert probes == [("pg-a-rw.db.internal", 5433, "pg-a"), ("pg-b-rw.db.internal", 5433, "pg-b"),
+                      ("aurora-c-rw.db.internal", 5432, "aurora-c")]
+
+
+def test_rds_host_with_an_identifier_applies_to_state_restored_without_docker(_rds_without_docker, monkeypatch):
+    m, _ = _rds_without_docker
+    monkeypatch.setattr(m, "RDS_HOST", "")
+    m._create_db_instance({"DBInstanceIdentifier": "old-pg", "Engine": "postgres", "DBInstanceClass": "db.t3.micro",
+                           "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_cluster({"DBClusterIdentifier": "old-aurora", "Engine": "aurora-postgresql",
+                          "MasterUsername": "admin", "MasterUserPassword": "password123"})
+    m._create_db_instance({"DBInstanceIdentifier": "old-aurora-1", "DBClusterIdentifier": "old-aurora",
+                           "DBInstanceClass": "db.r6g.large", "Engine": "aurora-postgresql"})
+    monkeypatch.setattr(m, "RDS_HOST", "{id}.db.internal")
+    m._point_unbacked_endpoints_at_rds_host()
+    assert m._instances["old-pg"]["Endpoint"]["Address"] == "old-pg.db.internal"
+    assert m._instances["old-aurora-1"]["Endpoint"]["Address"] == "old-aurora.db.internal"
+    assert m._clusters["old-aurora"]["Endpoint"] == m._clusters["old-aurora"]["ReaderEndpoint"] == "old-aurora.db.internal"
+
+
 def test_rds_host_probe_only_warns(caplog):
     from ministack.services import rds as m
 
