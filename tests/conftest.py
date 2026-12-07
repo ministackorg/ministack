@@ -1015,6 +1015,11 @@ def budgets():
 
 
 @pytest.fixture(scope="session")
+def vpclattice():
+    return make_client("vpc-lattice")
+
+
+@pytest.fixture(scope="session")
 def kinesisanalyticsv2():
     return make_client("kinesisanalyticsv2")
 

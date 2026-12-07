@@ -7,6 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **VPC Lattice — service networks, VPC associations, auth policies and access log subscriptions** — `aws_vpclattice_service_network`, `aws_vpclattice_service_network_vpc_association`, `aws_vpclattice_auth_policy` and `aws_vpclattice_access_log_subscription` apply. A repeated name answers 409 "Resource with name <name> already exists in account <account>.", a missing network "ServiceNetwork <id> cannot be found.", a malformed policy "Not a valid policy", and an access log destination that does not exist "AccessLogSubscription destination <arn> cannot be found.". An auth policy reports `Active` only while its network uses `AWS_IAM`. Reported by @kharabasz.
+- **VPC Lattice — services, listeners, rules, target groups, service associations and resource policies** — services get a `vpc-lattice-svcs` DNS entry, listeners a default rule at priority 99999, and `BatchUpdateRule` applies a priority swap as one change, refusing a clash with 409 "Rule with priority <n> already exist!" and listing unknown rules as unsuccessful. A LAMBDA target group holds one target. A service network or service with a live association refuses deletion with "ServiceNetwork <id> has service(s) associated" and "Service <id> has one or more associated service networks.". Fixed responses accept only status codes 404 and 500. Reported by @kharabasz.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added
