@@ -10281,8 +10281,9 @@ def test_lambda_code_zip_round_trip_through_blob_storage(lambda_svc_isolated):
     svc.load_persisted_state(state)
 
     restored = svc._functions._data[("000000000000", svc.get_region(), "fn")]
-    assert restored["code_zip"] == code
-    assert isinstance(restored["code_zip"], bytes)
+    # Restored as a blob handle: the bytes stay on disk until needed.
+    assert isinstance(restored["code_zip"], dict)
+    assert lsvc.resolve_code_zip(restored["code_zip"]) == code
 
 
 def test_lambda_get_state_replaces_code_zip_with_blob_ref(lambda_svc_isolated):
@@ -10319,8 +10320,8 @@ def test_lambda_per_version_code_zip_also_externalized(lambda_svc_isolated):
     svc._functions._data.clear()
     svc.load_persisted_state(state)
     restored = svc._functions._data[("000000000000", svc.get_region(), "fn")]
-    assert restored["code_zip"] == v2
-    assert restored["versions"]["1"]["code_zip"] == v1
+    assert lsvc.resolve_code_zip(restored["code_zip"]) == v2
+    assert lsvc.resolve_code_zip(restored["versions"]["1"]["code_zip"]) == v1
 
 
 def test_lambda_identical_code_dedups_to_single_blob(lambda_svc_isolated):
@@ -10338,9 +10339,8 @@ def test_lambda_identical_code_dedups_to_single_blob(lambda_svc_isolated):
     assert len(files) == 1, [f.name for f in files]
 
 
-def test_lambda_restore_shares_one_bytes_object_per_blob(lambda_svc_isolated):
-    """Versions and functions whose code is one blob restore to one bytes object, as they are live
-    (PublishVersion reuses $LATEST's), not one copy each."""
+def test_lambda_restore_shares_one_blob_handle_per_blob(lambda_svc_isolated):
+    """Versions and functions whose code is one blob restore to the same blob handle, not one copy each."""
     svc, _ = lambda_svc_isolated
     code, other = b"shared code" * 100, b"other code" * 100
     versions = {str(n): {"code_zip": code, "config": {"Version": str(n)}} for n in (1, 2, 3)}
@@ -10353,9 +10353,11 @@ def test_lambda_restore_shares_one_bytes_object_per_blob(lambda_svc_isolated):
     a = svc._functions._data[("000000000000", svc.get_region(), "fn-a")]
     b = svc._functions._data[("000000000000", svc.get_region(), "fn-b")]
     copies = [a["code_zip"], *(v["code_zip"] for v in a["versions"].values()), b["versions"]["1"]["code_zip"]]
-    assert all(c == code for c in copies)
-    assert len({id(c) for c in copies}) == 1
-    assert b["code_zip"] == other
+    # Restored records hold the blob handle, not bytes: one handle value per blob.
+    assert all(isinstance(c, dict) for c in copies)
+    assert all(svc.resolve_code_zip(c) == code for c in copies)
+    assert len({c["code_blob_ref"] for c in copies}) == 1
+    assert svc.resolve_code_zip(b["code_zip"]) == other
 
 
 def test_lambda_legacy_inline_base64_persistence_still_loads(lambda_svc_isolated):
@@ -10385,7 +10387,7 @@ def test_lambda_legacy_inline_base64_persistence_still_loads(lambda_svc_isolated
     svc.load_persisted_state(legacy)
 
     restored = svc._functions._data[("000000000000", svc.get_region(), "old-fn")]
-    assert restored["code_zip"] == code
+    assert lsvc.resolve_code_zip(restored["code_zip"]) == code
 
 
 def test_lambda_missing_blob_degrades_without_aborting_restore(lambda_svc_isolated):
@@ -16365,7 +16367,7 @@ def test_competing_updates_with_same_revision_have_one_winner(functions, monkeyp
     if first == "alias":
         assert record["aliases"]["live"]["Description"] == "winner"
     elif first == "code":
-        assert record["code_zip"] == _revision_zip("winner")
+        assert lsvc.resolve_code_zip(record["code_zip"]) == _revision_zip("winner")
         assert record["config"]["Description"] == "original"
     else:
         assert record["config"]["Description"] == "winner"
@@ -16892,3 +16894,144 @@ def test_invoke_event_retry_reuses_request_id(lam, logs):
         assert seen_attempts == [expected_id, expected_id]
     finally:
         lam.delete_function(FunctionName=name)
+
+
+# ──────────────────── Code blob handles: records and workers hold the sha, not the bytes ────────────────────
+
+
+def test_function_records_hold_a_blob_handle_not_zip_bytes(monkeypatch, tmp_path):
+    """Create, update-code and publish keep the sha, never the bytes; the bytes
+    are read from the content-addressed blob only where they are needed."""
+    import base64 as _b64
+    import hashlib
+    from ministack.core.responses import AccountRegionScopedDict
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
+    code = _make_zip("def handler(e, c): return 1")
+    fname = f"nozip-{_uuid_mod.uuid4().hex[:8]}"
+    status, _, _ = lsvc._create_function({
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Publish": True,
+        "Code": {"ZipFile": _b64.b64encode(code).decode()}})
+    assert status == 201
+    sha = hashlib.sha256(code).hexdigest()
+    rec = lsvc._functions[fname]
+    assert rec["code_zip"] == {"code_blob_ref": sha}
+    assert rec["versions"]["1"]["code_zip"] == {"code_blob_ref": sha}
+    assert (tmp_path / f"{sha}.zip").read_bytes() == code
+    assert lsvc.resolve_code_zip(rec["code_zip"]) == code
+    # GetFunction's Code.Location target serves the bytes from the blob.
+    assert lsvc.serve_function_code(fname)[2] == code
+
+    code2 = _make_zip("def handler(e, c): return 2")
+    lsvc._update_code(fname, {"ZipFile": _b64.b64encode(code2).decode()})
+    sha2 = hashlib.sha256(code2).hexdigest()
+    assert lsvc._functions[fname]["code_zip"] == {"code_blob_ref": sha2}
+    lsvc._publish_version(fname, {})
+    assert lsvc._functions[fname]["versions"]["2"]["code_zip"] == {"code_blob_ref": sha2}
+
+
+def test_worker_holds_a_blob_handle_and_reads_the_zip_at_spawn(monkeypatch, tmp_path):
+    """A worker never retains the zip; cold start reads it from the blob."""
+    from ministack.core.lambda_runtime import Worker, _resolve_code_zip
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    code = _make_zip("def handler(e, c): return 1")
+    handle = lsvc._store_code_zip(code)
+    w = Worker("w", {"Runtime": "python3.12", "Handler": "index.handler"}, handle)
+    assert w.code_zip == handle
+    assert _resolve_code_zip(w.code_zip) == code
+
+
+def test_missing_code_blob_raises_naming_function_and_sha(monkeypatch, tmp_path):
+    """A gone blob is a loud error carrying the function name and sha, not None."""
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    handle = {"code_blob_ref": "ab" * 32}
+    with pytest.raises(lsvc.LambdaCodeBlobMissing) as exc:
+        lsvc.resolve_code_zip(handle, "my-fn")
+    assert exc.value.sha == "ab" * 32
+    assert "my-fn" in str(exc.value) and "ab" * 32 in str(exc.value)
+
+
+def test_missing_code_blob_is_resource_not_found_over_the_api(monkeypatch, tmp_path):
+    import base64 as _b64
+    from ministack.core.responses import AccountRegionScopedDict
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
+    code = _make_zip("def handler(e, c): return 1")
+    fname = f"gone-{_uuid_mod.uuid4().hex[:8]}"
+    status, _, _ = lsvc._create_function({
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": _b64.b64encode(code).decode()}})
+    assert status == 201
+    for blob in tmp_path.glob("*.zip"):
+        blob.unlink()
+
+    status, _, body = lsvc._update_config(fname, {"Layers": []})
+    assert status == 404
+    assert b"ResourceNotFoundException" in body or fname.encode() in body
+    assert fname.encode() in body
+    status, _, body = lsvc.serve_function_code(fname)
+    assert status == 404 and fname.encode() in body
+
+
+def test_blob_prune_cannot_race_function_creation(monkeypatch, tmp_path):
+    """A get_state() prune that lands between 'blob written' and 'record
+    inserted' must not delete the blob of the function being created."""
+    import base64 as _b64
+    import threading
+    from ministack.core.responses import AccountRegionScopedDict
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
+    code = _make_zip("def handler(e, c): return 1")
+    pruner = threading.Thread(target=lsvc.get_state)
+    real_store = lsvc._store_code_zip
+
+    def store_then_prune(value):
+        handle = real_store(value)
+        if isinstance(handle, dict):  # the blob is on disk, the record is not
+            pruner.start()
+            pruner.join(timeout=0.5)  # unfixed code finishes (and prunes) here
+        return handle
+
+    monkeypatch.setattr(lsvc, "_store_code_zip", store_then_prune)
+    fname = f"race-{_uuid_mod.uuid4().hex[:8]}"
+    status, _, _ = lsvc._create_function({
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": _b64.b64encode(code).decode()}})
+    assert status == 201
+    pruner.join(timeout=5)
+    assert not pruner.is_alive()
+    assert lsvc.resolve_code_zip(lsvc._functions[fname]["code_zip"], fname) == code
+
+
+def test_invoke_with_a_vanished_code_blob_names_the_function_and_sha(monkeypatch, tmp_path):
+    """An invoke whose blob is gone fails with an error naming function and sha."""
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    sha = "cd" * 32
+    func = {
+        "config": {"FunctionName": "vanished", "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:vanished",
+                   "Runtime": "python3.12", "Handler": "index.handler", "MemorySize": 128, "Timeout": 5,
+                   "Version": "$LATEST"},
+        "code_zip": {"code_blob_ref": sha},
+    }
+    result = lsvc._execute_function(func, {})
+    assert result["error"] is True
+    assert "vanished" in str(result["body"]) and sha in str(result["body"])
+
+
+def test_publish_version_records_the_live_blob_handle(monkeypatch, tmp_path):
+    import base64 as _b64
+    from ministack.core.responses import AccountRegionScopedDict
+    monkeypatch.setattr(lsvc, "CODE_BLOB_DIR", str(tmp_path))
+    monkeypatch.setattr(lsvc, "_functions", AccountRegionScopedDict())
+    code = _make_zip("def handler(e, c): return 1")
+    status, _, _ = lsvc._create_function({
+        "FunctionName": "pub-fn", "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": _b64.b64encode(code).decode()}})
+    assert status == 201
+    status, _, _ = lsvc._publish_version("pub-fn", {})
+    assert status == 201
+    handle = lsvc._functions["pub-fn"]["code_zip"]
+    assert lsvc._functions["pub-fn"]["versions"]["1"]["code_zip"] == handle
+    lsvc.get_state()  # the prune keeps a blob the version references
+    assert lsvc.resolve_code_zip(handle, "pub-fn") == code

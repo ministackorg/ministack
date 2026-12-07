@@ -573,6 +573,13 @@ def _sweep_extract_cache() -> None:
 CODE_BLOB_DIR = os.path.join(STATE_DIR, "lambda-blobs")
 _BLOB_REF_KEY = "code_blob_ref"
 
+# A blob sits on disk from ``_store_code_zip`` until the record that references
+# it is inserted. ``get_state()`` snapshots references and then prunes the
+# unreferenced files, so a prune landing in that window deleted the blob of a
+# function still being created. Writers hold this lock across "store blob +
+# publish record"; ``get_state()`` holds it across "snapshot + prune".
+_blob_registry_lock = threading.RLock()
+
 
 def _write_code_blob(code_zip: bytes) -> str:
     """Write ``code_zip`` to a content-addressed file. Returns the sha256
@@ -599,20 +606,60 @@ def _write_code_blob(code_zip: bytes) -> str:
     return sha
 
 
-def _read_code_blob(sha: str) -> bytes | None:
-    """Read a blob by sha256. Returns ``None`` and logs an error when the
-    file is missing or unreadable — restore should degrade the affected
-    function rather than abort the whole load."""
+class LambdaCodeBlobMissing(Exception):
+    """A function's content-addressed code blob is absent or unreadable.
+
+    Surfaces as a ResourceNotFoundException naming the function and sha instead
+    of a silent ``None`` that later fails as an opaque ``TypeError``/empty zip.
+    """
+
+    def __init__(self, sha: str, func_name: str | None = None, reason: str = "missing"):
+        self.sha = sha
+        self.func_name = func_name
+        who = f"function {func_name!r}" if func_name else "a function"
+        super().__init__(f"Lambda code blob {sha} for {who} is {reason} in {CODE_BLOB_DIR}")
+
+
+def _blob_missing_response(exc: LambdaCodeBlobMissing):
+    return error_response_json("ResourceNotFoundException", str(exc), 404)
+
+
+def _read_code_blob(sha: str, func_name: str | None = None) -> bytes:
+    """Read a blob by sha256. Raises ``LambdaCodeBlobMissing`` (naming the
+    function and sha) when the file is missing or unreadable."""
     path = os.path.join(CODE_BLOB_DIR, f"{sha}.zip")
     try:
         with open(path, "rb") as f:
             return f.read()
     except FileNotFoundError:
         logger.error("Lambda persistence: code blob %s missing at %s", sha, path)
-        return None
+        raise LambdaCodeBlobMissing(sha, func_name) from None
     except OSError as e:
         logger.error("Lambda persistence: failed to read code blob %s: %s", sha, e)
-        return None
+        raise LambdaCodeBlobMissing(sha, func_name, f"unreadable ({e})") from e
+
+
+def _store_code_zip(code):
+    """Spill function code to its content-addressed blob and return the
+    in-memory handle ``{"code_blob_ref": sha}``.
+
+    Function and version records keep only this handle, never the zip bytes: a 40 MB package held by N functions pins N x 40 MB of heap,
+    duplicating the S3 object it came from. ``None``/empty and values that are
+    already a handle pass through unchanged.
+    """
+    if isinstance(code, (bytes, bytearray)) and code:
+        return {_BLOB_REF_KEY: _write_code_blob(bytes(code))}
+    return code
+
+
+def resolve_code_zip(code, func_name: str | None = None) -> bytes | None:
+    """Return the zip bytes for a record's ``code_zip`` value: raw bytes pass
+    through, a blob handle is read from disk (``LambdaCodeBlobMissing`` when the
+    file is gone), ``None`` stays ``None``. The bytes are transient; callers
+    must not store them on a record or worker."""
+    if isinstance(code, dict) and _BLOB_REF_KEY in code:
+        return _read_code_blob(code[_BLOB_REF_KEY], func_name)
+    return code or None
 
 
 def _prune_orphan_code_blobs(referenced: set[str]) -> None:
@@ -642,9 +689,8 @@ def _externalize_code_zip(func: dict, referenced: set[str]) -> None:
     if not code:
         return
     if isinstance(code, bytes):
-        sha = _write_code_blob(code)
-        func["code_zip"] = {_BLOB_REF_KEY: sha}
-        referenced.add(sha)
+        func["code_zip"] = _store_code_zip(code)
+        referenced.add(func["code_zip"][_BLOB_REF_KEY])
     elif isinstance(code, dict) and _BLOB_REF_KEY in code:
         # Already a ref (e.g. ``get_state`` called twice without a restore
         # in between). Keep the file referenced.
@@ -654,20 +700,21 @@ def _externalize_code_zip(func: dict, referenced: set[str]) -> None:
     # without going through CreateFunction (no real code path does this).
 
 
-def _internalize_code_zip(func: dict, blobs: dict[str, bytes | None]) -> None:
-    """Replace a blob ref or legacy base64 string with bytes, in place. ``blobs``
-    holds what this restore has read, so records sharing a blob share its bytes."""
+def _internalize_code_zip(func: dict) -> None:
+    """Normalise a restored ``code_zip`` to a blob handle, in place. A handle
+    stays a handle (the bytes are read from disk when needed); a missing blob
+    degrades the function to no code, as before; legacy inline base64 is moved
+    into a blob."""
     code = func.get("code_zip")
     if not code:
         return
     if isinstance(code, dict) and _BLOB_REF_KEY in code:
-        sha = code[_BLOB_REF_KEY]
-        if sha not in blobs:
-            blobs[sha] = _read_code_blob(sha)
-        func["code_zip"] = blobs[sha]
+        if not os.path.exists(os.path.join(CODE_BLOB_DIR, f"{code[_BLOB_REF_KEY]}.zip")):
+            logger.error("Lambda persistence: code blob %s missing", code[_BLOB_REF_KEY])
+            func["code_zip"] = None
     elif isinstance(code, str):
         # Legacy persistence shape (inline base64).
-        func["code_zip"] = base64.b64decode(code)
+        func["code_zip"] = _store_code_zip(base64.b64decode(code))
 
 
 def get_state():
@@ -680,15 +727,16 @@ def get_state():
     state round-trips per (account, region, name)."""
     funcs = AccountRegionScopedDict()
     referenced: set[str] = set()
-    # Iterate _data directly to capture ALL accounts and regions, not just
-    # current request context.
-    for scoped_key, func in _functions._data.items():
-        f = copy.deepcopy(func)
-        _externalize_code_zip(f, referenced)
-        for ver in f.get("versions", {}).values():
-            _externalize_code_zip(ver, referenced)
-        funcs._data[scoped_key] = f
-    _prune_orphan_code_blobs(referenced)
+    with _blob_registry_lock:
+        # Iterate _data directly to capture ALL accounts and regions, not just
+        # current request context.
+        for scoped_key, func in list(_functions._data.items()):
+            f = copy.deepcopy(func)
+            _externalize_code_zip(f, referenced)
+            for ver in f.get("versions", {}).values():
+                _externalize_code_zip(ver, referenced)
+            funcs._data[scoped_key] = f
+        _prune_orphan_code_blobs(referenced)
     return {
         "functions": funcs,
         "layers": copy.deepcopy(_layers),
@@ -712,28 +760,27 @@ def load_persisted_state(data) -> None:
 
 def _restore_state(data):
     if data:
-        blobs: dict[str, bytes | None] = {}
         funcs = data.get("functions", {})
         if isinstance(funcs, AccountRegionScopedDict):
             for scoped_key, func in funcs._data.items():
-                _internalize_code_zip(func, blobs)
+                _internalize_code_zip(func)
                 for ver in func.get("versions", {}).values():
-                    _internalize_code_zip(ver, blobs)
+                    _internalize_code_zip(ver)
                 _functions._data[scoped_key] = func
         elif isinstance(funcs, AccountScopedDict):
             # Pre-region state. Code may be a content-addressed blob ref (#947)
             # or legacy inline base64 — _internalize_code_zip handles both.
             for (account_id, name), func in funcs._data.items():
-                _internalize_code_zip(func, blobs)
+                _internalize_code_zip(func)
                 for ver in func.get("versions", {}).values():
-                    _internalize_code_zip(ver, blobs)
+                    _internalize_code_zip(ver)
                 region = _region_from_function_record(func)
                 _functions._data[(account_id, region, name)] = func
         else:
             for name, func in funcs.items():
-                _internalize_code_zip(func, blobs)
+                _internalize_code_zip(func)
                 for ver in func.get("versions", {}).values():
-                    _internalize_code_zip(ver, blobs)
+                    _internalize_code_zip(ver)
                 region = _region_from_function_record(func)
                 _functions._data[(get_account_id(), region, name)] = func
         _layers.update(data.get("layers", {}))
@@ -2561,27 +2608,28 @@ def _create_function(data: dict):
         if code_data.get("S3ObjectVersion"):
             _s3_object_ref["S3ObjectVersion"] = code_data["S3ObjectVersion"]
 
-    _functions[name] = {
-        "config": config,
-        "code_zip": code_zip,
-        "s3_object_storage_mode": code_data.get("S3ObjectStorageMode"),
-        "source_kms_key_arn": code_data.get("SourceKMSKeyArn"),
-        "s3_object_ref": _s3_object_ref,
-        # Whether the caller explicitly chose an architecture, as distinct from
-        # the stored x86_64 default. The wire shape is identical either way;
-        # only the Docker executor reads this, to pin the container platform
-        # for functions that actually declared one.
-        "architectures_declared": "Architectures" in data,
-        "versions": {},
-        "next_version": 1,
-        "tags": data.get("Tags", {}),
-        "policy": {"Version": "2012-10-17", "Id": "default", "Statement": []},
-        "event_invoke_config": None,
-        "event_invoke_configs": {},
-        "aliases": {},
-        "concurrency": None,
-        "provisioned_concurrency": {},
-    }
+    with _blob_registry_lock:
+        _functions[name] = {
+            "config": config,
+            "code_zip": _store_code_zip(code_zip),
+            "s3_object_storage_mode": code_data.get("S3ObjectStorageMode"),
+            "source_kms_key_arn": code_data.get("SourceKMSKeyArn"),
+            "s3_object_ref": _s3_object_ref,
+            # Whether the caller explicitly chose an architecture, as distinct from
+            # the stored x86_64 default. The wire shape is identical either way;
+            # only the Docker executor reads this, to pin the container platform
+            # for functions that actually declared one.
+            "architectures_declared": "Architectures" in data,
+            "versions": {},
+            "next_version": 1,
+            "tags": data.get("Tags", {}),
+            "policy": {"Version": "2012-10-17", "Id": "default", "Statement": []},
+            "event_invoke_config": None,
+            "event_invoke_configs": {},
+            "aliases": {},
+            "concurrency": None,
+            "provisioned_concurrency": {},
+        }
 
     # Publishing leaves $LATEST unpublished; the response carries the published number.
     response = config
@@ -2592,7 +2640,7 @@ def _create_function(data: dict):
         ver_config["Version"] = str(ver_num)
         ver_record = {
             "config": ver_config,
-            "code_zip": code_zip,
+            "code_zip": _functions[name]["code_zip"],
         }
         _functions[name]["versions"][str(ver_num)] = ver_record
         if _stamp_snapstart_published_version(ver_config):
@@ -2740,7 +2788,10 @@ def serve_function_code(func_name: str, account_id: str | None = None, region: s
         func = _functions.get(func_name)
     if not func:
         return 404, {"Content-Type": "text/plain"}, b"Function not found"
-    zip_bytes = func.get("code_zip") or b""
+    try:
+        zip_bytes = resolve_code_zip(func.get("code_zip"), func_name) or b""
+    except LambdaCodeBlobMissing as exc:
+        return 404, {"Content-Type": "text/plain"}, str(exc).encode()
     return 200, {"Content-Type": "application/zip"}, zip_bytes
 
 
@@ -2755,9 +2806,8 @@ def _get_account_settings():
     total_code_size = 0
     for _name in _functions.keys():
         fn = _functions[_name]
-        cz = fn.get("code_zip")
-        if cz:
-            total_code_size += len(cz)
+        if fn.get("code_zip"):
+            total_code_size += int(fn["config"].get("CodeSize") or 0)
     reserved_sum = 0
     for _name in _functions.keys():
         c = _functions[_name].get("concurrency")
@@ -3032,7 +3082,8 @@ def _update_code(name: str, data: dict):
     if err is not None:
         return err
     if code_zip:
-        func["code_zip"] = code_zip
+        with _blob_registry_lock:
+            func["code_zip"] = _store_code_zip(code_zip)
         func["config"]["CodeSize"] = len(code_zip)
         func["config"]["CodeSha256"] = base64.b64encode(
             hashlib.sha256(code_zip).digest(),
@@ -3104,7 +3155,11 @@ def _update_config(name: str, data: dict):
         layers_cfg, err = _normalize_layer_attachments(data.get("Layers"))
         if err:
             return err
-        err = _validate_total_unzipped_size(_functions[name].get("code_zip"), layers_cfg)
+        try:
+            current_zip = resolve_code_zip(_functions[name].get("code_zip"), name)
+        except LambdaCodeBlobMissing as exc:
+            return _blob_missing_response(exc)
+        err = _validate_total_unzipped_size(current_zip, layers_cfg)
         if err:
             return err
         data = dict(data)
@@ -4917,7 +4972,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     if package_type == "Zip":
         if not code_zip:
             raise ValueError("Zip PackageType requires code_zip bytes")
-        code_dir = _docker_extracted_dir(code_zip, "code")
+        code_dir = _docker_extracted_dir(resolve_code_zip(code_zip, config.get("FunctionName")), "code")
         for layer_ref in layers_list:
             layer_zip = _resolve_layer_zip(layer_ref)
             if not layer_zip:
@@ -5990,7 +6045,7 @@ def _execute_function_provided(func: dict, event: dict, request_id: str) -> dict
     try:
         import http.server
         import socketserver
-        code_dir = _provided_runtime_code_dir(code_zip)
+        code_dir = _provided_runtime_code_dir(resolve_code_zip(code_zip, config.get("FunctionName")))
         bootstrap_path = os.path.join(code_dir, "bootstrap")
         if not os.path.exists(bootstrap_path):
             return {"body": {"errorMessage": MISSING_BOOTSTRAP_MESSAGE, "errorType": "Runtime.InvalidEntrypoint"},
@@ -6176,7 +6231,7 @@ def _execute_function_local(func: dict, event: dict, request_id: str) -> dict:
         with tempfile.TemporaryDirectory() as tmpdir:
             zip_path = os.path.join(tmpdir, "code.zip")
             with open(zip_path, "wb") as f:
-                f.write(code_zip)
+                f.write(resolve_code_zip(code_zip, config.get("FunctionName")))
             code_dir = os.path.join(tmpdir, "code")
             os.makedirs(code_dir)
             with zipfile.ZipFile(zip_path) as zf:
@@ -6410,12 +6465,15 @@ def _publish_version(name: str, data: dict):
     if data.get("Description"):
         ver_config["Description"] = data["Description"]
 
-    ver_record = {
-        "config": ver_config,
-        "code_zip": func.get("code_zip"),
-        "function_revision": func["config"].get("RevisionId"),
-    }
-    func["versions"][str(ver_num)] = ver_record
+    # A concurrent UpdateFunctionCode + get_state() prune must not delete the blob
+    # between reading the handle and recording the version that references it.
+    with _blob_registry_lock:
+        ver_record = {
+            "config": ver_config,
+            "code_zip": func.get("code_zip"),
+            "function_revision": func["config"].get("RevisionId"),
+        }
+        func["versions"][str(ver_num)] = ver_record
     if _stamp_snapstart_published_version(ver_config):
         _snapstart_provision_version_async(name, ver_record)
     return json_response(_fn_config_out(ver_config), 201)

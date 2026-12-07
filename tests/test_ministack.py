@@ -425,11 +425,14 @@ def test_ministack_persist_s3_logging_accelerate_request_payment_roundtrip():
     _s3._bucket_accelerate_config.pop("persist-log-bkt")
     _s3._bucket_request_payment_config.pop("persist-log-bkt")
 
-def test_ministack_persist_lambda_roundtrip():
+def test_ministack_persist_lambda_roundtrip(tmp_path, monkeypatch):
     import hashlib
     import os
 
     from ministack.services import lambda_svc as _lam
+    # get_state() prunes every blob it does not reference; never let it touch the
+    # blob directory of a MiniStack process sharing this STATE_DIR.
+    monkeypatch.setattr(_lam, "CODE_BLOB_DIR", str(tmp_path / "lambda-blobs"))
     code = b"fake-zip-bytes"
     sha = hashlib.sha256(code).hexdigest()
     _lam._functions["persist-fn"] = {
@@ -447,8 +450,10 @@ def test_ministack_persist_lambda_roundtrip():
         _lam._functions.pop("persist-fn")
         _lam.load_persisted_state(state)
         assert "persist-fn" in _lam._functions
-        # code_zip is restored back to bytes.
-        assert _lam._functions["persist-fn"]["code_zip"] == code
+        # code_zip is restored as the blob handle (bytes stay on disk);
+        # resolving it yields the original bytes.
+        assert _lam._functions["persist-fn"]["code_zip"] == {"code_blob_ref": sha}
+        assert _lam.resolve_code_zip(_lam._functions["persist-fn"]["code_zip"]) == code
     finally:
         _lam._functions.pop("persist-fn", None)
         # Clean up the blob file written as a side effect of get_state.
