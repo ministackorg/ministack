@@ -1856,6 +1856,8 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
     )
     if cdef.get("entryPoint"):
         kwargs["entrypoint"] = cdef["entryPoint"]
+    if cdef.get("user"):
+        kwargs["user"] = cdef["user"]
     if binds:
         kwargs["volumes"] = binds
     if cap_add:

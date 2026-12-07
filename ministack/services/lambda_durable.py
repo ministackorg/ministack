@@ -182,6 +182,14 @@ def _restore_state(data):
             tok_a = _request_account_id.set(account_id)
             tok_r = _request_region.set(region)
             try:
+                if _next_expiry(rec) is None and not any(
+                    op.get("Type") == "CALLBACK" and op.get("Status") == "STARTED"
+                    for op in rec.get("Operations", [])
+                ):
+                    # Nothing to wait for and no callback outstanding: an
+                    # invocation was in flight when the process stopped.
+                    # Lambda retries an interrupted invocation, so replay it.
+                    rec["InvocationRetryAt"] = _now()
                 schedule_resume(arn, account_id, region)
             except Exception:
                 import logging
@@ -513,6 +521,34 @@ def _time_out_execution(rec: dict) -> None:
     })
 
 
+# Lambda retries a failed invocation (crash, out of memory, timeout) with
+# exponential backoff until the execution timeout, and the SDK replays from the
+# last checkpoint. _resume_execution already ends the run at _TimeoutDeadline.
+#   https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html
+_INVOCATION_RETRY_BASE_SECONDS = 1.0
+_INVOCATION_RETRY_MAX_SECONDS = 60.0
+
+
+def schedule_invocation_retry(arn: str) -> None:
+    """Queue a replay after a failed invocation, with exponential backoff."""
+    rec = _executions.get(arn)
+    if not rec or rec.get("Status") != "RUNNING":
+        return
+    now = _now()
+    attempt = rec.get("InvocationAttempts", 0)
+    rec["InvocationAttempts"] = attempt + 1
+    rec["InvocationRetryAt"] = now + min(
+        _INVOCATION_RETRY_BASE_SECONDS * (2 ** attempt), _INVOCATION_RETRY_MAX_SECONDS)
+    schedule_resume(arn)
+
+
+def note_invocation_succeeded(arn: str) -> None:
+    """Reset the invocation retry backoff after an invocation that ran."""
+    rec = _executions.get(arn)
+    if rec:
+        rec.pop("InvocationAttempts", None)
+
+
 # ---------------------------------------------------------------------------
 # Handlers — wired in from lambda_svc.handle_request based on path matching.
 # ---------------------------------------------------------------------------
@@ -708,18 +744,27 @@ def _apply_update(rec: dict, upd: dict) -> None:
         existing["Status"] = "CANCELLED"
         existing["EndTimestamp"] = now
     elif action == "RETRY":
-        existing["Status"] = "STARTED"
+        # Per API_Operation / API_StepDetails: a retried step is PENDING
+        # until NextAttemptTimestamp, then READY (set by _resume_execution).
+        existing["Status"] = "PENDING"
 
     # Attach type-specific details onto the Operation.
     if op_type == "STEP":
         details = existing.setdefault("StepDetails", {})
-        if payload is not None and action == "SUCCEED":
+        # A RETRY carries the state for the next attempt (waitForCondition
+        # passes its check state this way), so keep it like a result.
+        if payload is not None and action in ("SUCCEED", "RETRY"):
             details["Result"] = payload
         if err is not None:
             details["Error"] = err
-        if upd.get("StepOptions", {}).get("NextAttemptDelaySeconds") is not None:
-            details["NextAttemptTimestamp"] = now + upd["StepOptions"]["NextAttemptDelaySeconds"]
-        details["Attempt"] = details.get("Attempt", 0) + (1 if action in ("SUCCEED", "FAIL") else 0)
+        if action == "RETRY":
+            details["NextAttemptTimestamp"] = now + (
+                (upd.get("StepOptions") or {}).get("NextAttemptDelaySeconds") or 0)
+        else:
+            # NextAttemptTimestamp is only populated while the step is pending.
+            details.pop("NextAttemptTimestamp", None)
+        details["Attempt"] = details.get("Attempt", 0) + (
+            1 if action in ("SUCCEED", "FAIL", "RETRY") else 0)
     elif op_type == "WAIT":
         details = existing.setdefault("WaitDetails", {})
         wait_secs = upd.get("WaitOptions", {}).get("WaitSeconds")
@@ -1257,9 +1302,9 @@ def _next_expiry(rec: dict) -> float | None:
     BOTH their HeartbeatDeadline (resets on incoming heartbeats) and their
     overall TimeoutDeadline; whichever fires first cancels the callback as
     `Callback.Timeout` per AWS docs."""
-    soonest = None
+    soonest = rec.get("InvocationRetryAt")
     for op in rec.get("Operations", []):
-        if op.get("Status") != "STARTED":
+        if op.get("Status") != ("PENDING" if op.get("Type") == "STEP" else "STARTED"):
             continue
         if op.get("Type") == "WAIT":
             ts = (op.get("WaitDetails") or {}).get("ScheduledEndTimestamp")
@@ -1275,8 +1320,9 @@ def _next_expiry(rec: dict) -> float | None:
                 if soonest is None or ts < soonest:
                     soonest = ts
         elif op.get("Type") == "STEP":
-            # SDK's RETRY checkpoint records NextAttemptTimestamp = now+delay
-            # and returns PENDING expecting a re-invoke once the delay elapses.
+            # SDK's RETRY checkpoint leaves the step PENDING with
+            # NextAttemptTimestamp = now+delay and returns PENDING expecting a
+            # re-invoke once the delay elapses.
             # See aws_durable_execution_sdk_python/operation/step.py:336 (the
             # create_step_retry path) — without scanning STEP ops here, retries
             # would never fire and the execution would hang at STARTED.
@@ -1400,7 +1446,19 @@ def _resume_execution(arn: str, account_id: str = "000000000000",
         and not (op.get("CallbackDetails") or {}).get("_replayed")
         for op in rec.get("Operations", [])
     )
+    retry_at = rec.get("InvocationRetryAt")
+    if retry_at is not None and retry_at <= now:
+        rec.pop("InvocationRetryAt", None)
+        anything_elapsed = True
     for op in rec.get("Operations", []):
+        if op.get("Type") == "STEP" and op.get("Status") == "PENDING":
+            # STEP RETRY: once the recorded delay elapses the step is READY
+            # and the SDK re-executes its body on the next invocation.
+            ts = (op.get("StepDetails") or {}).get("NextAttemptTimestamp")
+            if ts is not None and ts <= now:
+                op["Status"] = "READY"
+                anything_elapsed = True
+            continue
         if op.get("Status") != "STARTED":
             continue
         if op.get("Type") == "WAIT":
@@ -1412,16 +1470,6 @@ def _resume_execution(arn: str, account_id: str = "000000000000",
                 _emit_history_event(rec, "WaitSucceeded", "WaitSucceededDetails", {
                     "Duration": (op.get("WaitDetails") or {}).get("Duration", 0),
                 }, event_id=op.get("Id"), name=op.get("Name"))
-        elif op.get("Type") == "STEP":
-            # STEP RETRY: the SDK will re-execute the step body on replay; we
-            # just need to wake the function once the recorded delay elapses.
-            # The STEP stays Status=STARTED across attempts (the SDK uses
-            # StepDetails.Attempt for counting), so this branch only marks
-            # "something elapsed" so _resume_execution invokes rather than
-            # taking the stale-entry no-op path.
-            ts = (op.get("StepDetails") or {}).get("NextAttemptTimestamp")
-            if ts is not None and ts <= now:
-                anything_elapsed = True
         elif op.get("Type") == "CALLBACK":
             details = op.get("CallbackDetails") or {}
             t_overall = details.get("TimeoutDeadline")
@@ -1479,7 +1527,8 @@ def _resume_execution(arn: str, account_id: str = "000000000000",
             event = json.loads(rec.get("InputPayload") or "{}")
         except (TypeError, ValueError):
             event = {}
-        lambda_svc.invoke_durable_resume(function_name, arn, event)
+        lambda_svc.invoke_durable_resume(function_name, arn, event,
+                                         version=rec.get("Version"))
     except Exception:
         import logging
         logging.getLogger(__name__).exception("Resume invocation for %s failed", arn)
