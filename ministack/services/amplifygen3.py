@@ -20,8 +20,14 @@ import uuid
 import zipfile
 from urllib.parse import quote, unquote
 
-from ministack.core.responses import (AccountRegionScopedDict, AccountScopedDict, get_account_id, get_region,
-                                      set_request_account_id, set_request_region)
+from ministack.core.responses import (
+    AccountRegionScopedDict,
+    AccountScopedDict,
+    get_account_id,
+    get_region,
+    set_request_account_id,
+    set_request_region,
+)
 
 _apps = AccountRegionScopedDict()          # app name -> record (holds environments)
 _uploads = AccountRegionScopedDict()       # source upload id -> record
@@ -611,7 +617,9 @@ def _new_branch(app, env, name, now):
 def _new_api_key(branch):
     key_id = "k-" + secrets.token_hex(16)
     now = int(time.time())
-    b64 = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    def b64(raw):
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
     header = b64(json.dumps({"typ": "JWT", "alg": "HS256", "kid": "amplifygen3-apikey-hmac-v1"}, separators=(",", ":")).encode())
     claims = {"jti": key_id, "https://amplifygen3.aws/claims/apikey_type": "publishable",
               "https://amplifygen3.aws/claims/backend_id": branch["backend_id"],
