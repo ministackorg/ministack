@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Lambda — web functions** — `CreateWebFunction`, revisions, endpoints, tags, resource policies and `GetWebAccountSettings` on the 2025-03-07 API. An endpoint's domain (`<id>.x3y.lambda-web.<region>.on.aws`, or `/_aws/lambda-web/<domain>/` on the gateway) runs the revision's HTTP server from its S3 zip on `AWS_LAMBDA_HTTP_ENDPOINT` and serves real traffic: weighted revision routing, `LatestRevision` auto deploy, `IamAuth` 403 for unsigned requests, 504 `Runtime.RequestTimeout` past `timeoutSeconds`, 503 `Runtime.OriginRequestError` when the app dies, 503 `Platform.EndpointDisabled` at `rateLimit` 0, and app output in `/aws/lambda/web/<function>`. Reported by @ry-allan.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added

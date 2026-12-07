@@ -700,11 +700,18 @@ def get_state():
         # violating at-least-once delivery semantics.
         "kinesis_positions": copy.deepcopy(_kinesis_positions),
         "dynamodb_stream_positions": copy.deepcopy(_dynamodb_stream_positions),
+        "web": _lambda_web().get_state(),
     }
+
+
+def _lambda_web():
+    from ministack.services import lambda_web
+    return lambda_web
 
 
 def load_persisted_state(data) -> None:
     _restore_state(data)
+    _lambda_web().load_persisted_state((data or {}).get("web"))
     if _esms.has_any():
         _ensure_poller()
     _resume_pending_snapstart_versions()
@@ -2186,6 +2193,9 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
     """Route Lambda REST API requests."""
 
     path = unquote(path)
+    lambda_web = _lambda_web()
+    if lambda_web.handles(path):
+        return lambda_web.handle_request(method, path, body, query_params) or lambda_web.unknown(method, path)
     parts = path.rstrip("/").split("/")
     _request_access_key.set(extract_access_key_id(headers, query_params))
 
@@ -9268,6 +9278,7 @@ def reset():
     # A binfmt/qemu handler installed since takes effect from here.
     _unrunnable_docker_platforms.clear()
     lambda_runtime.reset()
+    _lambda_web().reset()
     with _provided_code_lock:
         _provided_code_dirs.clear()
     shutil.rmtree(_PROVIDED_CODE_CACHE, ignore_errors=True)
