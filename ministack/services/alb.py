@@ -1939,6 +1939,14 @@ def find_lb_for_host(host):
             return lb
         if hostname == f"{lb['LoadBalancerName'].lower()}.alb.localhost":
             return lb
+    if hostname.endswith(".on.aws"):
+        # An ECS gateway serviceUrl or Express endpoint: the load balancer holding its host-header rule.
+        for rule in _rules.values():
+            if any(c.get("Field") == "host-header" and hostname in [v.lower() for v in c.get("Values", [])]
+                   for c in rule.get("Conditions", [])):
+                listener = _listeners.get(rule.get("ListenerArn"))
+                if listener and listener["LoadBalancerArn"] in _lbs:
+                    return _lbs[listener["LoadBalancerArn"]]
     return _find_lb_for_alias_record(hostname)
 
 

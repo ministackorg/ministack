@@ -7,6 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **ECS — gateways** — `CreateGateway`, `DescribeGateway`, `UpdateGateway`, `DeleteGateway`, `ListGateways`, `DescribeGatewayResources`, `AssociateGatewayWithCluster`, `DisassociateGatewayFromCluster`, `ListGatewayClusterAssociations`, `ListGatewayRoutes` and `DescribeGatewayRoute`. A service created or updated with `gatewayConnectors` on a cluster with a gateway gets a route whose `serviceUrl` answers through the gateway's load balancer, built in the ELBv2 emulator: a host-header rule forwards to the service's tasks, and any other host gets 404 "Not Found". Only HTTPS on port 443 is accepted, `deletionProtection` defaults to true, and a gateway with cluster associations is not deleted.
+- **ECS — Express gateway services** — `CreateExpressGatewayService`, `DescribeExpressGatewayService`, `UpdateExpressGatewayService` and `DeleteExpressGatewayService` run an ECS service from one container image, and its endpoint answers through its own load balancer. An update registers a new task definition revision.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added

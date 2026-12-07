@@ -3,7 +3,7 @@
 """
 ECS (Elastic Container Service) Emulator.
 REST JSON API — X-Amz-Target header routing with path-based fallback.
-Supports 47 operations:
+Supports 62 operations:
   Clusters:     CreateCluster, DeleteCluster, DescribeClusters, ListClusters,
                 UpdateCluster, UpdateClusterSettings, PutClusterCapacityProviders
   Task Defs:    RegisterTaskDefinition, DeregisterTaskDefinition, DescribeTaskDefinition,
@@ -21,6 +21,12 @@ Supports 47 operations:
   Deployments:  DescribeServiceDeployments, ListServiceDeployments, DescribeServiceRevisions
   Agent:        SubmitTaskStateChange, SubmitContainerStateChange,
                 SubmitAttachmentStateChanges, DiscoverPollEndpoint
+  Gateways:     CreateGateway, DescribeGateway, UpdateGateway, DeleteGateway, ListGateways,
+                DescribeGatewayResources, AssociateGatewayWithCluster,
+                DisassociateGatewayFromCluster, ListGatewayClusterAssociations,
+                ListGatewayRoutes, DescribeGatewayRoute (ecs_gateway.py)
+  Express:      CreateExpressGatewayService, DescribeExpressGatewayService,
+                UpdateExpressGatewayService, DeleteExpressGatewayService
 
 Container execution: if Docker socket is available, RunTask actually runs containers.
 """
@@ -49,7 +55,7 @@ from ministack.core.responses import (
     now_iso,
     request_scope,
 )
-from ministack.services import ecr, ecs_metadata, secretsmanager
+from ministack.services import ecr, ecs_gateway, ecs_metadata, secretsmanager
 
 logger = logging.getLogger("ecs")
 
@@ -169,6 +175,7 @@ def get_state():
         "account_settings": copy.deepcopy(_account_settings),
         "capacity_providers": copy.deepcopy(_capacity_providers),
         "attributes": copy.deepcopy(_attributes),
+        "gateway": ecs_gateway.get_state(),
     }
     # Save tasks but strip Docker container IDs.
     # Iterate _data directly to capture ALL accounts and regions.
@@ -252,6 +259,7 @@ def _restore_state(data):
     _account_settings.update(data.get("account_settings", {}))
     _capacity_providers.update(data.get("capacity_providers", {}))
     _attributes.update(data.get("attributes", {}))
+    ecs_gateway.load_persisted_state(data.get("gateway"))
     tasks_data = data.get("tasks", {})
     if isinstance(tasks_data, AccountRegionScopedDict):
         for scoped_key, task in tasks_data._data.items():
@@ -882,7 +890,7 @@ def _sync_service_targets(cluster_name, svc):
     under resource_lock. There is no Docker call or re-entrant dispatch inside the
     lock, per the rule in ministack.core.concurrency.
     """
-    lbs = svc.get("loadBalancers") or []
+    lbs = (svc.get("loadBalancers") or []) + (svc.get("_gateway_lbs") or [])
     if not lbs:
         return
     try:
@@ -1421,6 +1429,11 @@ def _create_service(data):
             f"Unable to find task definition: {td_ref}", 400)
     td_arn = _task_defs[td_key]["taskDefinitionArn"] if td_key in _task_defs else td_ref
 
+    err = ecs_gateway.validate_connectors(_clusters[cluster_name]["clusterArn"], _task_defs.get(td_key),
+                                          data.get("gatewayConnectors"))
+    if err:
+        return err
+
     desired = data.get("desiredCount", 1)
     arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:service/{cluster_name}/{name}"
     now = _iso()
@@ -1475,8 +1488,12 @@ def _create_service(data):
     for field in _DEPLOYMENT_CONFIG_FIELDS:
         if data.get(field) is not None:
             svc[f"_{field}"] = data[field]
+    if data.get("gatewayConnectors"):
+        svc["_gateway_connectors"] = data["gatewayConnectors"]
     _services[svc_key] = svc
     _sync_service_deployments(svc)
+    if data.get("gatewayConnectors"):
+        ecs_gateway.sync_service_routes(cluster_name, svc)
 
     if svc["tags"]:
         _tags[arn] = list(svc["tags"])
@@ -1532,6 +1549,8 @@ def _delete_service(data):
     # Re-creating with the same name is allowed because _create_service only
     # conflicts on status=ACTIVE.
     svc["status"] = "INACTIVE"
+    if svc.get("_gateway_connectors"):
+        ecs_gateway.sync_service_routes(cluster_name, svc)
 
     # A deleted service leaves nothing registered behind it.
     _sync_service_targets(cluster_name, svc)
@@ -1598,6 +1617,12 @@ def _update_service(data):
                 f"Unable to find task definition: {new_td}", 400)
         td_arn = _task_defs[td_key]["taskDefinitionArn"] if td_key in _task_defs else new_td
 
+    if data.get("gatewayConnectors"):
+        err = ecs_gateway.validate_connectors(
+            svc["clusterArn"], _task_defs.get(_resolve_td_key(td_arn) or ""), data["gatewayConnectors"])
+        if err:
+            return err
+
     is_rolling = (svc.get("deploymentController") or {}).get("type", "ECS") == "ECS"
     config_changed = False
     for field in _DEPLOYMENT_CONFIG_FIELDS:
@@ -1663,6 +1688,10 @@ def _update_service(data):
             "createdAt": _iso(),
             "message": f"(service {svc['serviceName']}) has begun draining connections on 1 tasks.",
         })
+
+    if "gatewayConnectors" in data:
+        svc["_gateway_connectors"] = data["gatewayConnectors"] or []
+        ecs_gateway.sync_service_routes(cluster_name, svc)
 
     _reconcile_service_tasks(cluster_name, svc_key)
     return json_response({"service": _sanitize(svc)})
@@ -3863,6 +3892,7 @@ _ACTION_MAP = {
     "DescribeContainerInstances": _describe_container_instances,
     "UpdateTaskProtection": _update_task_protection,
     "GetTaskProtection": _get_task_protection,
+    **ecs_gateway.ACTIONS,
 }
 
 
@@ -3899,4 +3929,5 @@ def reset():
     _account_settings.clear()
     _capacity_providers.clear()
     _attributes.clear()
+    ecs_gateway.reset()
     ecs_metadata.reset()

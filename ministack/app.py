@@ -2258,6 +2258,7 @@ def _is_potential_alb_request(host: str, path: str) -> bool:
         path.startswith(_ALB_PATH_PREFIX)
         or hostname.endswith(".elb.amazonaws.com")
         or hostname.endswith(".alb.localhost")
+        or (hostname.endswith(".on.aws") and ".ecs." in hostname)
     )
 
 
