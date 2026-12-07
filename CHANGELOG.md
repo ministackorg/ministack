@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **EventBridge Schemas** — registries, schemas, schema versions and tags (`schemas` REST-JSON API). `JSONSchemaDraft4` and `OpenApi3` content is validated on create and update, every content change adds a version, `DescribeSchema` serves any version, and the read-only `aws.events` registry is listed under `Scope=AWS`. Reported by @kharabasz.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added
