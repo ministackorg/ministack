@@ -1615,3 +1615,124 @@ def test_missing_repository_and_policy_errors_name_the_registry(ecr):
 def test_batch_get_image_refuses_malformed_requests(body, code, message):
     status, answer = _ptc_call("BatchGetImage", body)
     assert (status, answer["__type"], answer.get("message") or answer.get("Message")) == (400, code, message)
+
+
+# ──────────────────── Layer bytes live on disk, not in the dict ────────────────────
+
+
+@pytest.fixture
+def ecr_blob_store(monkeypatch, tmp_path):
+    from ministack.core.responses import AccountRegionScopedDict
+    monkeypatch.setattr(ecr_svc, "LAYER_BLOB_DIR", str(tmp_path / "ecr-blobs"))
+    monkeypatch.setattr(ecr_svc, "_layer_blobs", AccountRegionScopedDict())
+    monkeypatch.setattr(ecr_svc, "_uploads", AccountRegionScopedDict())
+    monkeypatch.setattr(ecr_svc, "_ensure_repo_exists", lambda name: None)
+    return tmp_path / "ecr-blobs"
+
+
+def test_v2_pushed_layer_is_a_disk_handle_and_round_trips(ecr_blob_store):
+    layer = os.urandom(4096)
+    digest = "sha256:" + hashlib.sha256(layer).hexdigest()
+    ecr_svc._uploads.setdefault("app", {})["u1"] = bytearray(layer[:1000])
+    status, _, _ = ecr_svc._v2_patch_blob_upload("app", "u1", layer[1000:2000])
+    assert status == 202
+    status, _, _ = ecr_svc._v2_complete_blob_upload("app", "u1", {"digest": [digest]}, layer[2000:])
+    assert status == 201
+
+    stored = ecr_svc._layer_blobs["app"][digest]
+    assert stored == {"ecr_blob_ref": digest}  # a handle, not the bytes
+    assert (ecr_blob_store / digest.replace(":", "-")).read_bytes() == layer
+    status, headers, body = ecr_svc._v2_get_blob("app", digest)
+    assert (status, body) == (200, layer)
+    status, headers, _ = ecr_svc._v2_head_blob("app", digest)
+    assert status == 200 and headers["Content-Length"] == str(len(layer))
+
+
+def test_v2_single_shot_push_and_raw_bytes_legacy_value(ecr_blob_store):
+    layer = b"single-shot-layer"
+    digest = "sha256:" + hashlib.sha256(layer).hexdigest()
+    status, _, _ = ecr_svc._v2_start_blob_upload("app", {"digest": [digest]}, layer)
+    assert status == 201
+    assert ecr_svc._v2_get_blob("app", digest)[2] == layer
+    # Older persisted state and in-process fixtures hold raw bytes; still served.
+    ecr_svc._layer_blobs["app"]["sha256:legacy"] = b"legacy"
+    assert ecr_svc._v2_get_blob("app", "sha256:legacy")[2] == b"legacy"
+
+
+def test_v2_missing_layer_file_is_a_loud_404_naming_the_digest(ecr_blob_store):
+    layer = b"soon-gone"
+    digest = "sha256:" + hashlib.sha256(layer).hexdigest()
+    ecr_svc._v2_start_blob_upload("app", {"digest": [digest]}, layer)
+    (ecr_blob_store / digest.replace(":", "-")).unlink()
+    for call in (ecr_svc._v2_get_blob, ecr_svc._v2_head_blob):
+        status, _, body = call("app", digest)
+        assert status == 404
+        assert b"BLOB_UNKNOWN" in body and digest.encode() in body and b"missing" in body
+
+
+def test_v2_delete_keeps_a_layer_file_another_repo_still_references(ecr_blob_store):
+    layer = b"shared-layer"
+    digest = "sha256:" + hashlib.sha256(layer).hexdigest()
+    ecr_svc._v2_start_blob_upload("src", {"digest": [digest]}, layer)
+    status, _, _ = ecr_svc._v2_start_blob_upload("dst", {"mount": [digest], "from": ["src"]}, b"")
+    assert status == 201
+    path = ecr_blob_store / digest.replace(":", "-")
+    assert ecr_svc._v2_delete_blob("src", digest)[0] == 202
+    assert path.exists() and ecr_svc._v2_get_blob("dst", digest)[2] == layer
+    assert ecr_svc._v2_delete_blob("dst", digest)[0] == 202
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("digest", ["sha256:../../etc/passwd", "sha256:" + "A" * 64, "sha256:abc", "../x", ""])
+def test_layer_path_rejects_anything_but_a_sha256_digest(digest):
+    with pytest.raises(ValueError):
+        ecr_svc._layer_path(digest)
+
+
+def test_ecr_held_image_archive_resolves_on_disk_blob_handles(ecr_blob_store):
+    """layers and config pushed over the v2 API are stored as disk handles; the
+    `docker load` archive must be assembled from their bytes, not report the image as not held."""
+    import gzip
+    import io
+    import json as _json
+    import tarfile
+
+    from ministack.core.responses import AccountRegionScopedDict, request_scope
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    layer = b"pushed-layer-bytes"
+    gz_layer = gzip.compress(layer)
+    config = b'{"rootfs": {"type": "layers"}}'
+    manifest = _json.dumps({
+        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"digest": digest(config)},
+        "layers": [{"digest": digest(gz_layer), "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip"}],
+    }).encode()
+    uri = "111122223333.dkr.ecr.us-east-2.amazonaws.com/pushed:v1"
+    with request_scope("111122223333", "us-east-2"):
+        ecr_svc._repositories["pushed"] = {"repositoryName": "pushed"}
+        for blob in (config, gz_layer):
+            assert ecr_svc._v2_start_blob_upload("pushed", {"digest": [digest(blob)]}, blob)[0] == 201
+        assert ecr_svc._layer_blobs["pushed"][digest(config)] == {"ecr_blob_ref": digest(config)}
+        assert ecr_svc._layer_blobs["pushed"][digest(gz_layer)] == {"ecr_blob_ref": digest(gz_layer)}
+        ecr_svc._manifest_blobs["pushed"] = {digest(manifest): manifest}
+        ecr_svc._images["pushed"] = [{"imageDigest": digest(manifest), "imageTags": ["v1"],
+                                      "imageManifestMediaType": "application/vnd.oci.image.manifest.v1+json"}]
+    try:
+        archive = ecr_svc.held_image_archive(uri, "amd64")
+        assert archive is not None
+        data, config_digest = archive
+        assert config_digest == digest(config)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            listing = _json.loads(tar.extractfile("manifest.json").read())[0]
+            assert tar.extractfile(listing["Config"]).read() == config
+            assert tar.extractfile(listing["Layers"][0]).read() == layer
+        # A handle whose file is gone is not held: None, not an exception.
+        os.remove(ecr_blob_store / digest(gz_layer).replace(":", "-"))
+        assert ecr_svc.held_image_archive(uri, "amd64") is None
+    finally:
+        with request_scope("111122223333", "us-east-2"):
+            for store in (ecr_svc._repositories, ecr_svc._manifest_blobs, ecr_svc._images):
+                store.pop("pushed", None)

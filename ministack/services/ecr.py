@@ -13,9 +13,13 @@ import json
 import logging
 import os
 import re
+import shutil
+import threading
 import time
+import uuid
 
 from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.persistence import STATE_DIR
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
@@ -38,7 +42,8 @@ _images = AccountRegionScopedDict()
 _lifecycle_policies = AccountRegionScopedDict()
 _repo_policies = AccountRegionScopedDict()
 # Docker Registry HTTP API V2 backing storage.
-# _layer_blobs[repo] = {digest: bytes}     — finalised layer + config bytes addressable by digest.
+# _layer_blobs[repo] = {digest: handle}    — finalised layer + config addressable by digest; the handle
+#                                           is {"ecr_blob_ref": digest} (file on disk) or raw bytes.
 # _manifest_blobs[repo] = {digest: bytes}  — raw manifest bytes addressable by digest (for HEAD/GET by digest).
 # _uploads[repo] = {upload_uuid: bytearray} — in-flight chunked uploads (cleared on PUT).
 _layer_blobs = AccountRegionScopedDict()
@@ -48,6 +53,92 @@ _uploads = AccountRegionScopedDict()
 _ptc_rules = AccountRegionScopedDict()
 _registry_policies = AccountRegionScopedDict()
 _creation_templates = AccountRegionScopedDict()
+
+
+# Layer bytes live on disk, content-addressed under ${STATE_DIR}/ecr-blobs/, and
+# _layer_blobs keeps only a small {"ecr_blob_ref": digest} handle. The dict used
+# to hold every pushed layer as bytes, so pushing a few hundred MB of image layers
+# kept all of it resident for the life of the process. A raw bytes value (older
+# persisted state, layers cached by pull-through) is still read as is.
+LAYER_BLOB_DIR = os.path.join(STATE_DIR, "ecr-blobs")
+_LAYER_REF_KEY = "ecr_blob_ref"
+# "write layer file + record its handle" and "drop handle + unlink file" must not
+# interleave, or a push can end up holding a handle whose file a delete removed.
+_layer_lock = threading.RLock()
+
+
+_LAYER_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def _layer_path(digest: str) -> str:
+    # A digest from persisted state or a request is never trusted as a file name.
+    if not _LAYER_DIGEST_RE.fullmatch(digest):
+        raise ValueError(f"not a sha256 layer digest: {digest!r}")
+    return os.path.join(LAYER_BLOB_DIR, digest.replace(":", "-"))
+
+
+def _store_layer(digest: str, data) -> dict:
+    """Write ``data`` (bytes-like) to its content-addressed file, return the handle."""
+    os.makedirs(LAYER_BLOB_DIR, exist_ok=True)
+    path = _layer_path(digest)
+    if not os.path.exists(path):
+        tmp = f"{path}.{uuid.uuid4().hex}.tmp"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    return {_LAYER_REF_KEY: digest}
+
+
+def _layer_size(value) -> int | None:
+    """Byte length of a stored layer, or None when its file is gone."""
+    if isinstance(value, dict):
+        try:
+            return os.path.getsize(_layer_path(value[_LAYER_REF_KEY]))
+        except OSError:
+            logger.error("ECR layer blob %s missing at %s", value[_LAYER_REF_KEY],
+                         _layer_path(value[_LAYER_REF_KEY]))
+            return None
+    return len(value)
+
+
+def _layer_bytes(value) -> bytes | None:
+    """Bytes of a stored layer, or None when its file is gone."""
+    if isinstance(value, dict):
+        try:
+            with open(_layer_path(value[_LAYER_REF_KEY]), "rb") as f:
+                return f.read()
+        except OSError:
+            logger.error("ECR layer blob %s missing at %s", value[_LAYER_REF_KEY],
+                         _layer_path(value[_LAYER_REF_KEY]))
+            return None
+    return value
+
+
+def _layer_missing(digest):
+    return _registry_error(
+        404,
+        "BLOB_UNKNOWN",
+        "blob content missing from the registry's blob store",
+        {"digest": digest},
+    )
+
+
+def _drop_layer_file_if_unreferenced(digest: str) -> None:
+    for repo_blobs in _layer_blobs._data.values():
+        for value in repo_blobs.values():
+            if isinstance(value, dict) and value.get(_LAYER_REF_KEY) == digest:
+                return
+    try:
+        os.remove(_layer_path(digest))
+    except OSError:
+        pass
 
 
 # ── Persistence ────────────────────────────────────────────
@@ -822,6 +913,7 @@ def reset():
     _layer_blobs.clear()
     _manifest_blobs.clear()
     _uploads.clear()
+    shutil.rmtree(LAYER_BLOB_DIR, ignore_errors=True)
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -863,7 +955,7 @@ def _registry_ok(status, headers, body):
     return (status, out, body if body is not None else b"")
 
 
-def _content_digest(data: bytes) -> str:
+def _content_digest(data: bytes | bytearray) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
@@ -1014,7 +1106,8 @@ def _v2_start_blob_upload(name, query_params, body):
     if mount:
         src_blobs = _layer_blobs.get(src, {}) if src else {}
         if mount in src_blobs:
-            _layer_blobs.setdefault(name, {})[mount] = src_blobs[mount]
+            with _layer_lock:
+                _layer_blobs.setdefault(name, {})[mount] = src_blobs[mount]
             return _registry_ok(
                 201,
                 {
@@ -1036,7 +1129,8 @@ def _v2_start_blob_upload(name, query_params, body):
                 "provided digest did not match uploaded content",
                 {"expected": digest, "actual": actual},
             )
-        _layer_blobs.setdefault(name, {})[digest] = bytes(body)
+        with _layer_lock:
+            _layer_blobs.setdefault(name, {})[digest] = _store_layer(digest, body)
         return _registry_ok(
             201,
             {
@@ -1134,8 +1228,7 @@ def _v2_complete_blob_upload(name, upload_uuid, query_params, body):
     if body:
         buf.extend(body if isinstance(body, (bytes, bytearray)) else body.encode())
 
-    final = bytes(buf)
-    actual = _content_digest(final)
+    actual = _content_digest(buf)
     if actual != digest:
         return _registry_error(
             400,
@@ -1144,7 +1237,8 @@ def _v2_complete_blob_upload(name, upload_uuid, query_params, body):
             {"expected": digest, "actual": actual},
         )
 
-    _layer_blobs.setdefault(name, {})[digest] = final
+    with _layer_lock:
+        _layer_blobs.setdefault(name, {})[digest] = _store_layer(digest, buf)
     _uploads.get(name, {}).pop(upload_uuid, None)
 
     return _registry_ok(
@@ -1178,18 +1272,21 @@ def _v2_head_blob(name, digest):
     err = _ensure_repo_exists(name)
     if err is not None:
         return err
-    blob = _layer_blobs.get(name, {}).get(digest)
-    if blob is None:
+    stored = _layer_blobs.get(name, {}).get(digest)
+    if stored is None:
         return _registry_error(
             404,
             "BLOB_UNKNOWN",
             "blob unknown to registry",
             {"digest": digest},
         )
+    size = _layer_size(stored)
+    if size is None:
+        return _layer_missing(digest)
     return _registry_ok(
         200,
         {
-            "Content-Length": str(len(blob)),
+            "Content-Length": str(size),
             "Docker-Content-Digest": digest,
             "Content-Type": "application/octet-stream",
         },
@@ -1201,14 +1298,17 @@ def _v2_get_blob(name, digest):
     err = _ensure_repo_exists(name)
     if err is not None:
         return err
-    blob = _layer_blobs.get(name, {}).get(digest)
-    if blob is None:
+    stored = _layer_blobs.get(name, {}).get(digest)
+    if stored is None:
         return _registry_error(
             404,
             "BLOB_UNKNOWN",
             "blob unknown to registry",
             {"digest": digest},
         )
+    blob = _layer_bytes(stored)
+    if blob is None:
+        return _layer_missing(digest)
     return _registry_ok(
         200,
         {
@@ -1232,7 +1332,9 @@ def _v2_delete_blob(name, digest):
             "blob unknown to registry",
             {"digest": digest},
         )
-    blobs.pop(digest, None)
+    with _layer_lock:
+        blobs.pop(digest, None)
+        _drop_layer_file_if_unreferenced(digest)
     return _registry_ok(202, {}, b"")
 
 
@@ -1348,14 +1450,16 @@ def held_image_archive(image, architecture):
         config_digest = manifest["config"]["digest"]
         if not _DIGEST_RE.fullmatch(config_digest):
             return None
-        config = blobs[config_digest]
+        config = _layer_bytes(blobs[config_digest])
+        if config is None:
+            return None
         layers = []
         for layer in manifest.get("layers", []):
-            data = blobs[layer["digest"]]
-            if "zstd" in layer.get("mediaType", ""):
+            data = _layer_bytes(blobs[layer["digest"]])
+            if data is None or "zstd" in layer.get("mediaType", ""):
                 return None
             layers.append(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
-    except (KeyError, TypeError, ValueError, OSError):
+    except (KeyError, ValueError, OSError):
         return None
 
     def add(tar, name, data):
