@@ -1025,6 +1025,11 @@ def featurestore():
 
 
 @pytest.fixture(scope="session")
+def schemas():
+    return make_client("schemas")
+
+
+@pytest.fixture(scope="session")
 def kinesisanalyticsv2():
     return make_client("kinesisanalyticsv2")
 
