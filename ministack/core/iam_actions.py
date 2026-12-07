@@ -47,6 +47,8 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "bedrock-runtime": "bedrock",
     "budgets": "budgets",
     "vpc-lattice": "vpc-lattice",
+    "sagemaker": "sagemaker",
+    "schemas": "schemas",
     "cloudcontrol": "cloudformation",
     "cloudformation": "cloudformation",
     "cloudfront": "cloudfront",

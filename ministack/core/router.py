@@ -133,6 +133,7 @@ SERVICE_PATTERNS = {
             r"^/2015-03-31/",
             r"^/2018-10-31/layers",
             r"^/2026-07-09/resource-policy/",
+            r"^/2025-03-07/(web-functions|web-account-settings|tags/|resource-policy/)",
             # Durable Functions (preview, Dec 2025) — surface lives on the
             # Lambda endpoint under a fresh API-version prefix.
             r"^/2025-12-01/(durable-executions|durable-execution-callbacks|functions)",
@@ -542,6 +543,18 @@ SERVICE_PATTERNS = {
                           "/accesslogsubscriptions", "/servicenetworkserviceassociations"],
         "credential_scope": "vpc-lattice",
     },
+    # SageMaker control plane (JSON 1.1) and the Feature Store runtime (rest-json) both sign as
+    # `sagemaker`; one module answers both.
+    "sagemaker": {
+        "target_prefixes": ["SageMaker."],
+        "host_patterns": [r"sagemaker\."],
+        "credential_scope": "sagemaker",
+    },
+    "schemas": {
+        "host_patterns": [r"schemas\."],
+        "path_prefixes": ["/v1/registries"],
+        "credential_scope": "schemas",
+    },
     "kinesisanalyticsv2": {
         "target_prefixes": ["KinesisAnalytics_20180523"],
         "host_patterns": [r"kinesisanalytics\."],
@@ -891,6 +904,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "budgets": "budgets",
                 "kinesisanalytics": "kinesisanalyticsv2",
                 "vpc-lattice": "vpc-lattice",
+                "schemas": "schemas",
                 "inspector2": "inspector2",
                 "dsql": "dsql",
                 "s3tables": "s3tables",

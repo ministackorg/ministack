@@ -1615,3 +1615,32 @@ def test_missing_repository_and_policy_errors_name_the_registry(ecr):
 def test_batch_get_image_refuses_malformed_requests(body, code, message):
     status, answer = _ptc_call("BatchGetImage", body)
     assert (status, answer["__type"], answer.get("message") or answer.get("Message")) == (400, code, message)
+
+
+def test_put_image_repeat_on_immutable_repository_is_image_already_exists(ecr):
+    """AWS (us-east-2, captured): the same manifest under the same tag again answers ImageAlreadyExistsException;
+    another manifest under that tag stays ImageTagAlreadyExistsException."""
+    name = "immutable-repeat-" + _uuid_mod.uuid4().hex[:8]
+    ecr.create_repository(repositoryName=name, imageTagMutability="IMMUTABLE")
+
+    def manifest(digest_char):
+        return json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+                           "config": {"mediaType": "application/vnd.docker.container.image.v1+json", "size": 2,
+                                      "digest": "sha256:" + digest_char * 64}, "layers": []})
+    try:
+        ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v1")
+        digest = ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v2")["image"]["imageId"]["imageDigest"]
+        with pytest.raises(ClientError) as exc:
+            ecr.put_image(repositoryName=name, imageManifest=manifest("a"), imageTag="v2")
+        assert exc.value.response["Error"]["Code"] == "ImageAlreadyExistsException"
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+        assert exc.value.response["Error"]["Message"] == (
+            f"Image with digest '{digest}' and tag 'v2' already exists in the repository with name '{name}' "
+            "in registry with id '000000000000'")
+        with pytest.raises(ClientError) as exc:
+            ecr.put_image(repositoryName=name, imageManifest=manifest("b"), imageTag="v2")
+        assert exc.value.response["Error"]["Code"] == "ImageTagAlreadyExistsException"
+        images = ecr.describe_images(repositoryName=name)["imageDetails"]
+        assert [sorted(i["imageTags"]) for i in images] == [["v1", "v2"]]
+    finally:
+        ecr.delete_repository(repositoryName=name, force=True)

@@ -214,6 +214,8 @@ _NON_S3_VHOST_NAMES = frozenset(
         "cur",
         "budgets",
         "vpc-lattice",
+        "sagemaker",
+        "schemas",
         "kinesisanalytics",
         "cloudfront-kvs",
         "appsync-api",
@@ -533,6 +535,8 @@ SERVICE_REGISTRY = {
     "budgets": {"module": "budgets"},
     "kinesisanalyticsv2": {"module": "kinesisanalyticsv2"},
     "vpc-lattice": {"module": "vpc_lattice"},
+    "sagemaker": {"module": "sagemaker"},
+    "schemas": {"module": "schemas"},
     "inspector2": {"module": "inspector2"},
     "mq": {"module": "mq"},
     "s3tables": {"module": "s3tables"},
@@ -1361,6 +1365,7 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
     owns_cors = (
         _parse_execute_api_url(host, path) is not None
         or _parse_lambda_url(host, path) is not None
+        or _parse_lambda_web(host, path) is not None
         or _resolve_custom_domain_request(host, path) is not None
         or _parse_cloudfront_dataplane_host(host) is not None
         or _resolve_cloudfront_alias_request(host) is not None
@@ -2263,6 +2268,13 @@ def _is_potential_alb_request(host: str, path: str) -> bool:
     )
 
 
+def _parse_lambda_web(host: str, path: str) -> tuple[str, str] | None:
+    """A Lambda web function endpoint: ``<id>.x3y.lambda-web.<region>.on.aws`` or ``/_aws/lambda-web/<domain>/...``."""
+    if ".lambda-web." not in host and not path.startswith("/_aws/lambda-web/"):
+        return None
+    return _get_module("lambda_svc")._lambda_web().parse_host(host, path)
+
+
 def _parse_lambda_url(host: str, path: str) -> tuple[str, str] | None:
     """Resolve a Function URL request into ``(url_id, function_path)``.
 
@@ -2922,6 +2934,11 @@ async def _handle_special_data_plane_request(
         host, path, method, headers, body, query_params, raw_path=raw_path, raw_query_string=raw_query_string
     ):
         return _with_data_plane_headers(response, request_id, wildcard_cors=False)
+    if (web := _parse_lambda_web(host, path)) and (
+        response := await _get_module("lambda_svc")._lambda_web().handle_endpoint_request(
+            web[0], method, web[1], raw_query_string, headers, body, client_ip)
+    ):
+        return response
     if response := await _handle_lambda_url_request(host, path, method, headers, body, query_params):
         # A Function URL names its own x-amzn-RequestId and X-Amzn-Trace-Id; it sends no other request ids.
         status, resp_headers, resp_body = response
