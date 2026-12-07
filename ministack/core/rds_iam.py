@@ -13,6 +13,7 @@ never issued over HTTP.
 import asyncio
 import datetime as dt
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -375,6 +376,28 @@ def issue_capability(*, account_id, region, resource_kind, resource_identifier, 
         return capability
 
 
+def external_capability(secret, account_id, region, resource_kind, resource_identifier, resource_id):
+    """The capability of a PostgreSQL that MiniStack did not start: its operator computes it from
+    RDS_IAM_SECRET and the resource's identity for the server's pg_hba.conf, where it stands beside that
+    identity (`cap=<capability>,rds=<account>:<region>:<instance|cluster>:<identifier>,uid=`). It is
+    never stored or issued here, and a replaced resource (a new resource ID) has another one."""
+    message = f"rds-iam:v1:{account_id}:{region}:{resource_kind}:{resource_identifier}:{resource_id}"
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def _external_binding(capability, account_id, region, resource_kind, resource_identifier):
+    """The binding a bind's DN names, when its capability is RDS_IAM_SECRET's for that resource."""
+    secret = os.environ.get("RDS_IAM_SECRET")
+    target, owner = _resources(account_id, region, resource_kind, resource_identifier)
+    resource_id = _resource_id(target, owner, resource_kind) if owner is not None else None
+    if not secret or not resource_id or target.get("Engine") not in ("postgres", "aurora-postgresql"):
+        return None
+    expected = external_capability(secret, account_id, region, resource_kind, resource_identifier, resource_id)
+    if not hmac.compare_digest(expected.encode(), capability):
+        return None
+    return _Binding(account_id, region, resource_kind, resource_identifier, False, target, owner, resource_id)
+
+
 def revoke_capability(capability):
     with _lock:
         _bindings.pop(hashlib.sha256(capability.encode()).digest(), None)
@@ -393,9 +416,11 @@ def _binding_current(binding):
             and owner.get("IAMDatabaseAuthenticationEnabled") is True)
 
 
-def _decision(capability, payload, auth_enabled):
+def _decision(capability, payload, auth_enabled, external=None):
+    """`external` is the (account, region, kind, identifier) a bind's DN names beside its capability."""
     with _lock:
-        binding = _bindings.get(hashlib.sha256(capability).digest())
+        binding = (_external_binding(capability, *external) if external
+                   else _bindings.get(hashlib.sha256(capability).digest()))
         if binding is None:
             return False
         if not _binding_current(binding):
@@ -508,7 +533,9 @@ def _ber_read(data, pos):
 
 class _LdapBind(socketserver.BaseRequestHandler):
     """Answers the simple bind PostgreSQL's ldap method sends. The DN is
-    cap=<capability>,uid=<user> and the password is the token."""
+    cap=<capability>,uid=<user> and the password is the token. A server MiniStack
+    did not start names its resource too: cap=<capability>,rds=<account>:<region>:
+    <instance|cluster>:<identifier>,uid=<user> (external_capability)."""
 
     def handle(self):
         self.request.settimeout(BODY_TIMEOUT)
@@ -532,14 +559,17 @@ class _LdapBind(socketserver.BaseRequestHandler):
             _, _, pos = _ber_read(bind, 0)
             _, dn, pos = _ber_read(bind, pos)
             tag, password, _ = _ber_read(bind, pos)
-            match = re.fullmatch(rb"cap=([0-9a-f]{64}),uid=(.+)", dn, re.S)
+            match = re.fullmatch(
+                rb"cap=([0-9a-f]{64}),(?:rds=(\d{12}):([a-z0-9-]+):(instance|cluster):([A-Za-z0-9-]+),)?uid=(.+)",
+                dn, re.S)
             allowed = False
             if tag == 0x80 and match:
-                username = match.group(2).decode("utf-8")
+                username = match.group(6).decode("utf-8")
+                external = [part.decode() for part in match.group(2, 3, 4, 5)] if match.group(2) else None
                 payload = {"username": username, "token": password.decode("ascii")}
                 if "\x00" not in username and len(username) <= 256 and len(password) <= 65536:
                     from ministack.app import AUTH  # the same switch the HTTP broker is called with
-                    allowed = _decision(match.group(1), payload, AUTH)
+                    allowed = _decision(match.group(1), payload, AUTH, external)
         except Exception:
             return
         result = _ber(0x0A, b"\x00" if allowed else b"\x31") + _ber(0x04, b"") + _ber(0x04, b"")
@@ -549,16 +579,21 @@ class _LdapBind(socketserver.BaseRequestHandler):
             pass
 
 
+class _LdapServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True  # a restart binds the fixed port again at once
+    daemon_threads = True
+
+
 _ldap_server = None
 
 
 def ldap_port():
-    """Start the bind listener once; returns its port."""
+    """Start the bind listener once, on RDS_IAM_LDAP_PORT when it is set; returns its port."""
     global _ldap_server
     with _lock:
         if _ldap_server is None:
-            server = socketserver.ThreadingTCPServer((os.environ.get("BIND_HOST", "0.0.0.0"), 0), _LdapBind)
-            server.daemon_threads = True
+            port = int(os.environ.get("RDS_IAM_LDAP_PORT") or 0)
+            server = _LdapServer((os.environ.get("BIND_HOST", "0.0.0.0"), port), _LdapBind)
             threading.Thread(target=server.serve_forever, name="ministack-rds-iam-ldap", daemon=True).start()
             _ldap_server = server
         return _ldap_server.server_address[1]

@@ -6,7 +6,12 @@ import asyncio
 import datetime as dt
 import importlib
 import json
+import os
+import socket
+import subprocess
+import sys
 import time
+import urllib.request
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -791,3 +796,265 @@ def test_binding_changed_during_authorization_fails_closed(ep_state, monkeypatch
     )
     assert len(decisions) == 1
     assert isinstance(decisions[0], rds_iam.AuthorizedRdsConnection)
+
+
+# --- RDS_IAM_LDAP_PORT: a fixed port for the bind listener -------------------
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _stop_ldap_listener():
+    if rds_iam._ldap_server is not None:
+        rds_iam._ldap_server.shutdown()
+        rds_iam._ldap_server.server_close()
+        rds_iam._ldap_server = None
+
+
+@pytest.fixture
+def fresh_ldap_listener(monkeypatch):
+    """Each test starts its own listener; the module's is put back afterwards."""
+    saved = rds_iam._ldap_server
+    monkeypatch.setattr(rds_iam, "_ldap_server", None)
+    monkeypatch.setenv("BIND_HOST", "127.0.0.1")
+    yield
+    _stop_ldap_listener()
+    rds_iam._ldap_server = saved
+
+
+def test_ldap_port_uses_rds_iam_ldap_port(fresh_ldap_listener, monkeypatch):
+    port = _free_port()
+    monkeypatch.setenv("RDS_IAM_LDAP_PORT", str(port))
+    assert rds_iam.ldap_port() == port
+    with socket.create_connection(("127.0.0.1", port), timeout=2):
+        pass
+    assert rds_iam.ldap_port() == port
+
+
+def test_ldap_port_can_be_bound_again_right_after_a_connection(fresh_ldap_listener, monkeypatch):
+    """A restart finds the fixed port free although the last listener closed a connection first."""
+    port = _free_port()
+    monkeypatch.setenv("RDS_IAM_LDAP_PORT", str(port))
+    assert rds_iam.ldap_port() == port
+    with socket.create_connection(("127.0.0.1", port), timeout=2) as conn:
+        conn.sendall(b"\x00\x00")  # not a bind: the listener closes its side first
+        assert conn.recv(16) == b""
+    _stop_ldap_listener()
+    assert rds_iam.ldap_port() == port
+
+
+@pytest.mark.parametrize("value", ["in-use", "not-a-port", "65536"])
+def test_ldap_port_that_cannot_be_bound_raises_and_takes_no_other(fresh_ldap_listener, monkeypatch, value):
+    holder = None
+    if value == "in-use":
+        holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        holder.bind(("127.0.0.1", 0))
+        holder.listen(1)
+        value = str(holder.getsockname()[1])
+    monkeypatch.setenv("RDS_IAM_LDAP_PORT", value)
+    try:
+        with pytest.raises((OSError, ValueError, OverflowError)):
+            rds_iam.ldap_port()
+        assert rds_iam._ldap_server is None
+    finally:
+        if holder is not None:
+            holder.close()
+
+
+def _private_server(env_extra, log_path):
+    http_port = _free_port()
+    env = {**os.environ, "LOG_LEVEL": "INFO", "PERSIST_STATE": "0", "IOT_MTLS_ENABLED": "0", "SFTP_ENABLED": "0",
+           "DOCKER_HOST": "unix:///nonexistent-skip-reap", "BIND_HOST": "127.0.0.1", **env_extra}
+    with open(log_path, "wb") as sink:
+        proc = subprocess.Popen([sys.executable, "-m", "hypercorn", "ministack.app:app", "--bind",
+                                 f"127.0.0.1:{http_port}"], env=env, stdout=sink, stderr=subprocess.STDOUT,
+                                cwd=os.path.dirname(os.path.dirname(__file__)))
+    deadline = time.time() + 30
+    while True:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{http_port}/_ministack/ready", timeout=2)
+            return proc
+        except Exception:
+            if time.time() > deadline:
+                proc.kill()
+                raise
+            time.sleep(0.3)
+
+
+def _terminate(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_lifespan_starts_the_ldap_listener_when_the_port_is_set(tmp_path):
+    """The listener is up after boot, before any RDS call, so a server you run can bind after a restart."""
+    ldap = _free_port()
+    proc = _private_server({"RDS_IAM_LDAP_PORT": str(ldap)}, tmp_path / "server.log")
+    try:
+        with socket.create_connection(("127.0.0.1", ldap), timeout=5):
+            pass
+    finally:
+        _terminate(proc)
+
+
+def test_lifespan_only_warns_when_the_port_cannot_be_bound(tmp_path):
+    log = tmp_path / "server.log"
+    proc = _private_server({"RDS_IAM_LDAP_PORT": "not-a-port"}, log)
+    try:
+        assert "RDS IAM login listener startup failed" in log.read_text(errors="replace")
+    finally:
+        _terminate(proc)
+
+
+# --- RDS_IAM_SECRET: a capability the operator of a PostgreSQL computes ------
+
+EXTERNAL_SECRET = "external-capability-test-secret"
+EXTERNAL = (ACCOUNT, REGION, "instance", "database")
+
+
+@pytest.fixture
+def external(ep_state, monkeypatch):
+    """ep_state's instance as a PostgreSQL, with RDS_IAM_SECRET set."""
+    ep_state.update(Engine="postgres", Endpoint={"Address": AUTHZ_HOST, "Port": 5432})
+    monkeypatch.setenv("RDS_IAM_SECRET", EXTERNAL_SECRET)
+    return ep_state
+
+
+def external_cap(secret=EXTERNAL_SECRET, account=ACCOUNT, region=REGION, kind="instance", identifier="database",
+                 resource_id="db-TEST"):
+    return rds_iam.external_capability(secret, account, region, kind, identifier, resource_id)
+
+
+def decide(cap, target=EXTERNAL):
+    """As the listener decides a bind whose DN names `target`."""
+    payload = {"username": AUTHZ_USER, "token": _authz_token(port=5432)}
+    return rds_iam._decision(cap.encode(), payload, app_module.AUTH, external=target)
+
+
+def test_external_capability_is_the_documented_hmac():
+    import hashlib
+    import hmac
+
+    expected = hmac.new(b"s", b"rds-iam:v1:111122223333:eu-central-1:instance:my-db:db-ABC",
+                        hashlib.sha256).hexdigest()
+    assert rds_iam.external_capability("s", "111122223333", "eu-central-1", "instance", "my-db", "db-ABC") == expected
+    assert len(expected) == 64
+
+
+@pytest.mark.parametrize("auth", [False, True])
+def test_external_capability_authorizes_the_resource_its_dn_names(external, monkeypatch, auth):
+    monkeypatch.setattr(app_module, "AUTH", auth)
+    assert decide(external_cap()) is True
+    assert not rds_iam._bindings  # nothing is stored for it
+
+
+@pytest.mark.parametrize("auth", [False, True])
+@pytest.mark.parametrize("wrong", [
+    dict(secret="another-secret"), dict(account=OTHER_ACCOUNT), dict(region="eu-west-1"),
+    dict(resource_id="db-OTHER"), dict(identifier="other-database"), dict(kind="cluster"),
+])
+def test_external_capability_of_another_secret_or_resource_is_refused(external, monkeypatch, auth, wrong):
+    monkeypatch.setattr(app_module, "AUTH", auth)
+    assert decide(external_cap(**wrong)) is False
+
+
+@pytest.mark.parametrize("target", [
+    (ACCOUNT, REGION, "instance", "second"), (ACCOUNT, REGION, "instance", "missing"),
+    (OTHER_ACCOUNT, REGION, "instance", "database"), (ACCOUNT, "eu-west-1", "instance", "database"),
+    (ACCOUNT, REGION, "cluster", "database"),
+])
+def test_external_capability_is_refused_for_another_resource_than_its_own(external, monkeypatch, target):
+    monkeypatch.setattr(app_module, "AUTH", False)
+    rds._instances.set_scoped(ACCOUNT, REGION, "second", dict(external, DbiResourceId="db-SECOND"))
+    assert decide(external_cap(), target) is False
+
+
+def test_external_capability_enforces_the_policy_when_auth_is_on(external, monkeypatch):
+    monkeypatch.setattr(app_module, "AUTH", True)
+    iam._user_inline_policies.set_scoped(ACCOUNT, None, "alice", {"connect": _authz_policy(effect="Deny")})
+    assert decide(external_cap()) is False
+
+
+@pytest.mark.parametrize("change", ["disable", "replace", "delete"])
+def test_external_capability_ends_with_its_resource(external, monkeypatch, change):
+    monkeypatch.setattr(app_module, "AUTH", False)
+    cap = external_cap()
+    assert decide(cap) is True
+    if change == "disable":
+        external["IAMDatabaseAuthenticationEnabled"] = False
+    elif change == "replace":
+        rds._instances.set_scoped(ACCOUNT, REGION, "database", dict(external, DbiResourceId="db-NEW"))
+    else:
+        rds._instances.pop_scoped(ACCOUNT, REGION, "database")
+    assert decide(cap) is False
+    if change == "replace":
+        assert decide(external_cap(resource_id="db-NEW")) is True
+
+
+@pytest.mark.parametrize("missing", ["secret", "empty-secret", "mysql"])
+def test_external_capability_is_off_without_the_secret_or_for_mysql(external, monkeypatch, missing):
+    monkeypatch.setattr(app_module, "AUTH", False)
+    if missing == "secret":
+        monkeypatch.delenv("RDS_IAM_SECRET")
+    elif missing == "empty-secret":
+        monkeypatch.setenv("RDS_IAM_SECRET", "")
+    else:
+        external["Engine"] = "mysql"
+    assert decide(external_cap(secret="" if missing == "empty-secret" else EXTERNAL_SECRET)) is False
+
+
+def test_external_capability_of_a_cluster(external, monkeypatch):
+    monkeypatch.setattr(app_module, "AUTH", False)
+    rds._clusters.set_scoped(ACCOUNT, REGION, "aurora", dict(
+        Engine="aurora-postgresql", DbClusterResourceId="cluster-TEST", IAMDatabaseAuthenticationEnabled=True,
+        Endpoint=AUTHZ_HOST, Port=5432, DBClusterMembers=[]))
+    cap = external_cap(kind="cluster", identifier="aurora", resource_id="cluster-TEST")
+    assert decide(cap, (ACCOUNT, REGION, "cluster", "aurora")) is True
+    assert decide(cap) is False
+
+
+def test_the_http_broker_takes_no_external_capability(external, monkeypatch):
+    """The broker is the MySQL plugin's; it knows issued capabilities only."""
+    monkeypatch.setattr(app_module, "AUTH", False)
+    assert request(external_cap()) == (403, {"allowed": False})
+    assert request(capability())[0] == 200
+
+
+def _ldap_bind(port, dn, password):
+    ber = rds_iam._ber
+    message = ber(0x02, b"\x01") + ber(0x60, ber(0x02, b"\x03") + ber(0x04, dn) + ber(0x80, password))
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+        conn.sendall(ber(0x30, message))
+        reply = conn.recv(4096)
+    _, envelope, _ = rds_iam._ber_read(reply, 0)
+    _, _, pos = rds_iam._ber_read(envelope, 0)
+    _, result, _ = rds_iam._ber_read(envelope, pos)
+    _, code, _ = rds_iam._ber_read(result, 0)
+    return code[0]
+
+
+@pytest.mark.parametrize("auth", [False, True])
+def test_ldap_bind_with_an_external_capability(external, fresh_ldap_listener, monkeypatch, auth):
+    monkeypatch.setattr(app_module, "AUTH", auth)
+    port, token = rds_iam.ldap_port(), _authz_token(port=5432).encode()
+    named = f"rds={ACCOUNT}:{REGION}:instance:database"
+    assert _ldap_bind(port, f"cap={external_cap()},{named},uid={AUTHZ_USER}".encode(), token) == 0
+    assert _ldap_bind(port, f"cap={external_cap(secret='x')},{named},uid={AUTHZ_USER}".encode(), token) == 49
+    assert _ldap_bind(port, f"cap={external_cap()},rds={ACCOUNT}:{REGION}:instance:second,uid={AUTHZ_USER}".encode(),
+                      token) == 49
+    assert _ldap_bind(port, f"cap={external_cap()},uid={AUTHZ_USER}".encode(), token) == 49
+    for malformed in ("rds=database", f"rds={ACCOUNT}:{REGION}:table:database", f"rds={ACCOUNT}:{REGION}:instance:"):
+        assert _ldap_bind(port, f"cap={external_cap()},{malformed},uid={AUTHZ_USER}".encode(), token) == 49
+
+
+def test_ldap_bind_with_an_issued_capability_is_unchanged(external, fresh_ldap_listener, monkeypatch):
+    monkeypatch.setattr(app_module, "AUTH", False)
+    port, token = rds_iam.ldap_port(), _authz_token(port=5432).encode()
+    assert _ldap_bind(port, f"cap={capability()},uid={AUTHZ_USER}".encode(), token) == 0
+    assert _ldap_bind(port, f"cap={'0' * 64},uid={AUTHZ_USER}".encode(), token) == 49

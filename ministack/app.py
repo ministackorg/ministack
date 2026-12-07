@@ -3895,6 +3895,16 @@ async def _handle_lifespan(scope, receive, send):
                 # shutdown joins the task before stopping the listener.
                 _iot_mtls_state = "starting"
                 _iot_mtls_task = asyncio.create_task(_start_iot_mtls())
+            # Start the RDS IAM login listener on its fixed port, so a PostgreSQL
+            # that MiniStack did not start can bind to it after a restart,
+            # before any RDS call. Unset, it starts on first use.
+            if os.environ.get("RDS_IAM_LDAP_PORT"):
+                try:
+                    from ministack.core import rds_iam as _rds_iam_mod
+
+                    logger.info("RDS IAM login listener on port %s", _rds_iam_mod.ldap_port())
+                except Exception as e:
+                    logger.warning("RDS IAM login listener startup failed: %s", e)
             # Start DSQL wire proxies for clusters restored from persistence.
             # Guarded on the module already being loaded (i.e. it had state
             # or was used this boot) so we never import dsql just for this.

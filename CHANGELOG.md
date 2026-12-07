@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **RDS — IAM database authentication for a PostgreSQL you run** — a server that `RDS_HOST` names could not use the IAM login check: its listener took a free port, and only a database MiniStack started got a capability. `RDS_IAM_LDAP_PORT` fixes the listener's port and starts it at boot. With `RDS_IAM_SECRET`, the operator computes a resource's capability (an HMAC of the secret and its account, region, identifier and resource ID) and writes it into the server's `pg_hba.conf` beside the resource's identity. The token and `rds-db:connect` are checked as before, and a replaced resource or IAM authentication turned off ends the capability. Follow-up to #2840.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added
