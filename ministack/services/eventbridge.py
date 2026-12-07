@@ -494,6 +494,10 @@ def _rule_key(rule_name: str, bus_name: str) -> str:
 
 _RATE_RE = re.compile(r"^rate\(\d+\s+(minute|minutes|hour|hours|day|days)\)$")
 
+# Captured on AWS: PutRule accepts a 2048-character pattern and refuses 2049. It counts the characters of the
+# string as sent, whitespace included; 2048 characters of 2148 UTF-8 bytes pass.
+_EVENT_PATTERN_MAX_SIZE = 2048
+
 
 def _validate_schedule_expression(expr: str) -> bool:
     if not expr:
@@ -528,6 +532,10 @@ def _put_rule(data):
     pattern_error = _event_pattern_error(event_pattern)
     if pattern_error:
         return _invalid_event_pattern(pattern_error)
+    if isinstance(event_pattern, str) and len(event_pattern) > _EVENT_PATTERN_MAX_SIZE:
+        return error_response_json(
+            "InvalidEventPatternException",
+            f"Parameter EventPattern for rule {name} exceeds limit of {_EVENT_PATTERN_MAX_SIZE}.", 400)
 
     arn = _rule_arn(name, bus)
     key = _rule_key(name, bus)

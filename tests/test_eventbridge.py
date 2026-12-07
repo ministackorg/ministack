@@ -5330,6 +5330,33 @@ def test_eventbridge_archive_apis_validate_their_event_pattern(eb):
         "source": ["op.test"]}
 
 
+def test_eventbridge_put_rule_refuses_pattern_over_2048_characters(eb):
+    """AWS capture: 2048 characters pass and 2049 are refused, whitespace counted; 2048 characters of more
+    than 2048 UTF-8 bytes pass."""
+    bus = f"qa-eb-pattern-size-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_event_bus(Name=bus)
+
+    def pattern(n, fill="a"):
+        base = '{"source":["op.test"],"detail":{"k":[""]}}'
+        return '{"source":["op.test"],"detail":{"k":["' + fill * (n - len(base)) + '"]}}'
+
+    try:
+        eb.put_rule(Name="r2048", EventBusName=bus, EventPattern=pattern(2048), State="DISABLED")
+        eb.put_rule(Name="r2048-utf8", EventBusName=bus, EventPattern=pattern(2048, "é"), State="DISABLED")
+        for name, p in (("r2049", pattern(2049)), ("r2049-ws", pattern(2048).replace(":", ": ", 1))):
+            with pytest.raises(ClientError) as exc:
+                eb.put_rule(Name=name, EventBusName=bus, EventPattern=p, State="DISABLED")
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Code"] == "InvalidEventPatternException"
+            assert exc.value.response["Error"]["Message"] == (
+                f"Parameter EventPattern for rule {name} exceeds limit of 2048.")
+        assert {r["Name"] for r in eb.list_rules(EventBusName=bus)["Rules"]} == {"r2048", "r2048-utf8"}
+    finally:
+        for r in eb.list_rules(EventBusName=bus)["Rules"]:
+            eb.delete_rule(Name=r["Name"], EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+
+
 def _raw_event(source="op.test", detail='{"k": "v"}', **extra):
     """A stored event in the shape ``_pattern_event_view`` reads."""
     return {"Source": source, "DetailType": "T", "Detail": detail,
