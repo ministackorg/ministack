@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Amplify Gen 3 (`amplifygen3`)** — all 83 operations: apps with default `preview` and `production` environments (2 per app, quota `L-591DCE19`), environments and environment variables, source uploads to a presigned PUT URL, deployments that move `QUEUED` to `IN_PROGRESS` to `SUCCEEDED` with `Build`, `Migration` and `Deploy` steps, aliases with `UpdateAliasRouting`, access control with an IAM Identity Center provider, domains, integrations and their connections, network connectors, backend branches with publishable API keys, git connections and tags. Errors carry the service's messages, such as `App with name 'X' not found`. A deployment is served at `/_aws/amplify/<app>.amplify.app/` and `/_aws/amplify/<id>--<app>.amplify.app/`, or with that `Host` header, and the `production` alias serves the deployment it routes to.
+
 ## [1.5.47] — 2026-12-06
 
 ### Added

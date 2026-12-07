@@ -1015,6 +1015,11 @@ def budgets():
 
 
 @pytest.fixture(scope="session")
+def amplifygen3():
+    return make_client("amplifygen3")
+
+
+@pytest.fixture(scope="session")
 def kinesisanalyticsv2():
     return make_client("kinesisanalyticsv2")
 

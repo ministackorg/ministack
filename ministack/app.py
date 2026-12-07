@@ -213,6 +213,7 @@ _NON_S3_VHOST_NAMES = frozenset(
         "transfer",
         "cur",
         "budgets",
+        "amplifygen3",
         "kinesisanalytics",
         "cloudfront-kvs",
         "appsync-api",
@@ -530,6 +531,7 @@ SERVICE_REGISTRY = {
     "cloudtrail": {"module": "cloudtrail"},
     "cur": {"module": "cur"},
     "budgets": {"module": "budgets"},
+    "amplifygen3": {"module": "amplifygen3"},
     "kinesisanalyticsv2": {"module": "kinesisanalyticsv2"},
     "inspector2": {"module": "inspector2"},
     "mq": {"module": "mq"},
@@ -1359,6 +1361,7 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
     owns_cors = (
         _parse_execute_api_url(host, path) is not None
         or _parse_lambda_url(host, path) is not None
+        or _get_module("amplifygen3").parse_site(host, path) is not None
         or _resolve_custom_domain_request(host, path) is not None
         or _parse_cloudfront_dataplane_host(host) is not None
         or _resolve_cloudfront_alias_request(host) is not None
@@ -2920,6 +2923,11 @@ async def _handle_special_data_plane_request(
         host, path, method, headers, body, query_params, raw_path=raw_path, raw_query_string=raw_query_string
     ):
         return _with_data_plane_headers(response, request_id, wildcard_cors=False)
+    amplify = _get_module("amplifygen3")
+    if response := amplify.handle_upload_put(method, path, headers, body):
+        return _with_data_plane_headers(response, request_id, include_s3_id=True)
+    if site := amplify.parse_site(host, path):
+        return amplify.handle_site_request(site[0], method, site[1])
     if response := await _handle_lambda_url_request(host, path, method, headers, body, query_params):
         # A Function URL names its own x-amzn-RequestId and X-Amzn-Trace-Id; it sends no other request ids.
         status, resp_headers, resp_body = response

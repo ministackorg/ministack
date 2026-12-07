@@ -46,6 +46,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "bedrock-agentcore": "bedrock-agentcore",
     "bedrock-runtime": "bedrock",
     "budgets": "budgets",
+    "amplifygen3": "amplifygen3",
     "cloudcontrol": "cloudformation",
     "cloudformation": "cloudformation",
     "cloudfront": "cloudfront",
