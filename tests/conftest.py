@@ -1015,6 +1015,16 @@ def budgets():
 
 
 @pytest.fixture(scope="session")
+def sagemaker():
+    return make_client("sagemaker")
+
+
+@pytest.fixture(scope="session")
+def featurestore():
+    return make_client("sagemaker-featurestore-runtime")
+
+
+@pytest.fixture(scope="session")
 def schemas():
     return make_client("schemas")
 
