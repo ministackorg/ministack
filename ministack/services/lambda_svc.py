@@ -1535,10 +1535,52 @@ def _durable_env_overlay() -> dict[str, str]:
     return {var: ctx.get(key, "") for var, key in DURABLE_ENV_VARS.items()}
 
 
-def invoke_durable_resume(function_name: str, durable_arn: str, original_event: dict) -> None:
+def _is_durable(config: dict) -> bool:
+    """AWS's DurableConfig has ExecutionTimeout and RetentionPeriodInDays and no
+    on/off switch: a function with a DurableConfig is durable. `Enabled` is
+    still honoured for configs written by older ministack versions.
+    https://docs.aws.amazon.com/lambda/latest/api/API_DurableConfig.html"""
+    dc = (config or {}).get("DurableConfig") or {}
+    return bool(dc.get("Enabled") or dc.get("ExecutionTimeout"))
+
+
+def _settle_durable_invocation(durable_arn: str, result: dict) -> None:
+    """Apply one invocation's outcome to its durable execution: PENDING queues
+    the next wakeup, SUCCEEDED/FAILED end the execution, and a failed
+    invocation (crash, out of memory, timeout) is retried with replay."""
+    from ministack.services import lambda_durable
+    if result.get("error"):
+        lambda_durable.schedule_invocation_retry(durable_arn)
+        return
+    lambda_durable.note_invocation_succeeded(durable_arn)
+    try:
+        payload = result.get("body")
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode("utf-8", errors="replace")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    status = payload.get("Status")
+    if status == "PENDING":
+        lambda_durable.schedule_resume(durable_arn)
+    elif status == "SUCCEEDED":
+        lambda_durable.mark_execution_completed(
+            durable_arn, result_payload=payload.get("Result"), error=None)
+    elif status == "FAILED":
+        lambda_durable.mark_execution_completed(
+            durable_arn, result_payload=None, error=payload.get("Error"))
+
+
+def invoke_durable_resume(function_name: str, durable_arn: str, original_event: dict,
+                          version: str | None = None) -> None:
     """Re-invoke a paused durable function with the existing execution ARN
     and the now-populated operations log. Called by the resume scheduler
-    when a WAIT expires."""
+    when a WAIT expires. Runs `version`, the version the execution started
+    on: Lambda pins an execution to it, so a deploy can't change a run midway
+    (https://docs.aws.amazon.com/lambda/latest/dg/durable-invoking.html)."""
     from ministack.services import lambda_durable
     rec = lambda_durable._executions.get(durable_arn)
     if not rec:
@@ -1547,6 +1589,10 @@ def invoke_durable_resume(function_name: str, durable_arn: str, original_event: 
     func = _functions.get(canonical)
     if not func:
         return
+    if version and version != "$LATEST":
+        func = func.get("versions", {}).get(version)
+        if not func:
+            return
     # Set the durable context to the SAME ARN/token so the SDK reads the
     # accumulated operations as InitialExecutionState (replay path).
     _durable_ctx.set({
@@ -1571,29 +1617,7 @@ def invoke_durable_resume(function_name: str, durable_arn: str, original_event: 
             request_id=new_uuid(),
             error=(result.get("body") if result.get("error") else None),
         )
-        # If the resume still returns PENDING, schedule the next wakeup.
-        try:
-            payload = result.get("body")
-            if isinstance(payload, (bytes, bytearray)):
-                payload = payload.decode("utf-8", errors="replace")
-            if isinstance(payload, str):
-                payload = json.loads(payload)
-            if isinstance(payload, dict) and payload.get("Status") == "PENDING":
-                lambda_durable.schedule_resume(durable_arn)
-            elif isinstance(payload, dict) and payload.get("Status") == "SUCCEEDED":
-                lambda_durable.mark_execution_completed(
-                    durable_arn,
-                    result_payload=payload.get("Result"),
-                    error=None,
-                )
-            elif isinstance(payload, dict) and payload.get("Status") == "FAILED":
-                lambda_durable.mark_execution_completed(
-                    durable_arn,
-                    result_payload=None,
-                    error=payload.get("Error"),
-                )
-        except (TypeError, ValueError, json.JSONDecodeError):
-            pass
+        _settle_durable_invocation(durable_arn, result)
     finally:
         _durable_ctx.set(None)
 
@@ -3290,7 +3314,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     # have a target. The ARN is surfaced back via the X-Amz-Durable-Execution-
     # Arn response header so callers can wire it to follow-up management ops.
     durable_arn = None
-    if (func.get("config", {}) or {}).get("DurableConfig", {}).get("Enabled"):
+    if _is_durable(func.get("config") or {}):
         from ministack.services import lambda_durable
         try:
             event_payload = json.dumps(event) if not isinstance(event, str) else event
@@ -3329,6 +3353,29 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         }
 
     invocation_id = get_request_id() or new_uuid()
+    if invocation_type == "Event" and durable_arn:
+        # Durable async invoke: Lambda retries failed invocations with replay
+        # instead of the async MaximumRetryAttempts loop, which "does not apply
+        # to durable executions" (durable-execution-sdk-retries.html).
+        def _run_durable_async():
+            try:
+                started = time.time()
+                result = _execute_function(exec_record, event, invocation_id)
+                lambda_durable.record_invocation_completed(
+                    durable_arn, start_ts=started, request_id=invocation_id,
+                    error=(result.get("body") if result.get("error") else None))
+                _settle_durable_invocation(durable_arn, result)
+            except Exception:
+                logger.exception("Durable async invocation of %s failed", name)
+
+        ctx_snapshot = contextvars.copy_context()
+        threading.Thread(target=ctx_snapshot.run, args=(_run_durable_async,),
+                         daemon=True).start()
+        _durable_ctx.set(None)
+        _emit_lambda_metrics(name, duration_ms=0.0, error=False, throttle=False)
+        return 202, {"X-Amz-Executed-Version": executed_version,
+                     "X-Amz-Durable-Execution-Arn": durable_arn}, b""
+
     if invocation_type == "Event":
         # AWS async invocation: retry + DLQ routing handled by the shared
         # helper so event-source fan-out (S3, EventBridge, SNS → Lambda, etc.)
@@ -3371,32 +3418,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
             request_id=invocation_id,
             error=(result.get("body") if result.get("error") else None),
         )
-        # Inspect the SDK's return value: PENDING → schedule the next wakeup
-        # from the latest WAIT timestamp; SUCCEEDED/FAILED → mark terminal.
-        try:
-            payload_obj = result.get("body")
-            if isinstance(payload_obj, (bytes, bytearray)):
-                payload_obj = payload_obj.decode("utf-8", errors="replace")
-            if isinstance(payload_obj, str):
-                payload_obj = json.loads(payload_obj)
-            if isinstance(payload_obj, dict):
-                status = payload_obj.get("Status")
-                if status == "PENDING":
-                    lambda_durable.schedule_resume(durable_arn)
-                elif status == "SUCCEEDED":
-                    lambda_durable.mark_execution_completed(
-                        durable_arn,
-                        result_payload=payload_obj.get("Result"),
-                        error=None,
-                    )
-                elif status == "FAILED":
-                    lambda_durable.mark_execution_completed(
-                        durable_arn,
-                        result_payload=None,
-                        error=payload_obj.get("Error"),
-                    )
-        except (TypeError, ValueError, json.JSONDecodeError):
-            pass
+        _settle_durable_invocation(durable_arn, result)
 
     log_output = result.get("log", "")
     if log_output:
@@ -4399,11 +4421,30 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                     result["timeout"] = True
             return result
         except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
-            if not _rie_failure_is_retryable(exc):
+            delivered = f"START RequestId: {request_id}" in container.logs(
+                stdout=True, stderr=True, since=attempt_start).decode("utf-8", errors="replace")
+            if delivered or not _rie_failure_is_retryable(exc):
+                # Once RIE logged START the runtime has the event: it exited
+                # mid-invoke. Re-sending would run the handler a second time
+                # (for a durable function, with a stale CheckpointToken).
                 logs = container.logs(
                     stdout=True, stderr=True, since=attempt_start
                 ).decode("utf-8", errors="replace").strip()
-                result = _rie_terminal_result(exc, timeout, logs, request_id)
+                if delivered and _rie_failure_is_retryable(exc):
+                    # The connection dropped after delivery: report the exit
+                    # RIE logged, as AWS does ("Runtime exited with error").
+                    failures = {m.group(1): m.group(2) for m in _RIE_FAILED_RE.finditer(logs)}
+                    fatal = _RIE_FATAL_TYPE_RE.search(logs)
+                    result = {
+                        "body": {
+                            "errorMessage": runtime_exit_message(
+                                request_id, failures.get("Invoke") or "Runtime exited during the invocation"),
+                            "errorType": fatal.group(1) if fatal else "Runtime.ExitError",
+                        },
+                        "error": True, "function_error": "Unhandled", "log": logs,
+                    }
+                else:
+                    result = _rie_terminal_result(exc, timeout, logs, request_id)
                 result["log_source"] = "rie"
                 return result
             time.sleep(0.1)
