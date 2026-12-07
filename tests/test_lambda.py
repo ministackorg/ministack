@@ -11504,6 +11504,332 @@ def test_lambda_durable_resume_captures_region_and_account():
         _request_region.reset(tok_r)
 
 
+# ---------------------------------------------------------------------------
+# Durable execution: parity with how AWS runs, retries and resumes a durable
+# function.
+#   https://docs.aws.amazon.com/lambda/latest/api/API_DurableConfig.html
+#   https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_Operation.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_StepDetails.html
+# ---------------------------------------------------------------------------
+
+_DURABLE_TEST_ARN_PREFIX = "arn:aws:lambda:us-east-1:000000000000:function:"
+
+
+def _durable_test_record(fn_name: str, version: str = "$LATEST",
+                         operations: list[dict] | None = None) -> dict:
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}:{version}/durable-execution/"
+           f"{_uuid_mod.uuid4().hex}/{_uuid_mod.uuid4().hex}")
+    return {
+        "DurableExecutionArn": arn,
+        "DurableExecutionName": "run",
+        "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+        "Version": version,
+        "Status": "RUNNING",
+        "StartTimestamp": time.time(),
+        "Operations": operations or [],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok-original",
+        "InputPayload": "{}",
+    }
+
+
+def _durable_test_function(fn_name: str) -> dict:
+    def _cfg(version):
+        return {"FunctionName": fn_name, "Version": version,
+                "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+                "Runtime": "python3.12", "Handler": "index.handler",
+                "DurableConfig": {"ExecutionTimeout": 3600}}
+    return {"config": _cfg("$LATEST"), "versions": {"1": {"config": _cfg("1")}}}
+
+
+def test_lambda_durable_config_execution_timeout_alone_enables_durable(lam):
+    """AWS's DurableConfig has ExecutionTimeout and RetentionPeriodInDays and
+    no Enabled field, so SDKs never send one. A function created with
+    ExecutionTimeout alone must start a durable execution on invoke."""
+    import base64 as _b64
+    fname = f"durable-to-{_uuid_mod.uuid4().hex[:8]}"
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60, "RetentionPeriodInDays": 1},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn and "/durable-execution/" in arn
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_async_invoke_settles_execution(lam):
+    """An Event (async) invoke of a durable function must settle the
+    execution from the handler's durable status, as the sync path does.
+    Before the fix the async path ignored it and the run stayed RUNNING."""
+    import base64 as _b64
+    fname = f"durable-async-{_uuid_mod.uuid4().hex[:8]}"
+    src = ("def handler(e,c):\n"
+           "    return {'Status': 'SUCCEEDED', 'Result': '\"done\"'}\n")
+    zip_b64 = _b64.b64encode(_make_zip(src)).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json",
+                     "X-Amz-Invocation-Type": "Event"})
+        with urllib.request.urlopen(req) as r:
+            assert r.getcode() == 202
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn, "async invoke must return the durable execution ARN"
+        from urllib.parse import quote
+        status = None
+        for _ in range(100):
+            _, body = _raw_durable(
+                "GET", f"/2025-12-01/durable-executions/{quote(arn, safe='')}")
+            status = body.get("Status")
+            if status != "RUNNING":
+                break
+            time.sleep(0.1)
+        assert status == "SUCCEEDED"
+        assert body.get("Result") == '"done"'
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_resume_runs_the_version_the_execution_started_on():
+    """AWS pins a durable execution to the function version it started on,
+    so a deploy cannot change a run halfway through. The resume scheduler
+    must re-invoke that version, not $LATEST."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"pin-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1", operations=[{
+        "Id": "w1", "Type": "WAIT", "Status": "STARTED",
+        "WaitDetails": {"ScheduledEndTimestamp": time.time() - 1}}])
+    ran = []
+
+    def _fake_execute(f, event):
+        ran.append((f.get("config") or f)["Version"])
+        return {"body": {"Status": "SUCCEEDED", "Result": "1"}}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _fake_execute):
+            _ld._executions[rec["DurableExecutionArn"]] = rec
+            _ld._resume_execution(rec["DurableExecutionArn"])
+        assert ran == ["1"]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_invoke_rie_does_not_resend_an_event_the_runtime_received():
+    """When the runtime exits mid-invoke the RIE drops the connection. The
+    event was delivered, so re-POSTing it runs the handler a second time with
+    a stale payload (for a durable function, a stale CheckpointToken that
+    fails the whole execution). Only undelivered requests may be retried."""
+    import http.client
+
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            # What RIE logs when the runtime exits mid-invoke.
+            return (b"START RequestId: r1 Version: $LATEST\n"
+                    b"[WARNING] (rapid) First fatal error stored in appctx: Runtime.ExitError\n"
+                    b"[ERROR] (rapid) Invoke failed error=Runtime exited with error: "
+                    b"exit status 1 InvokeID=r1\n")
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        raise http.client.RemoteDisconnected("Remote end closed connection")
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {"k": "v"}, timeout=1, request_id="r1")
+    assert len(calls) == 1
+    assert result["error"] is True
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+    assert result["body"]["errorMessage"] == \
+        "RequestId: r1 Error: Runtime exited with error: exit status 1"
+
+
+def test_invoke_rie_retries_until_the_runtime_is_listening():
+    """The startup case the retry loop exists for: a connection that fails
+    before the RIE received the event is retried."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            return b""
+
+    class _Resp:
+        headers = {}
+
+        def read(self):
+            return b'{"ok": true}'
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionRefusedError()
+        return _Resp()
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {}, timeout=1, request_id="r1")
+    assert len(calls) == 3
+    assert result["body"] == {"ok": True}
+
+
+def test_lambda_durable_failed_invocation_is_retried_with_replay():
+    """A runtime crash, out-of-memory or timeout fails the invocation, not
+    the execution: Lambda retries the invocation and the SDK replays from the
+    last checkpoint, until the execution timeout. The execution stays RUNNING,
+    a retry is queued, and the retry gets a fresh CheckpointToken."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    arn = rec["DurableExecutionArn"]
+    seen_tokens = []
+
+    def _crash(f, event):
+        seen_tokens.append(event["CheckpointToken"])
+        return {"body": {"errorType": "Runtime.ExitError",
+                         "errorMessage": "exit status 1"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec["Status"] == "RUNNING"
+            with _ld._resume_lock:
+                queued = [e for e in _ld._resume_queue if e[1] == arn]
+            assert queued, "a failed invocation must queue a retry"
+            # The retry fires: it must carry a new token, not the old one.
+            rec["InvocationRetryAt"] = time.time() - 1
+            _ld._resume_execution(arn)
+        assert len(seen_tokens) == 2
+        assert seen_tokens[0] != seen_tokens[1]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_failed_invocation_past_execution_timeout_times_out():
+    """Invocation retries stop at the execution timeout, which ends the
+    execution as TIMED_OUT rather than retrying forever."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-to-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    rec["_TimeoutDeadline"] = time.time() - 1  # ExecutionTimeout already passed
+    arn = rec["DurableExecutionArn"]
+
+    def _crash(f, event):
+        return {"body": {"errorType": "Runtime.ExitError"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec.get("InvocationRetryAt") is not None
+            _ld._resume_execution(arn)  # the retry fires after the deadline
+            assert rec["Status"] == "TIMED_OUT"
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_step_retry_counts_attempts_and_waits_pending():
+    """A RETRY checkpoint ends an attempt: the step goes PENDING until
+    NextAttemptTimestamp, then READY, and StepDetails.Attempt counts the
+    attempt so the SDK's retryStrategy(error, attempt) sees it grow. The
+    RETRY payload (waitForCondition's state) is kept for the next attempt."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    with _preserved_lambda_durable_state(_ld):
+        rec = _ld.create_execution_for_invoke(
+            f"{_DURABLE_TEST_ARN_PREFIX}retry-fn", "$LATEST", "{}")
+        arn = rec["DurableExecutionArn"]
+
+        def _checkpoint(update):
+            status, _, body = _ld.handle_checkpoint(arn, json.dumps({
+                "CheckpointToken": rec["CheckpointToken"], "Updates": [update],
+            }).encode())
+            assert status == 200, body
+
+        step = {"Id": "s1", "Type": "STEP", "Name": "flaky"}
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY", "Payload": '{"checks": 1}',
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        op = next(o for o in rec["Operations"] if o["Id"] == "s1")
+        assert op["Status"] == "PENDING"
+        assert op["StepDetails"]["Attempt"] == 1
+        assert op["StepDetails"]["Result"] == '{"checks": 1}'
+
+        op["StepDetails"]["NextAttemptTimestamp"] = time.time() - 1
+        with patch.object(_ls, "invoke_durable_resume", lambda *a, **k: None):
+            _ld._resume_execution(arn)
+        assert op["Status"] == "READY"
+
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY",
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        assert op["StepDetails"]["Attempt"] == 2
+
+
+def test_lambda_durable_restore_replays_an_invocation_cut_off_by_shutdown():
+    """An execution whose invocation was still running when ministack stopped
+    has no timer to re-arm (its step is READY or STARTED). Lambda retries an
+    interrupted invocation, so restore must queue a replay for it."""
+    from ministack.services import lambda_durable as _ld
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}cut-fn:$LATEST/durable-execution/"
+           "abababababababababababababababab/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+    rec = _durable_restore_record(arn, [{
+        "Id": "s1", "Type": "STEP", "Status": "READY",
+        "StepDetails": {"Attempt": 3}}])
+    with _preserved_lambda_durable_state(_ld):
+        _ld.load_persisted_state({"executions": {arn: rec}})
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "an interrupted invocation must be replayed after restore"
+        assert min(t for t, *_ in entries) <= time.time() + 1
+
 def test_rewrite_host_for_container_rewrites_localhost():
     from ministack.services.lambda_svc import _rewrite_host_for_container as rw
     assert rw("http://localhost:4566/_ministack/cfn-response/tok") == \
