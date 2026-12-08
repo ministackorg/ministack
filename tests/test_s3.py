@@ -10074,6 +10074,55 @@ def test_s3_replication_cross_region_replica_readable_in_destination(crr_pair):
     assert replica["Body"].read() == b"across regions"
 
 
+@pytest.mark.parametrize("state", ["disabled", "pending-deletion"])
+def test_s3_replication_fails_when_replica_kms_key_unusable(crr_pair, state):
+    """An SSE-KMS object whose rule's ReplicaKmsKeyID is disabled or pending deletion is FAILED and not replicated."""
+    use1, src, euw1, dst = crr_pair
+    kms_src = _regional_client("kms", "us-east-1")
+    kms_dst = _regional_client("kms", "eu-west-1")
+    src_key = kms_src.create_key()["KeyMetadata"]["Arn"]
+    dst_key = kms_dst.create_key()["KeyMetadata"]["Arn"]
+    try:
+        _replicate(use1, src, dst, Filter={}, DeleteMarkerReplication={"Status": "Enabled"},
+                   SourceSelectionCriteria={"SseKmsEncryptedObjects": {"Status": "Enabled"}},
+                   Destination={"Bucket": f"arn:aws:s3:::{dst}",
+                                "EncryptionConfiguration": {"ReplicaKmsKeyID": dst_key}})
+        if state == "disabled":
+            kms_dst.disable_key(KeyId=dst_key)
+        else:
+            kms_dst.schedule_key_deletion(KeyId=dst_key, PendingWindowInDays=7)
+        use1.put_object(Bucket=src, Key="k", Body=b"x", ServerSideEncryption="aws:kms", SSEKMSKeyId=src_key)
+        assert use1.head_object(Bucket=src, Key="k")["ReplicationStatus"] == "FAILED"
+        with pytest.raises(ClientError):
+            euw1.head_object(Bucket=dst, Key="k")
+    finally:
+        kms_src.schedule_key_deletion(KeyId=src_key, PendingWindowInDays=7)
+        if state == "disabled":
+            kms_dst.schedule_key_deletion(KeyId=dst_key, PendingWindowInDays=7)
+
+
+def test_s3_replication_sse_kms_replica_takes_replica_kms_key(crr_pair):
+    """An SSE-KMS object's replica is encrypted with the rule's ReplicaKmsKeyID, not the source object's key."""
+    use1, src, euw1, dst = crr_pair
+    src_kms, dst_kms = _regional_client("kms", "us-east-1"), _regional_client("kms", "eu-west-1")
+    src_key = src_kms.create_key()["KeyMetadata"]
+    dst_key = dst_kms.create_key()["KeyMetadata"]
+    try:
+        _replicate(use1, src, dst, Priority=1, Filter={}, DeleteMarkerReplication={"Status": "Disabled"},
+                   SourceSelectionCriteria={"SseKmsEncryptedObjects": {"Status": "Enabled"}},
+                   Destination={"Bucket": f"arn:aws:s3:::{dst}",
+                                "EncryptionConfiguration": {"ReplicaKmsKeyID": dst_key["Arn"]}})
+        use1.put_object(Bucket=src, Key="enc.txt", Body=b"x", ServerSideEncryption="aws:kms",
+                        SSEKMSKeyId=src_key["Arn"])
+        assert use1.head_object(Bucket=src, Key="enc.txt")["SSEKMSKeyId"] == src_key["Arn"]
+        replica = euw1.head_object(Bucket=dst, Key="enc.txt")
+        assert replica["ServerSideEncryption"] == "aws:kms"
+        assert replica["SSEKMSKeyId"] == dst_key["Arn"]
+    finally:
+        src_kms.schedule_key_deletion(KeyId=src_key["KeyId"], PendingWindowInDays=7)
+        dst_kms.schedule_key_deletion(KeyId=dst_key["KeyId"], PendingWindowInDays=7)
+
+
 def _delete_markers(client, bucket, key):
     return [m for m in client.list_object_versions(Bucket=bucket).get("DeleteMarkers", []) if m["Key"] == key]
 
