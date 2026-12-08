@@ -491,8 +491,12 @@ def _describe_images(data):
         filtered = []
         for iid in image_ids:
             match = _find_image(name, iid)
-            if match:
-                filtered.append(match)
+            if not match:
+                return error_response_json(
+                    "ImageNotFoundException",
+                    f"The image with imageId {{imageDigest:'{iid.get('imageDigest') or 'null'}', imageTag:'{iid.get('imageTag') or 'null'}'}} "
+                    f"does not exist within the repository with name '{name}' in the registry with id '{_registry_id()}'", 400)
+            filtered.append(match)
         images = filtered
 
     details = []

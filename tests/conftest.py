@@ -1015,6 +1015,26 @@ def budgets():
 
 
 @pytest.fixture(scope="session")
+def vpclattice():
+    return make_client("vpc-lattice")
+
+
+@pytest.fixture(scope="session")
+def sagemaker():
+    return make_client("sagemaker")
+
+
+@pytest.fixture(scope="session")
+def featurestore():
+    return make_client("sagemaker-featurestore-runtime")
+
+
+@pytest.fixture(scope="session")
+def schemas():
+    return make_client("schemas")
+
+
+@pytest.fixture(scope="session")
 def kinesisanalyticsv2():
     return make_client("kinesisanalyticsv2")
 
