@@ -8002,8 +8002,12 @@ def test_dynamodb_vector_index_added_by_update_table(ddb):
         with pytest.raises(ClientError) as exc:
             ddb.search_vectors(TableName=name, IndexName="vix", SearchVector=[{"N": "1"}] * 3, TopK=1)
         assert exc.value.response["Error"]["Message"] == "The table does not have the specified index: vix"
+        # Standard retries back off on LimitExceededException and would outlast the allocation phase.
+        no_retry = boto3.client("dynamodb", endpoint_url=ddb.meta.endpoint_url, region_name=ddb.meta.region_name,
+                                aws_access_key_id="test", aws_secret_access_key="test",
+                                config=Config(retries={"total_max_attempts": 1}))
         with pytest.raises(ClientError) as exc:
-            ddb.update_table(TableName=name, VectorIndexUpdates=[{"Create": _vector_index("vix2")}])
+            no_retry.update_table(TableName=name, VectorIndexUpdates=[{"Create": _vector_index("vix2")}])
         assert exc.value.response["Error"]["Code"] == "LimitExceededException"
         with pytest.raises(ClientError) as exc:
             ddb.delete_table(TableName=name)
