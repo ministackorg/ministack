@@ -16556,6 +16556,45 @@ def test_postgres_iam_auth_rds_iam_member_logs_in_with_token(rds):
         rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
 
 
+@pytest.mark.skipif(
+    not os.environ.get("DOCKER_NETWORK"),
+    reason="DOCKER_NETWORK not set -- live PostgreSQL",
+)
+def test_postgres_iam_auth_refuses_token_without_tls(rds):
+    import psycopg2
+
+    db_id = f"pgiamtls-{uuid.uuid4().hex[:8]}"
+    rds.create_db_instance(
+        DBInstanceIdentifier=db_id, Engine="postgres", DBInstanceClass="db.t3.micro",
+        MasterUsername="admin", MasterUserPassword=PASSWORD, DBName=DATABASE,
+        AllocatedStorage=20, EnableIAMDatabaseAuthentication=True,
+    )
+    try:
+        endpoint = _wait_for_instance(rds, db_id, timeout=180)["Endpoint"]
+        with _pg_connect(endpoint) as conn, conn.cursor() as cursor:
+            conn.autocommit = True
+            cursor.execute("CREATE USER iam_user; GRANT rds_iam TO iam_user")
+        token = rds.generate_db_auth_token(
+            DBHostname=endpoint["Address"], Port=endpoint["Port"], DBUsername="iam_user",
+        )
+        host, port = _host_dialable(endpoint)
+
+        def connect(sslmode):
+            return psycopg2.connect(host=host, port=port, user="iam_user", password=token,
+                                    dbname=DATABASE, sslmode=sslmode, connect_timeout=5)
+
+        with connect("require") as conn, conn.cursor() as cursor:
+            cursor.execute("SELECT current_user")
+            assert cursor.fetchone() == ("iam_user",)
+        # Real AWS (RDS for PostgreSQL 18.3, Aurora PostgreSQL 17.9): FATAL 28000 pg_hba.conf rejects connection for host
+        # "...", user "iam_user", database "postgres", no encryption
+        with pytest.raises(psycopg2.OperationalError,
+                           match=r'pg_hba\.conf rejects connection .*user "iam_user".*no encryption'):
+            connect("disable")
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=db_id, SkipFinalSnapshot=True)
+
+
 @contextlib.contextmanager
 def _live_pg_cluster(rds):
     suffix = uuid.uuid4().hex[:10]
