@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Step Functions — the state machine's `TimeoutSeconds`** — the top-level `TimeoutSeconds` of a definition was never applied, so an execution that ran past it stayed `RUNNING`. A Standard execution started with `StartExecution` now ends `TIMED_OUT` that many seconds after its `startDate`, with an `ExecutionTimedOut` event whose error is `States.Timeout` and no error or cause in `DescribeExecution`, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
