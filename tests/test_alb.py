@@ -3290,6 +3290,35 @@ def test_elbv2_set_rule_priorities_returns_rules_without_transforms(elbv2, trans
         [_url_rewrite(), _host_rewrite()])
 
 
+def test_elbv2_rule_priority_in_use_is_refused(elbv2, transform_listener):
+    """AWS: captured 2026-12-08 (fork-39 create-rule-10-again, set-priorities-20-to-10,
+    set-priorities-two-to-same, set-priorities-swap). A priority is unique per listener;
+    a refused call changes nothing, and a swap in one call is accepted."""
+    def rule(priority, path):
+        return elbv2.create_rule(
+            ListenerArn=transform_listener, Priority=priority,
+            Conditions=[{"Field": "path-pattern", "Values": [path]}],
+            Actions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}])["Rules"][0]
+
+    first = rule(10, "/a")
+    with pytest.raises(ClientError) as exc:
+        rule(10, "/b")
+    _refused(exc, "Priority '10' is currently in use", "PriorityInUse")
+    third = rule(20, "/c")
+    with pytest.raises(ClientError) as exc:
+        elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": third["RuleArn"], "Priority": 10}])
+    _refused(exc, "One or more priorities not found", "PriorityInUse")
+    with pytest.raises(ClientError) as exc:
+        elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": first["RuleArn"], "Priority": 60},
+                                                  {"RuleArn": third["RuleArn"], "Priority": 60}])
+    _refused(exc, "Priority '60' was provided multiple times")
+    assert sorted(r["Priority"] for r in _non_default_rules(elbv2, transform_listener)) == ["10", "20"]
+    elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": first["RuleArn"], "Priority": 20},
+                                              {"RuleArn": third["RuleArn"], "Priority": 10}])
+    assert {r["RuleArn"]: r["Priority"] for r in _non_default_rules(elbv2, transform_listener)} == {
+        first["RuleArn"]: "20", third["RuleArn"]: "10"}
+
+
 def test_elbv2_rule_transforms_survive_a_state_round_trip(monkeypatch, tmp_path):
     """Rules persist as dicts, so their Transforms come back after a save and restore."""
     from ministack.core import persistence
