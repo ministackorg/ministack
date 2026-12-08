@@ -534,6 +534,10 @@ SERVICE_PATTERNS = {
         "host_patterns": [r"budgets\."],
         "credential_scope": "budgets",
     },
+    "amplifygen3": {
+        "host_patterns": [r"amplifygen3\."],
+        "credential_scope": "amplifygen3",
+    },
     # Managed Service for Apache Flink. The v1 API (KinesisAnalytics_20150814)
     # shares the `kinesisanalytics` signing name and is not implemented, so
     # requests route on the v2 target prefix.
@@ -902,6 +906,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "cloudtrail": "cloudtrail",
                 "cur": "cur",
                 "budgets": "budgets",
+                "amplifygen3": "amplifygen3",
                 "kinesisanalytics": "kinesisanalyticsv2",
                 "vpc-lattice": "vpc-lattice",
                 "schemas": "schemas",
