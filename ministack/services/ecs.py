@@ -3005,12 +3005,34 @@ def _stop_task(data):
         return json_response({"task": _sanitize(task)})
 
     docker_client = _get_docker()
-    _mark_task_stopped(
-        task["taskArn"], task, reason, "UserInitiated", exit_code=0
-    )
+    was_running = task["lastStatus"] == "RUNNING"
+    if _mark_task_stopped(task["taskArn"], task, reason, "UserInitiated") and was_running:
+        _record_stop_exit_codes(task, docker_client)
     _cleanup_task_resources(task, docker_client)
 
     return json_response({"task": _sanitize(task)})
+
+
+def _record_stop_exit_codes(task, docker_client):
+    """A container stopped while running reports its process's exit code: 137
+    when SIGKILL ends it, its own code when it handles SIGTERM. Without a Docker
+    container the code stays 0."""
+    task_arn = task.get("taskArn", "")
+    with resource_lock("ecs-task", task_arn):
+        docker_ids = list(task.get("_docker_ids") or [])
+    for index, container in enumerate(task.get("containers", [])):
+        code = 0
+        if docker_client and index < len(docker_ids):
+            try:
+                handle = docker_client.containers.get(docker_ids[index])
+                handle.stop(timeout=5)
+                handle.reload()
+                code = handle.attrs["State"]["ExitCode"]
+            except Exception:
+                pass
+        with resource_lock("ecs-task", task_arn):
+            if container.get("exitCode") is None:
+                container["exitCode"] = code
 
 
 def _describe_tasks(data):
