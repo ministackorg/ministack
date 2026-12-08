@@ -208,3 +208,16 @@ def test_cfn_failures(appautoscaling, cfn, cluster):
                 _delete_cfn_test_stack(cfn, name)
     finally:
         appautoscaling.deregister_scalable_target(ResourceId=taken, **BASE)
+
+
+def test_list_tags_for_resource(appautoscaling, cluster):
+    rid = f"service/{cluster}/sa"
+    arn = appautoscaling.register_scalable_target(ResourceId=rid, MinCapacity=1, MaxCapacity=3,
+                                                  Tags={"team": "platform"}, **BASE)["ScalableTargetARN"]
+    try:
+        assert appautoscaling.list_tags_for_resource(ResourceARN=arn)["Tags"] == {"team": "platform"}
+        missing = arn.rsplit("/", 1)[0] + "/0ec5" + "0" * 32
+        assert _error(lambda: appautoscaling.list_tags_for_resource(ResourceARN=missing)) == (
+            400, "ResourceNotFoundException", "Scalable Target not found")
+    finally:
+        appautoscaling.deregister_scalable_target(ResourceId=rid, **BASE)

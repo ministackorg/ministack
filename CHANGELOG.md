@@ -9,6 +9,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **Lambda — `LastUpdateStatus` on a SnapStart version** — a version published from a function with SnapStart `ApplyOn` `PublishedVersions` reported `LastUpdateStatus` `Successful` while it was `Pending`, and kept it after it went `Failed`. Such a version now has no `LastUpdateStatus` until it is `Active`, and none when it fails, as on AWS (us-east-2). Contributed by @kharabasz.
+- **Application Auto Scaling — `ListTagsForResource` for scalable targets** — Terraform's `aws_appautoscaling_target` reads its tags after every create and refresh, and failed with `UnknownOperationException`. It now returns the tags given to `RegisterScalableTarget`, and an ARN that names no scalable target answers `ResourceNotFoundException` "Scalable Target not found", as on AWS (us-east-2). Contributed by @kharabasz.
 - **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or `/_ministack/reset` that ran while the environment's container was still starting left that container running, with no environment tracking it. The background start now removes its container, volumes and host port when the environment was deleted or reset in the meantime. Contributed by @kharabasz.
 
 ## [1.6.1] — 2026-12-10
