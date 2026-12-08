@@ -559,6 +559,11 @@ SERVICE_PATTERNS = {
         "path_prefixes": ["/v1/registries"],
         "credential_scope": "schemas",
     },
+    "application-autoscaling": {
+        "target_prefixes": ["AnyScaleFrontendService"],
+        "host_patterns": [r"application-autoscaling\."],
+        "credential_scope": "application-autoscaling",
+    },
     "kinesisanalyticsv2": {
         "target_prefixes": ["KinesisAnalytics_20180523"],
         "host_patterns": [r"kinesisanalytics\."],
@@ -910,6 +915,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "kinesisanalytics": "kinesisanalyticsv2",
                 "vpc-lattice": "vpc-lattice",
                 "schemas": "schemas",
+                "application-autoscaling": "application-autoscaling",
                 "inspector2": "inspector2",
                 "dsql": "dsql",
                 "s3tables": "s3tables",

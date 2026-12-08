@@ -1050,6 +1050,11 @@ def amplifygen3():
 
 
 @pytest.fixture(scope="session")
+def appautoscaling():
+    return make_client("application-autoscaling", {"parameter_validation": False})
+
+
+@pytest.fixture(scope="session")
 def kinesisanalyticsv2():
     return make_client("kinesisanalyticsv2")
 
