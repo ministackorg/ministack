@@ -105,6 +105,13 @@ curl http://localhost:4566/_ministack/sns/sms-messages
 
 # Filter by recipient, account and/or region
 curl "http://localhost:4566/_ministack/sns/sms-messages?phoneNumber=%2B15551234567"
+
+# Inspect DynamoDB stream event source mappings — returns every mapping grouped by account and region
+# (includes UUID, FunctionArn, EventSourceArn, State, PendingRecords, LastProcessingResult)
+curl http://localhost:4566/_ministack/lambda/stream-mappings
+
+# Filter by account and/or region
+curl "http://localhost:4566/_ministack/lambda/stream-mappings?account=000000000000&region=us-east-1"
 ```
 
 The reset endpoint is especially useful in CI pipelines and test suites — call it in `setUp`/`beforeEach` to get a clean environment for every test without restarting the container. Add `?init=1` to re-run your init scripts after the reset, restoring any resources they create (VPCs, queues, seed data, etc.).

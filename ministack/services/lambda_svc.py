@@ -8908,6 +8908,53 @@ def _poll_dynamodb_streams():
     return processed_any
 
 
+def dynamodb_stream_mapping_positions() -> list[tuple[str, str, dict]]:
+    """Each DynamoDB stream mapping with the records it has not handled yet,
+    for ``GET /_ministack/lambda/stream-mappings``. The poller advances a
+    position only after the function returns, so a batch in flight counts."""
+    from ministack.services import dynamodb as _ddb
+
+    if getattr(_ddb, "_stream_records", None) is None:
+        return []
+
+    mappings = []
+    for acct_id, region, esm in _iter_all_esms():
+        account_token = _request_account_id.set(acct_id)
+        region_token = _request_region.set(region)
+        try:
+            source_arn = esm.get("EventSourceArn", "")
+            try:
+                source_spec = parse_arn(source_arn)
+            except ArnParseError:
+                continue
+            if source_spec.account_id != get_account_id() or source_spec.region != get_region():
+                continue
+            table_stream = _dynamodb_stream_table_from_arn_spec(source_spec)
+            if table_stream is None:
+                continue
+            table = _ddb._tables.get(table_stream[0])
+            if not table or table.get("LatestStreamArn") != source_arn:
+                continue
+            horizon = _ddb.stream_start_position(table_stream[0])
+            end = _ddb.stream_end_position(table_stream[0])
+            with _dynamodb_stream_positions_lock:
+                pos = _dynamodb_stream_positions.get(esm["UUID"])
+            if pos is None:
+                pos = horizon if esm.get("StartingPosition") == "TRIM_HORIZON" else end
+            mappings.append((acct_id, region, {
+                "UUID": esm["UUID"],
+                "FunctionArn": esm.get("FunctionArn"),
+                "EventSourceArn": source_arn,
+                "State": esm.get("State"),
+                "PendingRecords": end - max(pos, horizon),
+                "LastProcessingResult": esm.get("LastProcessingResult"),
+            }))
+        finally:
+            _request_account_id.reset(account_token)
+            _request_region.reset(region_token)
+    return mappings
+
+
 # ---------------------------------------------------------------------------
 # Function URL Config
 # ---------------------------------------------------------------------------

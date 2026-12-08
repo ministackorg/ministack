@@ -1283,6 +1283,32 @@ async def _handle_sqs_messages_request(method: str, path: str, headers: dict, qu
     return 200, {"Content-Type": "application/json"}, json.dumps(response).encode()
 
 
+async def _handle_stream_mappings_request(method: str, path: str, query_params: dict):
+    """`GET /_ministack/lambda/stream-mappings` lists each DynamoDB stream event
+    source mapping with its `PendingRecords`, grouped by account and region.
+    Filters: ?account, ?region."""
+    if path != "/_ministack/lambda/stream-mappings" or method != "GET":
+        return None
+
+    def _param(name):
+        raw = query_params.get(name)
+        return raw[0] if isinstance(raw, (list, tuple)) else raw
+
+    account_id, region_filter = _param("account"), _param("region")
+    if account_id is not None and not _12_DIGIT_RE.match(account_id):
+        return 400, {"Content-Type": "application/json"}, json.dumps({
+            "__type": "InvalidAccountID", "message": f"Account ID must be 12 digits, got: {account_id}",
+        }).encode()
+
+    grouped = {}
+    for acct, region, mapping in await asyncio.to_thread(
+            _get_module("lambda_svc").dynamodb_stream_mapping_positions):
+        if (account_id and acct != account_id) or (region_filter and region != region_filter):
+            continue
+        grouped.setdefault(acct, {}).setdefault(region, []).append(mapping)
+    return 200, {"Content-Type": "application/json"}, json.dumps({"mappings": grouped}).encode()
+
+
 _SNS_SMS_PATH = "/_ministack/sns/sms-messages"
 
 
@@ -1401,6 +1427,10 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
         return response
 
     response = await _handle_sns_sms_messages_request(method, path, headers, query_params)
+    if response is not None:
+        return response
+
+    response = await _handle_stream_mappings_request(method, path, query_params)
     if response is not None:
         return response
 
