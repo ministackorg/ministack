@@ -2225,3 +2225,244 @@ def test_ses_events_setup_is_cleared_by_a_reset():
         with pytest.raises(ClientError) as exc:
             call(**kwargs)
         assert exc.value.response["Error"]["Code"] == "NotFoundException"
+
+
+_CW_DEST = {"DimensionConfigurations": [
+    {"DimensionName": "campaign", "DimensionValueSource": "messageTag", "DefaultDimensionValue": "none"}]}
+
+
+def _ses_v1_err(call, code, message, **kwargs):
+    with pytest.raises(ClientError) as exc:
+        call(**kwargs)
+    err = exc.value.response["Error"]
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert (err["Code"], err["Message"], err["Type"]) == (code, message, "Sender")
+    return exc.value.response
+
+
+@pytest.fixture
+def ses_v1_set(ses):
+    name = f"cs-ed-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    yield name
+    try:
+        ses.delete_configuration_set(ConfigurationSetName=name)
+    except ClientError:
+        pass
+
+
+def test_ses_v1_event_destination_lifecycle(ses, sns, ses_v1_set):
+    cs = ses_v1_set
+    topic = sns.create_topic(Name=f"ses-ed-{cs}")["TopicArn"]
+    ses.create_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "Enabled": True, "MatchingEventTypes": ["send", "bounce"], "CloudWatchDestination": _CW_DEST})
+    ses.create_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "sns", "MatchingEventTypes": ["reject", "complaint"], "SNSDestination": {"TopicARN": topic}})
+    dests = ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"]
+    assert dests == [
+        {"Name": "cw", "Enabled": True, "MatchingEventTypes": ["bounce", "send"], "CloudWatchDestination": _CW_DEST},
+        {"Name": "sns", "Enabled": False, "MatchingEventTypes": ["complaint", "reject"],
+         "SNSDestination": {"TopicARN": topic}},
+    ]
+    ses.update_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["open"], "SNSDestination": {"TopicARN": topic}})
+    dests = ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"]
+    assert [d["Name"] for d in dests] == ["sns", "cw"]
+    assert dests[1] == {"Name": "cw", "Enabled": False, "MatchingEventTypes": ["open"],
+                        "SNSDestination": {"TopicARN": topic}}
+    ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="cw")
+    ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="sns")
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])
+    assert "EventDestinations" not in out
+    sns.delete_topic(TopicArn=topic)
+
+
+def test_ses_v1_event_destination_wire_shape(ses, ses_v1_set):
+    import urllib.request
+    ses.create_configuration_set_event_destination(ConfigurationSetName=ses_v1_set, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    form = urlencode({"Action": "DescribeConfigurationSet", "Version": "2010-12-01",
+                      "ConfigurationSetName": ses_v1_set,
+                      "ConfigurationSetAttributeNames.member.1": "eventDestinations",
+                      "ConfigurationSetAttributeNames.member.2": "reputationOptions"}).encode()
+    req = urllib.request.Request(endpoint, data=form, headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/ses/aws4_request"})
+    body = urllib.request.urlopen(req).read().decode()
+    assert ("<DescribeConfigurationSetResult><EventDestinations><member><CloudWatchDestination>"
+            "<DimensionConfigurations><member><DefaultDimensionValue>none</DefaultDimensionValue>"
+            "<DimensionValueSource>messageTag</DimensionValueSource><DimensionName>campaign"
+            "</DimensionName></member></DimensionConfigurations></CloudWatchDestination>"
+            "<Name>cw</Name><Enabled>false</Enabled><MatchingEventTypes><member>send</member>"
+            "</MatchingEventTypes></member></EventDestinations>"
+            f"<ConfigurationSet><Name>{ses_v1_set}</Name></ConfigurationSet>"
+            "<ReputationOptions><SendingEnabled>true</SendingEnabled>"
+            "<ReputationMetricsEnabled>false</ReputationMetricsEnabled></ReputationOptions>"
+            "</DescribeConfigurationSetResult>") in body
+    form = urlencode({"Action": "DeleteConfigurationSetEventDestination", "Version": "2010-12-01",
+                      "ConfigurationSetName": ses_v1_set, "EventDestinationName": "nope"}).encode()
+    req = urllib.request.Request(endpoint, data=form, headers=req.headers)
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req)
+    assert (f"An event destination with name &lt;nope&gt; does not exist for configuration set "
+            f"&lt;{ses_v1_set}&gt;.") in exc.value.read().decode()
+
+
+def test_ses_v1_event_destination_errors(ses, ses_v1_set):
+    cs = ses_v1_set
+    create = ses.create_configuration_set_event_destination
+    _ses_v1_err(create, "ConfigurationSetDoesNotExist", "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set",
+                EventDestination={"Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    create(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "EventDestinationAlreadyExists",
+                f"An event destination with name <cw> already exists for configuration set <{cs}>.",
+                ConfigurationSetName=cs,
+                EventDestination={"Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    for call in (ses.update_configuration_set_event_destination,):
+        _ses_v1_err(call, "EventDestinationDoesNotExist",
+                    f"An event destination with name <nope> does not exist for configuration set <{cs}>.",
+                    ConfigurationSetName=cs, EventDestination={
+                        "Name": "nope", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+        _ses_v1_err(call, "ConfigurationSetDoesNotExist", "Configuration set <nope-set> does not exist.",
+                    ConfigurationSetName="nope-set", EventDestination={
+                        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(ses.delete_configuration_set_event_destination, "EventDestinationDoesNotExist",
+                f"An event destination with name <nope> does not exist for configuration set <{cs}>.",
+                ConfigurationSetName=cs, EventDestinationName="nope")
+    _ses_v1_err(ses.delete_configuration_set_event_destination, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set", EventDestinationName="cw")
+    bad = [
+        ({"Name": "none", "MatchingEventTypes": ["send"]},
+         "InvalidParameterValue", "Event destination is not provided."),
+        ({"Name": "two", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST,
+          "SNSDestination": {"TopicARN": "arn:aws:sns:us-east-1:000000000000:t"}},
+         "InvalidParameterValue", "Please provide only one destination with each request. Either a Firehose "
+                                  "Destination or a Cloudwatch Destination or an SNS Destination."),
+        ({"Name": "bad name", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST},
+         "InvalidParameterValue",
+         "Invalid event destination name <bad name>: only alphanumeric ASCII characters, '_', and '-' are allowed."),
+        ({"Name": "n" * 65, "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST},
+         "InvalidParameterValue", "Event destination name cannot exceed 64 characters."),
+        ({"Name": "dimbad", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": [
+            {"DimensionName": "bad name!", "DimensionValueSource": "messageTag", "DefaultDimensionValue": "none"}]}},
+         "InvalidParameterValue",
+         'Invalid dimension name <bad name!>: only alphanumeric ASCII characters, "_", and "-" are allowed.'),
+        ({"Name": "dimdef", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": [
+            {"DimensionName": "campaign", "DimensionValueSource": "messageTag",
+             "DefaultDimensionValue": "bad value!"}]}},
+         "InvalidParameterValue", 'Invalid default value <bad value!> for dimension <campaign>: only alphanumeric '
+                                  'ASCII characters, "_", "@", ".", and "-" are allowed.'),
+        ({"Name": "nodims", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": []}},
+         "InvalidParameterValue", "CloudWatch dimension configuration list cannot be empty."),
+        ({"Name": "sns3", "MatchingEventTypes": ["send"], "SNSDestination": {"TopicARN": "nope"}},
+         "InvalidSNSDestination",
+         "Invalid SNS topic ARN <nope> should have the form <arn:aws:sns:region:[account-id]:[topic-name]>"),
+        ({"Name": "sns2", "MatchingEventTypes": ["send"],
+          "SNSDestination": {"TopicARN": "arn:aws:sns:us-east-1:000000000000:nope-topic-ed"}},
+         "InvalidSNSDestination", "SNS topic <arn:aws:sns:us-east-1:000000000000:nope-topic-ed> not found."),
+        ({"Name": "fh", "MatchingEventTypes": ["send"], "KinesisFirehoseDestination": {
+            "IAMRoleARN": "arn:aws:iam::000000000000:role/nope-role-ed",
+            "DeliveryStreamARN": "arn:aws:firehose:us-east-1:000000000000:deliverystream/nope"}},
+         "InvalidFirehoseDestination", "Could not assume IAM role <arn:aws:iam::000000000000:role/nope-role-ed>."),
+    ]
+    for dest, code, message in bad:
+        _ses_v1_err(create, code, message, ConfigurationSetName=cs, EventDestination=dest)
+
+
+def test_ses_v1_event_destination_validation_errors(ses_v1_set):
+    from conftest import make_client
+    raw = make_client("ses", {"parameter_validation": False})
+    create = raw.create_configuration_set_event_destination
+    _ses_v1_err(create, "InvalidParameterValue", "At least one event type must be specified.",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "empty", "MatchingEventTypes": [], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "ValidationError",
+                "1 validation error detected: Value at 'eventDestination.matchingEventTypes' failed to satisfy "
+                "constraint: Member must satisfy constraint: [Member must satisfy enum value set: "
+                "[click, bounce, send, open, complaint, delivery, renderingFailure, reject]]",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "badtype", "MatchingEventTypes": ["nope"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "ValidationError",
+                "1 validation error detected: Value at "
+                "'eventDestination.cloudWatchDestination.dimensionConfigurations.2.member.dimensionValueSource' "
+                "failed to satisfy constraint: Member must satisfy enum value set: [linkTag, emailHeader, messageTag]",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "dimsrc", "MatchingEventTypes": ["send"], "CloudWatchDestination": {
+                    "DimensionConfigurations": [
+                        _CW_DEST["DimensionConfigurations"][0],
+                        {"DimensionName": "c2", "DimensionValueSource": "nope", "DefaultDimensionValue": "none"}]}})
+    _ses_v1_err(raw.put_configuration_set_delivery_options, "ValidationError",
+                "1 validation error detected: Value at 'deliveryOptions.tlsPolicy' failed to satisfy constraint: "
+                "Member must satisfy enum value set: [Optional, Require]",
+                ConfigurationSetName=ses_v1_set, DeliveryOptions={"TlsPolicy": "nope"})
+    _ses_v1_err(raw.describe_configuration_set, "ValidationError",
+                "1 validation error detected: Value at 'configurationSetAttributeNames' failed to satisfy constraint: "
+                "Member must satisfy constraint: [Member must satisfy enum value set: "
+                "[reputationOptions, trackingOptions, deliveryOptions, eventDestinations]]",
+                ConfigurationSetName=ses_v1_set, ConfigurationSetAttributeNames=["nope"])
+
+
+def test_ses_v1_event_destination_firehose_and_all_types(ses, iam, ses_v1_set):
+    role = f"ses-fh-{ses_v1_set}"
+    role_arn = iam.create_role(RoleName=role, AssumeRolePolicyDocument=json.dumps({
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ses.amazonaws.com"},
+                                                "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    fh = {"IAMRoleARN": role_arn, "DeliveryStreamARN": "arn:aws:firehose:us-east-1:000000000000:deliverystream/s"}
+    ses.create_configuration_set_event_destination(ConfigurationSetName=ses_v1_set, EventDestination={
+        "Name": "fh", "MatchingEventTypes": ["send", "reject", "bounce", "complaint", "delivery", "open", "click",
+                                             "renderingFailure"], "KinesisFirehoseDestination": fh})
+    dest = ses.describe_configuration_set(
+        ConfigurationSetName=ses_v1_set, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"][0]
+    assert dest == {"Name": "fh", "Enabled": False, "KinesisFirehoseDestination": fh, "MatchingEventTypes": [
+        "bounce", "click", "complaint", "delivery", "open", "reject", "renderingFailure", "send"]}
+    iam.delete_role(RoleName=role)
+
+
+def test_ses_v1_delivery_options_and_describe_attributes(ses, ses_v1_set):
+    cs = ses_v1_set
+    out = ses.describe_configuration_set(ConfigurationSetName=cs)
+    assert {k for k in out if k != "ResponseMetadata"} == {"ConfigurationSet"}
+    all_attrs = ["eventDestinations", "trackingOptions", "deliveryOptions", "reputationOptions"]
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=all_attrs)
+    out.pop("ResponseMetadata")
+    assert out == {"ConfigurationSet": {"Name": cs},
+                   "ReputationOptions": {"SendingEnabled": True, "ReputationMetricsEnabled": False}}
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Require"})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert out["DeliveryOptions"] == {"TlsPolicy": "Require"}
+    assert "ReputationOptions" not in out
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Optional"})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert out["DeliveryOptions"] == {"TlsPolicy": "Optional"}
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert "DeliveryOptions" not in out
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Require"})
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs)
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert "DeliveryOptions" not in out
+    _ses_v1_err(ses.put_configuration_set_delivery_options, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set", DeliveryOptions={"TlsPolicy": "Require"})
+    _ses_v1_err(ses.describe_configuration_set, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.", ConfigurationSetName="nope-set")
+
+
+def test_ses_v1_delete_configuration_set_drops_destinations(ses):
+    name = f"cs-drop-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    ses.create_configuration_set_event_destination(ConfigurationSetName=name, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=name, DeliveryOptions={"TlsPolicy": "Require"})
+    ses.delete_configuration_set(ConfigurationSetName=name)
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    out = ses.describe_configuration_set(ConfigurationSetName=name,
+                                         ConfigurationSetAttributeNames=["eventDestinations", "deliveryOptions"])
+    assert "EventDestinations" not in out and "DeliveryOptions" not in out
+    ses.delete_configuration_set(ConfigurationSetName=name)
