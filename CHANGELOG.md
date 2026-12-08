@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Athena — GLUE data catalog with another account's `catalog-id`** — a query whose `QueryExecutionContext.Catalog` is a `GLUE` data catalog with `Parameters` `catalog-id` reads the table from that account's Glue catalog, and its data from that account's S3, instead of the caller's own, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
