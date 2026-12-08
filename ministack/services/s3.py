@@ -407,6 +407,7 @@ _removed_versions = AccountScopedDict()
 
 _bucket_object_lock = AccountScopedDict()
 _bucket_replication = AccountScopedDict()
+_bucket_intelligent_tiering = AccountScopedDict()  # bucket -> {config id: config}
 _MALFORMED_XML = "The XML you provided was not well-formed or did not validate against our published schema"
 _object_retention = AccountScopedDict()
 _object_legal_hold = AccountScopedDict()
@@ -442,6 +443,7 @@ _PERSISTED_BUCKET_DICTS = {
     "bucket_request_payment_config": _bucket_request_payment_config,
     "bucket_object_lock": _bucket_object_lock,
     "bucket_replication": _bucket_replication,
+    "bucket_intelligent_tiering": _bucket_intelligent_tiering,
     # An access point outliving a restart matters more than most: its alias is
     # baked into client configuration, so member buckets coming back without the
     # alias fronting them fails where a missing bucket would not.
@@ -3127,6 +3129,10 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _get_bucket_replication(bucket)
         if "ownershipControls" in query_params:
             return _get_bucket_ownership_controls(bucket)
+        if "intelligent-tiering" in query_params:
+            if "id" in query_params:
+                return _get_bucket_intelligent_tiering(bucket, query_params)
+            return _list_bucket_intelligent_tiering(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _get_public_access_block(bucket)
         return _list_objects_v1(bucket, query_params)
@@ -3162,6 +3168,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _put_bucket_replication(bucket, body)
         if "ownershipControls" in query_params:
             return _put_bucket_ownership_controls(bucket, body)
+        if "intelligent-tiering" in query_params:
+            return _put_bucket_intelligent_tiering(bucket, body, query_params)
         if "publicAccessBlock" in query_params:
             return _put_public_access_block(bucket, body)
         return _create_bucket(bucket, body, headers, endpoint_region=_signed_region(headers, query_params))
@@ -3183,6 +3191,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _delete_bucket_replication(bucket)
         if "ownershipControls" in query_params:
             return _delete_bucket_ownership_controls(bucket)
+        if "intelligent-tiering" in query_params:
+            return _delete_bucket_intelligent_tiering(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _delete_public_access_block(bucket)
         return _delete_bucket(bucket)
@@ -3465,6 +3475,7 @@ def _delete_bucket(name: str):
     _bucket_request_payment_config.pop(name, None)
     _bucket_object_lock.pop(name, None)
     _bucket_replication.pop(name, None)
+    _bucket_intelligent_tiering.pop(name, None)
     for k in [k for k in _object_tags if k[0] == name]:
         del _object_tags[k]
     for k in [k for k in _removed_versions if k[0] == name]:
@@ -8668,6 +8679,120 @@ def _delete_bucket_replication(bucket_name: str):
 
 
 # ---------------------------------------------------------------------------
+# Bucket Intelligent-Tiering configurations
+# ---------------------------------------------------------------------------
+
+_INTELLIGENT_TIERING_DAYS = {"ARCHIVE_ACCESS": 90, "DEEP_ARCHIVE_ACCESS": 180}
+_CONFIG_ID_RE = re.compile(r"^[a-zA-Z0-9\-_.]+$")
+
+
+def _no_such_configuration() -> tuple:
+    return _error("NoSuchConfiguration", "The specified configuration does not exist.", 404)
+
+
+def _put_bucket_intelligent_tiering(bucket_name: str, body: bytes, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config_id = _qp(query_params, "id")
+    try:
+        root = fromstring(body)
+    except Exception:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    status = _child_text(root, "Status")
+    tier_els = [c for c in root if _local_tag(c) == "Tiering"]
+    if _child_text(root, "Id") != config_id or status not in ("Enabled", "Disabled") or not tier_els:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    tierings = []
+    for tier_el in tier_els:
+        tier, days = _child_text(tier_el, "AccessTier"), _child_text(tier_el, "Days")
+        if tier not in _INTELLIGENT_TIERING_DAYS or not days.strip().lstrip("-").isdigit():
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        tierings.append({"AccessTier": tier, "Days": int(days)})
+    rule_filter = None
+    filter_el = _child(root, "Filter")
+    if filter_el is not None:
+        rule_filter = _parse_replication_filter(filter_el)
+        if len(rule_filter) != 1:
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        and_op = rule_filter.get("And")
+        if and_op is not None and ("Prefix" in and_op) + len(and_op.get("Tags", [])) < 2:
+            return _error("InvalidAnd", "Number of Prefixes and Tags combined cannot be less than 2. "
+                          "And cannot contain less than 2 elements.", 400)
+    if not 0 < len(config_id) <= 64:
+        return _error("InvalidConfigId",
+                      "Config Id should be more than 1 character and less than 64 characters in length.", 400)
+    if not _CONFIG_ID_RE.match(config_id):
+        return _error("InvalidConfigId", "Config Id does not match the pattern ^[a-zA-Z0-9\\-_.]+$", 400)
+    days_by_tier: dict = {}
+    for tiering in tierings:
+        tier, days = tiering["AccessTier"], tiering["Days"]
+        if tier in days_by_tier:
+            return _error("InvalidAccessTier", "All Access Tiers in a configuration must be unique. "
+                          f"Found duplicate entry for {tier}.", 400)
+        if days < _INTELLIGENT_TIERING_DAYS[tier]:
+            return _error("InvalidAccessTier", f"Days specified in {tier} tier should not be less than "
+                          f"{_INTELLIGENT_TIERING_DAYS[tier]}.", 400)
+        if days > 730:
+            return _error("InvalidAccessTier", f"Days specified in {tier} tier should not be more than 730.", 400)
+        days_by_tier[tier] = days
+    if days_by_tier.get("DEEP_ARCHIVE_ACCESS", 731) <= days_by_tier.get("ARCHIVE_ACCESS", 0):
+        return _error("InvalidAccessTier", "Days specified in DEEP_ARCHIVE_ACCESS should be greater than "
+                      "days specified in ARCHIVE_ACCESS", 400)
+    config = {"Id": config_id, "Status": status, "Tierings": tierings}
+    if rule_filter is not None:
+        config["Filter"] = rule_filter
+    _bucket_intelligent_tiering[bucket_name] = {**_bucket_intelligent_tiering.get(bucket_name, {}),
+                                                config_id: config}
+    return 204, {}, b""
+
+
+def _intelligent_tiering_xml(parent, config: dict) -> None:
+    SubElement(parent, "Id").text = config["Id"]
+    if "Filter" in config:
+        _replication_filter_xml(SubElement(parent, "Filter"), config["Filter"])
+    SubElement(parent, "Status").text = config["Status"]
+    for tiering in config["Tierings"]:
+        tier_el = SubElement(parent, "Tiering")
+        SubElement(tier_el, "AccessTier").text = tiering["AccessTier"]
+        SubElement(tier_el, "Days").text = str(tiering["Days"])
+
+
+def _get_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config = _bucket_intelligent_tiering.get(bucket_name, {}).get(_qp(query_params, "id"))
+    if config is None:
+        return _no_such_configuration()
+    root = Element("IntelligentTieringConfiguration", xmlns=S3_NS)
+    _intelligent_tiering_xml(root, config)
+    return 200, {}, _xml_body(root)
+
+
+def _list_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    # No listing is ever truncated, so no token we accept exists.
+    if "continuation-token" in query_params:
+        return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
+    root = Element("ListIntelligentTieringConfigurationsResult", xmlns=S3_NS)
+    SubElement(root, "IsTruncated").text = "false"
+    configs = _bucket_intelligent_tiering.get(bucket_name, {})
+    for config_id in sorted(configs):
+        _intelligent_tiering_xml(SubElement(root, "IntelligentTieringConfiguration"), configs[config_id])
+    return 200, {}, _xml_body(root)
+
+
+def _delete_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    configs = dict(_bucket_intelligent_tiering.get(bucket_name, {}))
+    if configs.pop(_qp(query_params, "id"), None) is None:
+        return _no_such_configuration()
+    _bucket_intelligent_tiering[bucket_name] = configs
+    return 204, {}, b""
+
+
+# ---------------------------------------------------------------------------
 # List objects
 # ---------------------------------------------------------------------------
 
@@ -11070,6 +11195,7 @@ def reset():
     global _bucket_accelerate_config, _bucket_request_payment_config
     global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations, _removed_versions
     global _bucket_object_lock, _bucket_replication, _object_retention, _object_legal_hold
+    global _bucket_intelligent_tiering
     for d in (
         _buckets,
         _bucket_policies,
@@ -11091,6 +11217,7 @@ def reset():
         _completed_multipart_uploads,
         _bucket_object_lock,
         _bucket_replication,
+        _bucket_intelligent_tiering,
         _object_retention,
         _object_legal_hold,
         _object_versions,

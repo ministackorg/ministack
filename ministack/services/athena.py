@@ -17,12 +17,15 @@ Supports: StartQueryExecution, GetQueryExecution, GetQueryResults,
 import asyncio
 import copy
 import csv
+import datetime
+import decimal
 import io
 import json
 import logging
 import os
 import re
 import shutil
+import struct
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -247,7 +250,11 @@ _DUCKDB_TYPE_MAP = {
     "DATE": "date",
     "TIME": "time",
     "TIMESTAMP": "timestamp",
-    "TIMESTAMP WITH TIME ZONE": "timestamp",
+    "TIMESTAMP_S": "timestamp",
+    "TIMESTAMP_MS": "timestamp",
+    "TIMESTAMP_NS": "timestamp",
+    "TIMESTAMP WITH TIME ZONE": "timestamp with time zone",
+    "JSON": "json",
     "INTERVAL": "varchar",
     "LIST": "array",
     "STRUCT": "row",
@@ -480,10 +487,31 @@ async def handle_request(method, path, headers, body, query_params):
 
     handler = handlers.get(action)
     if not handler:
-        return error_response_json(
-            "InvalidAction", f"Unknown Athena action: {action}", 400
-        )
+        return 400, {"Content-Type": "application/x-amz-json-1.1"}, b'{"__type":"UnknownOperationException"}'
     return handler(data)
+
+
+_REST_ERROR_SUFFIX = ":http://internal.amazon.com/coral/com.amazonaws.aws751.webservice/"
+
+
+def wire_response(status, headers, body, rest):
+    """Athena answers in the protocol the request came in: JSON 1.1 keeps ``__type`` in the body and sends
+    no error type header, REST-JSON answers application/json with the type only in x-amzn-ErrorType."""
+    ct = headers.get("Content-Type", "")
+    if not isinstance(body, (bytes, bytearray)) or "json" not in ct:
+        return body
+    headers["Content-Type"] = "application/json" if rest else "application/x-amz-json-1.1"
+    code = headers.pop("x-amzn-errortype", None)
+    if status < 400 or not rest:
+        return body
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body
+    code = data.pop("__type", None) or code
+    if code:
+        headers["x-amzn-ErrorType"] = code + _REST_ERROR_SUFFIX
+    return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
 
 # ---- SQL scanning ----
@@ -968,12 +996,15 @@ def _start_query_execution(data):
     wg_config = _workgroups.get(workgroup, {}).get("Configuration", {})
     wg_output = wg_config.get("ResultConfiguration", {}).get("OutputLocation")
     client_output = data.get("ResultConfiguration", {}).get("OutputLocation")
+    managed = _managed_results(wg_config)
+    if managed and client_output:
+        return _managed_and_result_configuration()
     # An enforced workgroup overrides the client-side result location
     if wg_config.get("EnforceWorkGroupConfiguration"):
         output_location = wg_output or client_output
     else:
         output_location = client_output or wg_output
-    if not output_location:
+    if not output_location and not managed:
         return error_response_json(
             "InvalidRequestException",
             "No output location provided. An output location is required either through the "
@@ -1005,7 +1036,6 @@ def _start_query_execution(data):
         "QueryExecutionId": query_id,
         "Query": query,
         "StatementType": _detect_statement_type(query),
-        "ResultConfiguration": result_config,
         "QueryExecutionContext": {"Database": db, "Catalog": catalog},
         "Status": {
             "State": "QUEUED",
@@ -1031,6 +1061,10 @@ def _start_query_execution(data):
         "_column_types": None,
         "_error": None,
     }
+    if managed:
+        execution["ManagedQueryResultsConfiguration"] = managed
+    else:
+        execution["ResultConfiguration"] = result_config
     if data.get("ResultReuseConfiguration"):
         execution["ResultReuseConfiguration"] = data["ResultReuseConfiguration"]
     if data.get("ExecutionParameters"):
@@ -1109,24 +1143,22 @@ async def _run_duckdb(query, database, catalog=None):
                 _attach_s3_table_buckets(conn, s3_table_buckets)
             if "read_avro(" in rewritten:
                 conn.execute("INSTALL avro; LOAD avro;")
+            try:
+                conn.execute("SET TimeZone = 'UTC'")
+            except duckdb.Error:
+                pass
             result = conn.execute(rewritten)
-            columns = []
-            column_types = []
-            if result.description:
-                for desc in result.description:
-                    columns.append(desc[0])
-                    raw_type = desc[1] if len(desc) > 1 else "VARCHAR"
-                    if isinstance(raw_type, str):
-                        type_key = raw_type.upper().split("(")[0].strip()
-                    else:
-                        type_key = str(raw_type).upper().split("(")[0].strip()
-                    athena_type = _DUCKDB_TYPE_MAP.get(type_key, "varchar")
-                    column_types.append(athena_type)
+            description = result.description or []
+            columns = [desc[0] for desc in description]
+            duck_types = [desc[1] if len(desc) > 1 else "VARCHAR" for desc in description]
+            projected = _wire_projection(rewritten, duck_types)
+            if projected:
+                result = conn.execute(projected)
             rows = result.fetchall()
             return {
                 "columns": columns,
-                "column_types": column_types,
-                "rows": [list(r) for r in rows],
+                "column_types": [_athena_column_type(t) for t in duck_types],
+                "rows": [[None if v is None else _datum_text(v, t) for v, t in zip(r, duck_types)] for r in rows],
             }
         finally:
             conn.close()
@@ -1219,9 +1251,114 @@ def _materialize_table_files(location, workdirs):
     return files
 
 
-def _datum_text(value):
+def _athena_column_type(duck_type):
+    text = str(duck_type).upper().strip()
+    if text.endswith("]"):
+        return "array"
+    if text.startswith("DECIMAL"):
+        return text.lower().replace(" ", "")
+    return _DUCKDB_TYPE_MAP.get(text.split("(")[0].strip(), "varchar")
+
+
+def _has_time_zone(duck_type):
+    return "TIME ZONE" in str(duck_type).upper()
+
+
+def _wire_projection(query, duck_types):
+    """A re-select that hands Python TIMESTAMPTZ as UTC wall time (no pytz needed) and INTERVAL
+    with its months kept apart, or None when no column needs it."""
+    if not any(_has_time_zone(t) or getattr(t, "id", None) == "interval" for t in duck_types):
+        return None
+    first = next((text for kind, text, _, _ in _sql_tokens(query) if kind != "punct" or text != "("), "")
+    if first not in ("select", "with", "values", "from"):
+        return None
+    exprs = []
+    for i, duck_type in enumerate(duck_types, 1):
+        if _has_time_zone(duck_type):
+            stripped = re.sub(r"TIMESTAMP WITH TIME ZONE", "TIMESTAMP", str(duck_type), flags=re.IGNORECASE)
+            exprs.append(f"CAST(#{i} AS {stripped})")
+        elif getattr(duck_type, "id", None) == "interval":
+            exprs.append(
+                f"{{'months': datepart('year', #{i}) * 12 + datepart('month', #{i}), 'days': datepart('day', #{i}), "
+                f"'micros': datepart('hour', #{i}) * 3600000000 + datepart('minute', #{i}) * 60000000 "
+                f"+ datepart('microsecond', #{i})}}"
+            )
+        else:
+            exprs.append(f"#{i}")
+    return f"SELECT {', '.join(exprs)} FROM (\n{query.strip().rstrip(';')}\n)"
+
+
+def _fraction(micros):
+    if micros == 0:
+        return ""
+    if micros % 1000 == 0:
+        return f".{micros // 1000:03d}"
+    return f".{micros:06d}"
+
+
+def _real_text(value):
+    packed = struct.pack("f", value)
+    for digits in range(1, 10):
+        candidate = float(f"{value:.{digits}g}")
+        if struct.pack("f", candidate) == packed:
+            return repr(candidate)
+    return repr(value)
+
+
+def _children(duck_type):
+    try:
+        return list(duck_type.children)
+    except Exception:
+        return []
+
+
+def _datum_text(value, duck_type=None):
+    if value is None:
+        return "null"
+    type_id = getattr(duck_type, "id", None)
     if isinstance(value, bool):
         return "true" if value else "false"
+    if isinstance(value, datetime.datetime):
+        text = (f"{value.year:04d}-{value.month:02d}-{value.day:02d} "
+                f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}{_fraction(value.microsecond)}")
+        return f"{text} UTC" if _has_time_zone(duck_type) else text
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, datetime.time):
+        return f"{value.hour:02d}:{value.minute:02d}:{value.second:02d}{_fraction(value.microsecond)}"
+    if type_id == "interval" and isinstance(value, dict):
+        months, days, micros = value["months"], value["days"], value["micros"]
+        if months and not days and not micros:
+            return f"{months // 12}-{months % 12}"
+        millis = days * 86400000 + micros // 1000
+        value = datetime.timedelta(milliseconds=millis)
+    if isinstance(value, datetime.timedelta):
+        millis = value.days * 86400000 + value.seconds * 1000 + value.microseconds // 1000
+        sign = "-" if millis < 0 else ""
+        days, rest = divmod(abs(millis), 86400000)
+        hours, rest = divmod(rest, 3600000)
+        minutes, rest = divmod(rest, 60000)
+        seconds, millis = divmod(rest, 1000)
+        return f"{sign}{days} {hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
+    if isinstance(value, decimal.Decimal):
+        return format(value, "f")
+    if isinstance(value, float):
+        return _real_text(value) if type_id == "float" else repr(value)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return " ".join(f"{b:02x}" for b in bytes(value))
+    children = _children(duck_type)
+    if isinstance(value, (list, tuple)):
+        child = children[0][1] if children else None
+        return "[" + ", ".join(_datum_text(v, child) for v in value) + "]"
+    if isinstance(value, dict):
+        if type_id == "map":
+            key_type, value_type = (children[0][1], children[1][1]) if len(children) == 2 else (None, None)
+            if list(value) == ["key", "value"] and isinstance(value["key"], list):
+                value = dict(zip(value["key"], value["value"]))
+            return "{" + ", ".join(
+                f"{_datum_text(k, key_type)}={_datum_text(v, value_type)}" for k, v in value.items()) + "}"
+        field_types = dict(children)
+        return "{" + ", ".join(f"{k}={_datum_text(v, field_types.get(k))}" for k, v in value.items()) + "}"
     return str(value)
 
 
@@ -1456,6 +1593,8 @@ async def _save_query_results(query_id):
     metadata_text = ",".join(results['columns']) + "\n" + ",".join(col_types)
     metadata_content = metadata_text.encode("utf-8")
 
+    if "ResultConfiguration" not in execution:
+        return
     output_location = execution["ResultConfiguration"]["OutputLocation"]
     p = urlparse(output_location)
     bucket_name = p.netloc
@@ -1534,7 +1673,9 @@ def _get_query_execution(data):
     execution = _executions.get(query_id)
     if not execution:
         return error_response_json(
-            "InvalidRequestException", f"Query {query_id} not found", 400
+            "InvalidRequestException", f"QueryExecution {query_id} was not found", 400,
+            extra={"AthenaErrorCode": "QUERY_EXECUTION_NOT_FOUND", "ErrorCode": "QUERY_EXECUTION_NOT_FOUND"},
+            message_key="Message",
         )
     return json_response({"QueryExecution": _execution_out(execution)})
 
@@ -1552,9 +1693,9 @@ def _get_query_results(data):
     state = execution["Status"]["State"]
     if state == "FAILED":
         return error_response_json(
-            "InvalidRequestException",
-            f"Query has failed: {execution['Status'].get('StateChangeReason', 'Unknown')}",
-            400,
+            "InvalidRequestException", "Query did not finish successfully. Final query state: FAILED", 400,
+            extra={"AthenaErrorCode": "INVALID_QUERY_EXECUTION_STATE", "ErrorCode": "INVALID_QUERY_EXECUTION_STATE"},
+            message_key="Message",
         )
     if state != "SUCCEEDED":
         return error_response_json(
@@ -1573,12 +1714,12 @@ def _get_query_results(data):
         except ValueError:
             pass
 
-    page_rows = rows[start_idx : start_idx + max_results]
-
     result_rows = []
-    # Only a DML result's first page carries Athena's header row of column names.
+    # Only a DML result's first page carries Athena's header row of column names, and it counts toward MaxResults.
     if execution.get("StatementType") == "DML" and start_idx == 0:
         result_rows.append({"Data": [{"VarCharValue": col} for col in columns]})
+    end_idx = start_idx + max_results - len(result_rows)
+    page_rows = rows[start_idx:end_idx]
     for row in page_rows:
         result_rows.append(
             # A NULL is a Datum with no VarCharValue.
@@ -1589,6 +1730,7 @@ def _get_query_results(data):
     for i, col in enumerate(columns):
         ctype = column_types[i] if i < len(column_types) else "varchar"
         precision, scale = _type_precision_scale(ctype)
+        ctype = ctype.split("(")[0]
         column_info.append(
             {
                 "CatalogName": "hive",
@@ -1600,7 +1742,7 @@ def _get_query_results(data):
                 "Precision": precision,
                 "Scale": scale,
                 "Nullable": "UNKNOWN",
-                "CaseSensitive": ctype == "varchar",
+                "CaseSensitive": ctype in ("varchar", "char"),
             }
         )
 
@@ -1612,31 +1754,26 @@ def _get_query_results(data):
         "UpdateCount": 0,
     }
 
-    end_idx = start_idx + max_results
     if end_idx < len(rows):
         response["NextToken"] = str(end_idx)
 
     return json_response(response)
 
 
+_PRECISION = {
+    "timestamp": 3, "timestamp with time zone": 3, "time": 3, "integer": 10, "int": 10, "bigint": 19,
+    "smallint": 5, "tinyint": 3, "double": 17, "float": 17, "varchar": 2147483647, "varbinary": 1073741824,
+}
+
+
 def _type_precision_scale(athena_type):
-    if athena_type in ("integer", "int"):
-        return 10, 0
-    if athena_type == "bigint":
-        return 19, 0
-    if athena_type == "smallint":
-        return 5, 0
-    if athena_type == "tinyint":
-        return 3, 0
-    if athena_type == "double":
-        return 17, 0
-    if athena_type == "float":
-        return 7, 0
-    if athena_type == "boolean":
-        return 0, 0
-    if athena_type == "decimal":
+    base, _, params = athena_type.partition("(")
+    numbers = [int(n) for n in re.findall(r"\d+", params)]
+    if base in ("decimal", "char") and numbers:
+        return numbers[0], numbers[1] if base == "decimal" and len(numbers) > 1 else 0
+    if base == "decimal":
         return 38, 0
-    return 0, 0
+    return _PRECISION.get(base, 0), 0
 
 
 def _stop_query_execution(data):
@@ -1664,6 +1801,8 @@ def _create_workgroup(data):
         return error_response_json(
             "InvalidRequestException", f"WorkGroup {name} already exists", 400
         )
+    if _results_conflict(data.get("Configuration", {})):
+        return _managed_and_result_configuration()
     _workgroups[name] = {
         "Name": name,
         "State": "ENABLED",
@@ -1687,6 +1826,24 @@ def _delete_workgroup(data):
     _workgroups.pop(name, None)
     _tags.pop(_arn_workgroup(name), None)
     return json_response({})
+
+
+def _managed_results(config):
+    managed = config.get("ManagedQueryResultsConfiguration") or {}
+    if not managed.get("Enabled"):
+        return None
+    return {k: managed[k] for k in ("Enabled", "EncryptionConfiguration") if k in managed}
+
+
+def _results_conflict(config):
+    return bool(_managed_results(config) and (config.get("ResultConfiguration") or {}).get("OutputLocation"))
+
+
+def _managed_and_result_configuration():
+    return error_response_json(
+        "InvalidRequestException", "ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together.",
+        400, extra={"AthenaErrorCode": "INVALID_INPUT", "ErrorCode": "INVALID_INPUT"}, message_key="Message",
+    )
 
 
 def _workgroup_not_found():
@@ -1728,7 +1885,15 @@ def _update_workgroup(data):
         return _workgroup_not_found()
     if "ConfigurationUpdates" in data:
         updates = data["ConfigurationUpdates"]
-        config = wg.setdefault("Configuration", {})
+        config = copy.deepcopy(wg.get("Configuration") or {})
+        if "ManagedQueryResultsConfigurationUpdates" in updates:
+            managed = config.setdefault("ManagedQueryResultsConfiguration", {})
+            mqu = updates["ManagedQueryResultsConfigurationUpdates"]
+            for key in ("Enabled", "EncryptionConfiguration"):
+                if key in mqu:
+                    managed[key] = mqu[key]
+            if mqu.get("RemoveEncryptionConfiguration"):
+                managed.pop("EncryptionConfiguration", None)
         if "ResultConfigurationUpdates" in updates:
             rc = config.setdefault("ResultConfiguration", {})
             rcu = updates["ResultConfigurationUpdates"]
@@ -1749,6 +1914,9 @@ def _update_workgroup(data):
         ):
             if ck in updates:
                 config[ck] = updates[ck]
+        if _results_conflict(config):
+            return _managed_and_result_configuration()
+        wg["Configuration"] = config
     if "Description" in data:
         wg["Description"] = data["Description"]
     if "State" in data:

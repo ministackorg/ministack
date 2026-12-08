@@ -14263,3 +14263,126 @@ def test_s3_list_parts_checksums_follow_the_upload(s3):
                 client.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
     finally:
         s3.delete_bucket(Bucket=bucket)
+
+
+def _it_config(config_id, tierings=(("ARCHIVE_ACCESS", 90),), **extra):
+    return {"Id": config_id, "Status": "Enabled",
+            "Tierings": [{"AccessTier": t, "Days": d} for t, d in tierings], **extra}
+
+
+def _it_error(call):
+    with pytest.raises(ClientError) as exc:
+        call()
+    err = exc.value.response["Error"]
+    return exc.value.response["ResponseMetadata"]["HTTPStatusCode"], err["Code"], err["Message"]
+
+
+def test_s3_intelligent_tiering_crud_and_list(s3):
+    bucket = f"it-crud-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    assert s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket)["IsTruncated"] is False
+    assert "IntelligentTieringConfigurationList" not in s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket)
+    filters = {
+        "b": {"Prefix": "logs/"},
+        "a": {"Tag": {"Key": "k", "Value": "v"}},
+        "c": {"And": {"Prefix": "p/", "Tags": [{"Key": "k1", "Value": "v1"}, {"Key": "k2", "Value": "v2"}]}},
+    }
+    for cid, flt in filters.items():
+        resp = s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id=cid, IntelligentTieringConfiguration=_it_config(
+                cid, (("DEEP_ARCHIVE_ACCESS", 365), ("ARCHIVE_ACCESS", 120)), Filter=flt))
+        assert resp["ResponseMetadata"]["HTTPStatusCode"] == 204
+    s3.put_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="d",
+                                                    IntelligentTieringConfiguration=_it_config("d"))
+    got = s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="c")["IntelligentTieringConfiguration"]
+    assert got == _it_config("c", (("DEEP_ARCHIVE_ACCESS", 365), ("ARCHIVE_ACCESS", 120)), Filter=filters["c"])
+    assert "Filter" not in s3.get_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="d")["IntelligentTieringConfiguration"]
+
+    raw = requests.get(f"{ENDPOINT}/{bucket}?intelligent-tiering&id=b")
+    assert raw.status_code == 200
+    assert raw.text.endswith(
+        '<IntelligentTieringConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>b</Id>'
+        '<Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status>'
+        '<Tiering><AccessTier>DEEP_ARCHIVE_ACCESS</AccessTier><Days>365</Days></Tiering>'
+        '<Tiering><AccessTier>ARCHIVE_ACCESS</AccessTier><Days>120</Days></Tiering>'
+        '</IntelligentTieringConfiguration>')
+
+    s3.put_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="d", IntelligentTieringConfiguration={**_it_config("d"), "Status": "Disabled"})
+    listed = s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket)
+    assert listed["IsTruncated"] is False
+    assert [c["Id"] for c in listed["IntelligentTieringConfigurationList"]] == ["a", "b", "c", "d"]
+    assert listed["IntelligentTieringConfigurationList"][3]["Status"] == "Disabled"
+
+    assert s3.delete_bucket_intelligent_tiering_configuration(
+        Bucket=bucket, Id="a")["ResponseMetadata"]["HTTPStatusCode"] == 204
+    missing = (404, "NoSuchConfiguration", "The specified configuration does not exist.")
+    assert _it_error(lambda: s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="a")) == missing
+    assert _it_error(lambda: s3.delete_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="a")) == missing
+    assert _it_error(lambda: s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket, ContinuationToken="bogus")) == (
+        400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+
+    s3.delete_bucket(Bucket=bucket)
+    s3.create_bucket(Bucket=bucket)
+    assert "IntelligentTieringConfigurationList" not in s3.list_bucket_intelligent_tiering_configurations(
+        Bucket=bucket)
+    s3.delete_bucket(Bucket=bucket)
+    for call in (lambda: s3.get_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.list_bucket_intelligent_tiering_configurations(Bucket=bucket),
+                 lambda: s3.delete_bucket_intelligent_tiering_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.put_bucket_intelligent_tiering_configuration(
+                     Bucket=bucket, Id="b", IntelligentTieringConfiguration=_it_config("b"))):
+        assert _it_error(call)[:2] == (404, "NoSuchBucket")
+
+
+def test_s3_intelligent_tiering_validation(s3):
+    bucket = f"it-val-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    malformed = (400, "MalformedXML",
+                 "The XML you provided was not well-formed or did not validate against our published schema")
+
+    def put(cid="c", config=None):
+        return _it_error(lambda: s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id=cid, IntelligentTieringConfiguration=config or _it_config(cid)))
+
+    def tier_error(message):
+        return 400, "InvalidAccessTier", message
+
+    try:
+        assert put("c", _it_config("other")) == malformed
+        assert put(config={"Id": "c", "Status": "Enabled", "Tierings": []}) == malformed
+        assert put(config=_it_config("c", (("FREQUENT_ACCESS", 90),))) == malformed
+        assert put(config={**_it_config("c"), "Status": "On"}) == malformed
+        assert put(config=_it_config("c", Filter={"Prefix": "p", "Tag": {"Key": "k", "Value": "v"}})) == malformed
+        assert put(config=_it_config("c", Filter={})) == malformed
+
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 89),))) == tier_error(
+            "Days specified in ARCHIVE_ACCESS tier should not be less than 90.")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 731),))) == tier_error(
+            "Days specified in ARCHIVE_ACCESS tier should not be more than 730.")
+        assert put(config=_it_config("c", (("DEEP_ARCHIVE_ACCESS", 179),))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS tier should not be less than 180.")
+        assert put(config=_it_config("c", (("DEEP_ARCHIVE_ACCESS", 731),))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS tier should not be more than 730.")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 200), ("DEEP_ARCHIVE_ACCESS", 200)))) == tier_error(
+            "Days specified in DEEP_ARCHIVE_ACCESS should be greater than days specified in ARCHIVE_ACCESS")
+        assert put(config=_it_config("c", (("ARCHIVE_ACCESS", 90), ("ARCHIVE_ACCESS", 100)))) == tier_error(
+            "All Access Tiers in a configuration must be unique. Found duplicate entry for ARCHIVE_ACCESS.")
+
+        assert put(config=_it_config("c", Filter={"And": {"Prefix": "p"}})) == (
+            400, "InvalidAnd",
+            "Number of Prefixes and Tags combined cannot be less than 2. And cannot contain less than 2 elements.")
+
+        assert put("x" * 65) == (
+            400, "InvalidConfigId",
+            "Config Id should be more than 1 character and less than 64 characters in length.")
+        assert put("bad/id") == (400, "InvalidConfigId", "Config Id does not match the pattern ^[a-zA-Z0-9\\-_.]+$")
+        s3.put_bucket_intelligent_tiering_configuration(
+            Bucket=bucket, Id="x" * 64, IntelligentTieringConfiguration=_it_config("x" * 64))
+        assert [c["Id"] for c in s3.list_bucket_intelligent_tiering_configurations(
+            Bucket=bucket)["IntelligentTieringConfigurationList"]] == ["x" * 64]
+    finally:
+        s3.delete_bucket(Bucket=bucket)
