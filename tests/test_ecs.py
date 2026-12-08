@@ -4929,6 +4929,91 @@ def test_ecs_container_runs_the_task_definitions_entry_point(ecs):
         ecs.delete_cluster(cluster=cluster)
 
 
+def test_ecs_stop_task_before_the_container_runs_reports_no_exit_code(monkeypatch):
+    """A task stopped while its image is still being pulled stops with no container exitCode, as on AWS
+    (StopTask right after RunTask: container STOPPED with no exitCode, us-east-2 capture)."""
+    import threading
+
+    from ministack.services import ecs as _ecs
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class FakeContainer:
+        id = "stop-before-run-container"
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}, "State": {"ExitCode": 0}}
+
+        def reload(self):
+            pass
+
+        def stop(self, timeout=5):
+            self.status = "exited"
+
+        def remove(self, **kwargs):
+            pass
+
+    class FakeContainers:
+        def get(self, name):
+            raise Exception("not found")
+
+        def list(self, *args, **kwargs):
+            return []
+
+        def run(self, image, **kwargs):
+            started.set()
+            assert release.wait(timeout=5)
+            return FakeContainer()
+
+    monkeypatch.setattr(_ecs, "_get_docker", lambda: SimpleNamespace(containers=FakeContainers()))
+    _ecs._register_task_definition({
+        "family": "stop-before-run-td",
+        "containerDefinitions": [{"name": "app", "image": "busybox"}],
+    })
+    task = json.loads(_ecs._run_task({
+        "cluster": "stop-before-run-c", "taskDefinition": "stop-before-run-td"})[2])["tasks"][0]
+    try:
+        assert started.wait(timeout=2)
+        stopped = json.loads(_ecs._stop_task({"cluster": "stop-before-run-c", "task": task["taskArn"]})[2])["task"]
+    finally:
+        release.set()
+    assert stopped["lastStatus"] == "STOPPED"
+    assert stopped["stopCode"] == "UserInitiated"
+    assert stopped["containers"][0]["lastStatus"] == "STOPPED"
+    assert "exitCode" not in stopped["containers"][0]
+
+
+@pytest.mark.data_plane
+def test_ecs_stop_task_reports_the_running_containers_exit_code(ecs):
+    """StopTask is docker stop: a process that ignores SIGTERM is killed (137), one that handles it
+    exits with its own code (us-east-2 capture: 137 for sleep, 7 for a shell that traps TERM)."""
+    cluster = f"stop-exit-{_uuid_mod.uuid4().hex[:8]}"
+    ecs.create_cluster(clusterName=cluster)
+    commands = {"sleep": ["sleep", "600"], "trap": ["sh", "-c", "trap 'exit 7' TERM; while true; do sleep 1; done"]}
+    arns = {}
+    try:
+        for name, command in commands.items():
+            ecs.register_task_definition(family=f"{cluster}-{name}", containerDefinitions=[{
+                "name": "app", "image": "alpine:latest", "essential": True, "command": command}])
+            arns[name] = ecs.run_task(cluster=cluster, taskDefinition=f"{cluster}-{name}")["tasks"][0]["taskArn"]
+
+        def task(name):
+            return ecs.describe_tasks(cluster=cluster, tasks=[arns[name]])["tasks"][0]
+
+        for name in commands:
+            _wait_until(lambda: task(name)["lastStatus"] == "RUNNING", timeout=60)
+            ecs.stop_task(cluster=cluster, task=arns[name])
+        assert task("sleep")["containers"][0]["exitCode"] == 137
+        assert task("trap")["containers"][0]["exitCode"] == 7
+        assert {task(name)["stopCode"] for name in commands} == {"UserInitiated"}
+    finally:
+        for name in arns:
+            ecs.stop_task(cluster=cluster, task=arns[name])
+        for name in commands:
+            ecs.deregister_task_definition(taskDefinition=f"{cluster}-{name}:1")
+        ecs.delete_cluster(cluster=cluster)
+
+
 # ---- Gateways, gateway routes and Express gateway services ----
 _endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
 _NO_GATEWAY = "You are not authorized to perform this operation on the specified gateway, or it does not exist."
