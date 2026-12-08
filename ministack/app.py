@@ -3200,12 +3200,16 @@ async def _dispatch_service_request(
             body = inflated
             routing_params = _routing_params(method, path, headers, body, query_params)
 
+    athena_rest = False
     if service == "athena" and not headers.get("x-amz-target"):
         rest = _get_module("athena").rest_json_request(method, path, query_params, body)
         if rest is not None:
+            athena_rest = True
             headers = {**headers, "x-amz-target": rest[0]}
             body = rest[1]
             routing_params = _routing_params(method, path, headers, body, query_params)
+        elif path != "/":
+            return 404, {}, b"<UnknownOperationException/>\n"
 
     region = extract_region(headers)
 
@@ -3494,8 +3498,11 @@ async def _dispatch_service_request(
     # protocol — normalize any generic envelope the service emitted to the
     # wire value (evidence: diffs against committed real-AWS wire captures;
     # multi-region for the success path).
-    fix_error_content_type(service, status, resp_headers)
-    fix_success_content_type(service, status, resp_headers)
+    if service == "athena":
+        resp_body = _get_module("athena").wire_response(status, resp_headers, resp_body, athena_rest)
+    else:
+        fix_error_content_type(service, status, resp_headers)
+        fix_success_content_type(service, status, resp_headers)
 
     _maybe_record_cloudtrail(service, method, path, headers, body, query_params, request_id, region)
 
