@@ -2541,6 +2541,8 @@ def request_field_context(service: str, iam_action: str, body: bytes, params: di
             owner = subscription_owner(_query_param(params, "SubscriptionArn"))
             if owner:
                 context["ministack:subscriptionowner"] = owner
+            else:
+                context["ministack:subscriptionmissing"] = "true"
     elif service == "ec2":
         context["ec2:Region"] = region
     elif service == "iam":

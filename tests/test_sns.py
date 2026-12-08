@@ -2633,6 +2633,33 @@ def test_sns_subscription_owner_in_another_account_needs_only_its_identity_polic
 
 
 
+@pytest.mark.auth_contract
+def test_sns_gone_subscription_in_another_account_answers_not_found(auth_enabled):
+    """A subscriber in another account gets NotFound for its subscription once it is gone (#2952)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    other = "444455556666"
+    sns_a, iam_b = _auth_client("sns"), _auth_client("iam", other)
+    topic = sns_a.create_topic(Name=f"gone-topic-{suffix}")["TopicArn"]
+    owner = iam_b.create_user(UserName=f"gone-{suffix}")["User"]["Arn"]
+    iam_b.put_user_policy(UserName=f"gone-{suffix}", PolicyName="p", PolicyDocument=json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Resource": [topic, f"{topic}:*"], "Action": [
+            "sns:Subscribe", "sns:GetSubscriptionAttributes", "sns:SetSubscriptionAttributes", "sns:Unsubscribe"]}]}))
+    key = iam_b.create_access_key(UserName=f"gone-{suffix}")["AccessKey"]
+    sns_a.set_topic_attributes(TopicArn=topic, AttributeName="Policy", AttributeValue=json.dumps(
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": owner},
+                                                 "Action": "sns:Subscribe", "Resource": topic}]}))
+    _auth_client("sqs", other).create_queue(QueueName=f"gone-q-{suffix}")
+    sns = _auth_client("sns", key["AccessKeyId"], key["SecretAccessKey"])
+    sub = sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=f"arn:aws:sqs:us-east-1:{other}:gone-q-{suffix}",
+                        ReturnSubscriptionArn=True)["SubscriptionArn"]
+    assert _auth_call(sns.unsubscribe, SubscriptionArn=sub) == "OK"
+    for arn in (sub, f"{topic}:{_uuid_mod.uuid4()}"):
+        assert _auth_call(sns.get_subscription_attributes, SubscriptionArn=arn) == "NotFound"
+        assert _auth_call(sns.set_subscription_attributes, SubscriptionArn=arn, AttributeName="RawMessageDelivery",
+                          AttributeValue="true") == "NotFound"
+        assert _auth_call(sns.unsubscribe, SubscriptionArn=arn) == "OK"
+
+
 def test_sns_topic_policy_cannot_name_subscription_actions(sns):
     """SetTopicAttributes refuses a policy naming an action on subscriptions (AWS capture, #2839)."""
     topic = sns.create_topic(Name=f"scope-{_uuid_mod.uuid4().hex[:8]}")["TopicArn"]
