@@ -92,6 +92,16 @@ def sqs_policy_allow_s3(queue_arn, bucket, account):
                 "StringEquals": {"aws:SourceAccount": account}}}]}
 
 
+def sqs_policy_allow_events(queue_arn):
+    """Queue policy document letting EventBridge rules deliver to the queue; without it a rule cannot, even in the same account."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "events", "Effect": "Allow",
+            "Principal": {"Service": "events.amazonaws.com"},
+            "Action": "sqs:SendMessage", "Resource": queue_arn}]}
+
+
 def sqs_policy_allow_sns(queue_arn, topic_arn):
     """Queue policy document letting one SNS topic fan out to the queue.
 

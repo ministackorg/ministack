@@ -2666,3 +2666,51 @@ def test_sns_topic_policy_statement_ids_must_be_unique(sns):
         sns.create_topic(Name=f"sidc-{_uuid_mod.uuid4().hex[:8]}", Attributes={"Policy": policy("A", "A")})
     assert exc.value.response["Error"]["Message"] == (
         "Invalid parameter: Attributes Reason: Every policy statement must have a unique ID")
+
+
+def test_sns_subscribe_repeat_matches_aws(sns, sqs):
+    """eu-north-1 capture: Protocol is case-insensitive, a repeat returns the same subscription unless an
+    attribute differs, and a pending repeat answers "pending confirmation" without ReturnSubscriptionArn."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    topic = sns.create_topic(Name=f"sub-repeat-{slug}")["TopicArn"]
+    url = sqs.create_queue(QueueName=f"sub-repeat-{slug}")["QueueUrl"]
+    queue = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+
+    def sub(protocol="sqs", endpoint=queue, **attrs):
+        return sns.subscribe(TopicArn=topic, Protocol=protocol, Endpoint=endpoint, Attributes=attrs,
+                             ReturnSubscriptionArn=True)["SubscriptionArn"]
+
+    def refused(*args, **attrs):
+        with pytest.raises(ClientError) as exc:
+            sub(*args, **attrs)
+        return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+    differs = ("InvalidParameter", "Invalid parameter: Attributes Reason: Subscription already exists with different attributes")
+    try:
+        arn = sub(RawMessageDelivery="true")
+        assert {sub("SQS"), sub("Sqs"), sub("SQS", RawMessageDelivery="TRUE"), sub(FilterPolicyScope="MessageBody"),
+                sub(FilterPolicy="{}")} == {arn}
+        assert [s["Protocol"] for s in sns.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"]] == ["sqs"]
+        assert refused(RawMessageDelivery="false") == differs
+        assert refused(FilterPolicy='{"a":["b"]}') == differs
+        assert refused(RedrivePolicy=json.dumps({"deadLetterTargetArn": queue})) == differs
+        assert refused("SQS2") == ("InvalidParameter",
+                                   "Invalid parameter: Amazon SNS does not support this protocol string: SQS2")
+        assert refused(RawMessageDelivery="true", Nope="x") == ("InvalidParameter",
+                                                                "Invalid parameter: Attributes Reason: Unknown attribute Nope")
+        assert refused(RawMessageDelivery="maybe") == (
+            "InvalidParameter", "Invalid parameter: Attributes Reason: RawMessageDelivery: Invalid value [maybe]. Must be true or false.")
+        sns.set_subscription_attributes(SubscriptionArn=arn, AttributeName="FilterPolicy", AttributeValue='{"a":["b"]}')
+        assert refused(FilterPolicy='{"a":["b"]}') == differs
+
+        endpoint = f"http://127.0.0.1:9/sub-repeat-{slug}"
+        pending = sub("http", endpoint)
+        assert pending.startswith(topic + ":")
+        assert sub("HTTP", endpoint) == pending
+        assert sns.subscribe(TopicArn=topic, Protocol="http", Endpoint=endpoint)["SubscriptionArn"] == "pending confirmation"
+        assert refused("http", endpoint, RawMessageDelivery="true") == differs
+        listed = sns.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"]
+        assert sorted(s["SubscriptionArn"] for s in listed) == sorted([arn, "PendingConfirmation"])
+    finally:
+        sns.delete_topic(TopicArn=topic)
+        sqs.delete_queue(QueueUrl=url)

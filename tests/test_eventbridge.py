@@ -8,7 +8,7 @@ import zipfile
 import boto3
 import pytest
 from botocore.exceptions import ClientError
-from conftest import sqs_policy_allow_sns
+from conftest import sqs_policy_allow_events, sqs_policy_allow_sns
 
 _ENDPOINT = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
 
@@ -6013,6 +6013,7 @@ def xa():
 
     url = owner_sqs.create_queue(QueueName=f"xa-q-{slug}")["QueueUrl"]
     queue_arn = owner_sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    owner_sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(sqs_policy_allow_events(queue_arn))})
 
     def route(name):
         owner_eb.put_rule(Name=f"{name}-rule", EventBusName=name, EventPattern=json.dumps({"detail-type": ["xa"]}))
@@ -6508,6 +6509,62 @@ def test_rule_to_queue_whose_policy_denies_events_goes_to_target_dlq(eb, sqs, au
 
 
 @pytest.mark.auth_contract
+@pytest.mark.parametrize("policy", ["none", "other-principal", "other-rule", "this-rule"])
+def test_rule_to_queue_whose_policy_does_not_allow_events_goes_to_target_dlq(eb, sqs, auth_enabled, policy):
+    """Captured on AWS: under AUTH=true a same-account queue with no policy, or a policy that does not
+    allow events.amazonaws.com for this rule, takes nothing; the DLQ gets NO_PERMISSIONS. AUTH=false delivers."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    bus, rule = f"qn-bus-{slug}", f"qn-rule-{slug}"
+    url = sqs.create_queue(QueueName=f"qn-q-{slug}")["QueueUrl"]
+    dlq = sqs.create_queue(QueueName=f"qn-dlq-{slug}")["QueueUrl"]
+    arn, dlq_arn = (sqs.get_queue_attributes(QueueUrl=u, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+                    for u in (url, dlq))
+    eb.create_event_bus(Name=bus)
+
+    def allow(resource, principal, source=None):
+        st = {"Effect": "Allow", "Principal": principal, "Action": "sqs:SendMessage", "Resource": resource}
+        if source:
+            st["Condition"] = {"ArnEquals": {"aws:SourceArn": source}}
+        return json.dumps({"Version": "2012-10-17", "Statement": [st]})
+
+    try:
+        rule_arn = eb.put_rule(Name=rule, EventBusName=bus, EventPattern=json.dumps({"source": ["qn.test"]}))["RuleArn"]
+        events = {"Service": "events.amazonaws.com"}
+        queue_policy = {"none": None, "other-principal": allow(arn, {"AWS": "arn:aws:iam::000000000000:root"}),
+                        "other-rule": allow(arn, events, rule_arn.rsplit("/", 1)[0] + "/some-other-rule"),
+                        "this-rule": allow(arn, events, rule_arn)}[policy]
+        if queue_policy:
+            sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": queue_policy})
+        sqs.set_queue_attributes(QueueUrl=dlq, Attributes={"Policy": allow(dlq_arn, events)})
+        eb.put_targets(Rule=rule, EventBusName=bus,
+                       Targets=[{"Id": "q", "Arn": arn, "DeadLetterConfig": {"Arn": dlq_arn}, "InputPath": "$.detail"}])
+        eb.put_events(Entries=[{"EventBusName": bus, "Source": "qn.test", "DetailType": "qn",
+                                "Detail": json.dumps({"marker": slug})}])
+        received = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", [])
+        failed = sqs.receive_message(QueueUrl=dlq, MaxNumberOfMessages=10, WaitTimeSeconds=1,
+                                     MessageAttributeNames=["All"]).get("Messages", [])
+        if not auth_enabled or policy == "this-rule":
+            assert [json.loads(m["Body"]) for m in received] == [{"marker": slug}] and failed == []
+            return
+        assert received == []
+        [msg] = failed
+        assert json.loads(msg["Body"]) == {"marker": slug}
+        attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
+        assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
+        assert attrs["ERROR_MESSAGE"].startswith(
+            f"User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: {arn} because no "
+            "resource-based policy allows the sqs:sendmessage action (Service: AmazonSQS; Status Code: 403; "
+            "Error Code: AccessDenied; Request ID: ")
+        assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
+    finally:
+        eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["q"])
+        eb.delete_rule(Name=rule, EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+        for u in (url, dlq):
+            sqs.delete_queue(QueueUrl=u)
+
+
+@pytest.mark.auth_contract
 def test_rule_does_not_deliver_to_queue_in_another_account_and_region(xt, auth_enabled):
     """Rule and target must share a region; a target in another account and region is accepted but not reached."""
     other = _xa_client("sqs", _XA_PUBLISHER)
@@ -6574,6 +6631,7 @@ def fwd():
         arn = events.create_event_bus(Name=name)["EventBusArn"]
         url = sqs.create_queue(QueueName=name)["QueueUrl"]
         queue_arn = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps(sqs_policy_allow_events(queue_arn))})
         events.put_rule(Name=f"{name}-sink", EventBusName=name, EventPattern=json.dumps({"detail-type": ["fwd"]}))
         events.put_targets(Rule=f"{name}-sink", EventBusName=name, Targets=[{"Id": "q", "Arn": queue_arn}])
         if policy is not None:
