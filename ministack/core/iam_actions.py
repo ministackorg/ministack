@@ -37,6 +37,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "appsync": "appsync",
     "appsync-events": "appsync",
     "athena": "athena",
+    "application-autoscaling": "application-autoscaling",
     "autoscaling": "autoscaling",
     "backup": "backup",
     "batch": "batch",
