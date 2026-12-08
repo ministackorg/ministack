@@ -1011,10 +1011,12 @@ def test_athena_header_row_only_on_first_page(athena, glue, monkeypatch, tmp_pat
     _seed_users(monkeypatch, tmp_path, glue, db_name)
     query_id, execution = _run_to_completion(athena, "SELECT id FROM users ORDER BY id", db_name)
     assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
-    first = athena.get_query_results(QueryExecutionId=query_id, MaxResults=1)
+    first = athena.get_query_results(QueryExecutionId=query_id, MaxResults=2)
     assert [r["Data"][0]["VarCharValue"] for r in first["ResultSet"]["Rows"]] == ["id", "1"]
-    second = athena.get_query_results(QueryExecutionId=query_id, MaxResults=1, NextToken=first["NextToken"])
+    assert first["UpdateCount"] == 0
+    second = athena.get_query_results(QueryExecutionId=query_id, MaxResults=2, NextToken=first["NextToken"])
     assert [r["Data"][0]["VarCharValue"] for r in second["ResultSet"]["Rows"]] == ["2"]
+    assert "NextToken" not in second
 
 
 def test_athena_create_and_drop_table_apply_to_glue(athena, glue, monkeypatch, tmp_path):
@@ -1546,4 +1548,179 @@ def test_athena_rest_json_routes():
     finally:
         assert _athena_rest("DELETE", f"/workgroups/{name}?RecursiveDeleteOption=true")[0] == 200
     status, error = _athena_rest("GET", f"/workgroups/{name}")
-    assert (status, error["__type"]) == (400, "InvalidRequestException")
+    assert (status, error["Message"]) == (400, "WorkGroup is not found.")
+
+
+def _athena_raw(method, path, headers, body):
+    import urllib.error
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    request = AWSRequest(method=method, url=endpoint + path, data=body, headers=headers)
+    SigV4Auth(Credentials("test", "test"), "athena", "us-east-1").add_auth(request)
+    prepared = request.prepare()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                prepared.url, data=body, headers=dict(prepared.headers), method=method)) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+def test_athena_answers_in_the_request_protocol():
+    """JSON 1.1 keeps __type in the body, REST-JSON names the error only in x-amzn-ErrorType, whatever botocore declares."""
+    target = {"Content-Type": "application/x-amz-json-1.1"}
+    status, headers, body = _athena_raw("POST", "/", {**target, "X-Amz-Target": "AmazonAthena.GetQueryExecution"}, b'{"QueryExecutionId": "nope"}')
+    assert (status, headers["Content-Type"], headers.get("x-amzn-ErrorType")) == (400, "application/x-amz-json-1.1", None)
+    assert json.loads(body) == {"__type": "InvalidRequestException", "AthenaErrorCode": "QUERY_EXECUTION_NOT_FOUND",
+                                "ErrorCode": "QUERY_EXECUTION_NOT_FOUND", "Message": "QueryExecution nope was not found"}
+    status, headers, body = _athena_raw("POST", "/", {**target, "X-Amz-Target": "AmazonAthena.NoSuchOperation"}, b"{}")
+    assert (status, json.loads(body)) == (400, {"__type": "UnknownOperationException"})
+    status, headers, _ = _athena_raw("POST", "/", {**target, "X-Amz-Target": "AmazonAthena.ListWorkGroups"}, b"{}")
+    assert (status, headers["Content-Type"]) == (200, "application/x-amz-json-1.1")
+
+    status, headers, _ = _athena_raw("GET", "/workgroups", {}, None)
+    assert (status, headers["Content-Type"]) == (200, "application/json")
+    status, headers, body = _athena_raw("GET", "/query-executions/nope", {}, None)
+    assert (status, headers["Content-Type"]) == (400, "application/json")
+    assert headers["x-amzn-ErrorType"] == "InvalidRequestException:http://internal.amazon.com/coral/com.amazonaws.aws751.webservice/"
+    assert json.loads(body) == {"AthenaErrorCode": "QUERY_EXECUTION_NOT_FOUND", "ErrorCode": "QUERY_EXECUTION_NOT_FOUND",
+                                "Message": "QueryExecution nope was not found"}
+    status, headers, body = _athena_raw("GET", "/nosuchroute", {}, None)
+    assert (status, body) == (404, b"<UnknownOperationException/>\n")
+
+
+def _finish(athena, query_id):
+    for _ in range(100):
+        execution = athena.get_query_execution(QueryExecutionId=query_id)["QueryExecution"]
+        if execution["Status"]["State"] in ("SUCCEEDED", "FAILED", "CANCELLED"):
+            return execution
+        time.sleep(0.1)
+    return execution
+
+
+_MANAGED_CONFLICT = "ManagedQueryResultsConfiguration and ResultConfiguration cannot be set together."
+
+
+def _assert_managed_conflict(exc):
+    response = exc.value.response
+    assert (response["Error"]["Code"], response["Error"]["Message"], response["AthenaErrorCode"]) == (
+        "InvalidRequestException", _MANAGED_CONFLICT, "INVALID_INPUT")
+    assert response["ResponseMetadata"]["HTTPStatusCode"] == 400
+
+
+def test_athena_managed_results_workgroup_refuses_result_configuration(athena):
+    name = f"wg-managed-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        athena.create_work_group(Name=name, Configuration={
+            "ManagedQueryResultsConfiguration": {"Enabled": True},
+            "ResultConfiguration": {"OutputLocation": "s3://athena-results/"}})
+    _assert_managed_conflict(exc)
+    with pytest.raises(ClientError):
+        athena.get_work_group(WorkGroup=name)
+
+    plain = f"wg-plain-{_uuid_mod.uuid4().hex[:8]}"
+    athena.create_work_group(Name=plain, Configuration={"ResultConfiguration": {"OutputLocation": "s3://athena-results/"}})
+    try:
+        with pytest.raises(ClientError) as exc:
+            athena.update_work_group(WorkGroup=plain, ConfigurationUpdates={
+                "ManagedQueryResultsConfigurationUpdates": {"Enabled": True}})
+        _assert_managed_conflict(exc)
+        config = athena.get_work_group(WorkGroup=plain)["WorkGroup"]["Configuration"]
+        assert "ManagedQueryResultsConfiguration" not in config
+    finally:
+        athena.delete_work_group(WorkGroup=plain, RecursiveDeleteOption=True)
+
+
+@pytest.mark.parametrize("enforce", [True, False])
+def test_athena_managed_results_workgroup_runs_queries(athena, s3, enforce):
+    name = f"wg-managed-{_uuid_mod.uuid4().hex[:8]}"
+    athena.create_work_group(Name=name, Configuration={
+        "ManagedQueryResultsConfiguration": {"Enabled": True}, "EnforceWorkGroupConfiguration": enforce})
+    try:
+        config = athena.get_work_group(WorkGroup=name)["WorkGroup"]["Configuration"]
+        assert config["ManagedQueryResultsConfiguration"] == {"Enabled": True}
+        with pytest.raises(ClientError) as exc:
+            athena.start_query_execution(QueryString="SELECT 1", WorkGroup=name,
+                                         ResultConfiguration={"OutputLocation": "s3://athena-results/"})
+        _assert_managed_conflict(exc)
+
+        query_id = athena.start_query_execution(QueryString="SELECT 7 AS n", WorkGroup=name)["QueryExecutionId"]
+        execution = _finish(athena, query_id)
+        assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
+        assert execution["ManagedQueryResultsConfiguration"] == {"Enabled": True}
+        assert "ResultConfiguration" not in execution
+        batch = athena.batch_get_query_execution(QueryExecutionIds=[query_id])["QueryExecutions"][0]
+        assert batch["ManagedQueryResultsConfiguration"] == {"Enabled": True}
+        assert "ResultConfiguration" not in batch
+        rows = athena.get_query_results(QueryExecutionId=query_id)["ResultSet"]["Rows"]
+        assert rows == [{"Data": [{"VarCharValue": "n"}]}, {"Data": [{"VarCharValue": "7"}]}]
+        keys = [o["Key"] for o in s3.list_objects_v2(Bucket="athena-results").get("Contents", [])]
+        assert not [k for k in keys if query_id in k]
+    finally:
+        athena.delete_work_group(WorkGroup=name, RecursiveDeleteOption=True)
+
+
+def test_athena_get_query_results_on_failed_query(athena):
+    query_id = athena.start_query_execution(QueryString="SELECT * FROM ath_no_such_table_xyz")["QueryExecutionId"]
+    assert _finish(athena, query_id)["Status"]["State"] == "FAILED"
+    with pytest.raises(ClientError) as exc:
+        athena.get_query_results(QueryExecutionId=query_id)
+    response = exc.value.response
+    assert (response["Error"]["Code"], response["Error"]["Message"], response["AthenaErrorCode"]) == (
+        "InvalidRequestException", "Query did not finish successfully. Final query state: FAILED",
+        "INVALID_QUERY_EXECUTION_STATE")
+    assert response["ResponseMetadata"]["HTTPStatusCode"] == 400
+
+
+_RENDERED = [
+    ("TIMESTAMP '2026-09-06 08:19:57.182'", "2026-09-06 08:19:57.182", "timestamp", 3, 0),
+    ("TIMESTAMP '2026-09-06 08:19:57'", "2026-09-06 08:19:57", "timestamp", 3, 0),
+    ("TIMESTAMP '2026-09-06 08:19:57.100'", "2026-09-06 08:19:57.100", "timestamp", 3, 0),
+    ("TIMESTAMP '2026-09-06 08:19:57.123456'", "2026-09-06 08:19:57.123456", "timestamp", 3, 0),
+    ("TIMESTAMPTZ '2026-09-06 08:19:57.182+00'", "2026-09-06 08:19:57.182 UTC", "timestamp with time zone", 3, 0),
+    ("DATE '2026-09-06'", "2026-09-06", "date", 0, 0),
+    ("TIME '08:19:57.182'", "08:19:57.182", "time", 3, 0),
+    ("1", "1", "integer", 10, 0),
+    ("9007199254740993", "9007199254740993", "bigint", 19, 0),
+    ("CAST(1 AS SMALLINT)", "1", "smallint", 5, 0),
+    ("CAST(1 AS TINYINT)", "1", "tinyint", 3, 0),
+    ("CAST(1.5 AS DOUBLE)", "1.5", "double", 17, 0),
+    ("CAST(1.25 AS REAL)", "1.25", "float", 17, 0),
+    ("CAST(12.34 AS DECIMAL(5,3))", "12.340", "decimal", 5, 3),
+    ("true", "true", "boolean", 0, 0),
+    ("'x'", "x", "varchar", 2147483647, 0),
+    ("from_hex('0102')", "01 02", "varbinary", 1073741824, 0),
+    ("[1, 2]", "[1, 2]", "array", 0, 0),
+    ("MAP {'a': 1}", "{a=1}", "map", 0, 0),
+    ("{'x': 1, 'y': 'a'}", "{x=1, y=a}", "row", 0, 0),
+    ("CAST('{\"a\":1}' AS JSON)", '{"a":1}', "json", 0, 0),
+    ("INTERVAL 2 DAY", "2 00:00:00.000", None, None, None),
+    ("INTERVAL 3 MONTH", "0-3", None, None, None),
+    ("[TIMESTAMP '2026-09-06 08:19:57.182']", "[2026-09-06 08:19:57.182]", "array", 0, 0),
+]
+
+
+def test_athena_query_results_render_like_athena(athena):
+    select = ", ".join(f"{expr} AS c{i}" for i, (expr, *_) in enumerate(_RENDERED)) + ", NULL AS nul"
+    query_id = athena.start_query_execution(QueryString=f"SELECT {select}")["QueryExecutionId"]
+    execution = _finish(athena, query_id)
+    assert execution["Status"]["State"] == "SUCCEEDED", execution["Status"]
+    result = athena.get_query_results(QueryExecutionId=query_id)
+    assert result["UpdateCount"] == 0 and "NextToken" not in result
+    header, row = result["ResultSet"]["Rows"]
+    assert header["Data"][:-1] == [{"VarCharValue": f"c{i}"} for i in range(len(_RENDERED))]
+    assert row["Data"][-1] == {}
+    assert [d["VarCharValue"] for d in row["Data"][:-1]] == [rendered for _, rendered, *_ in _RENDERED]
+    info = result["ResultSet"]["ResultSetMetadata"]["ColumnInfo"]
+    for column, (_, _, athena_type, precision, scale) in zip(info, _RENDERED):
+        assert (column["CatalogName"], column["SchemaName"], column["TableName"], column["Nullable"]) == (
+            "hive", "", "", "UNKNOWN")
+        assert column["Name"] == column["Label"]
+        if athena_type is not None:
+            assert (column["Type"], column["Precision"], column["Scale"], column["CaseSensitive"]) == (
+                athena_type, precision, scale, athena_type == "varchar"), column["Name"]
