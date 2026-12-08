@@ -479,6 +479,86 @@ def test_ecs_run_task_metadata_v4(ecs):
     assert success, "Task should transition to STOPPED"
 
 
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_awsvpc_task_containers_share_localhost(ecs):
+    import docker
+    client = docker.from_env()
+    ecs.create_cluster(clusterName="netns-c")
+    ecs.register_task_definition(
+        family="netns-td",
+        networkMode="awsvpc",
+        requiresCompatibilities=["FARGATE"],
+        cpu="256",
+        memory="512",
+        containerDefinitions=[
+            {"name": "web", "image": "nginx:alpine", "essential": True},
+            {"name": "client", "image": "alpine:3", "essential": False,
+             "command": ["sh", "-c", "sleep 5; wget -q -O /dev/null -T 5 http://localhost:80 "
+                         "&& echo REACHED || echo FAILED"]},
+            {"name": "meta", "image": "alpine:3", "essential": False,
+             "command": ["sh", "-c", 'sleep 5; wget -q -O - "$ECS_CONTAINER_METADATA_URI_V4/task"; echo; echo METAEND']},
+        ],
+    )
+    task_arn = ecs.run_task(
+        cluster="netns-c", taskDefinition="netns-td", launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": ["subnet-test"]}},
+    )["tasks"][0]["taskArn"]
+    prefix = f"ministack-ecs-{task_arn.rsplit('/', 1)[-1][:8]}"
+
+    def logs(name):
+        try:
+            return client.containers.get(f"{prefix}-{name}").logs().decode()
+        except docker.errors.NotFound:
+            return ""
+
+    _wait_until(lambda: "REACHED" in logs("client") or "FAILED" in logs("client"), timeout=120)
+    assert "REACHED" in logs("client")
+    _wait_until(lambda: "METAEND" in logs("meta"), timeout=30)
+    meta = json.loads(logs("meta").split("METAEND")[0].strip())
+    assert meta["Limits"] == {"CPU": 0.25, "Memory": 512}
+    assert [c["Name"] for c in meta["Containers"]] == ["web", "client", "meta"]
+
+    task = ecs.describe_tasks(cluster="netns-c", tasks=[task_arn])["tasks"][0]
+    assert [c["name"] for c in task["containers"]] == ["web", "client", "meta"]
+    task_ip = {d["name"]: d["value"] for d in task["attachments"][0]["details"]}["privateIPv4Address"]
+    for c in task["containers"]:
+        assert c["networkInterfaces"] == [
+            {"attachmentId": task["attachments"][0]["id"], "privateIpv4Address": task_ip}]
+    for c in meta["Containers"]:
+        assert c["Limits"] == {"CPU": 2}
+        net = c["Networks"][0]
+        assert net["NetworkMode"] == "awsvpc" and net["IPv4Addresses"] == [task_ip]
+        assert net["PrivateDNSName"].startswith(f"ip-{task_ip.replace('.', '-')}.")
+    holder = client.containers.get(f"{prefix}-pause")
+    assert holder.labels["com.amazonaws.ecs.container-name"] == "~internal~ecs~pause"
+    holder_ips = {n["IPAddress"] for n in holder.attrs["NetworkSettings"]["Networks"].values()}
+    details = {d["name"]: d["value"] for d in task["attachments"][0]["details"]}
+    assert details["privateIPv4Address"] in holder_ips
+
+    ecs.stop_task(cluster="netns-c", task=task_arn)
+    with pytest.raises(docker.errors.NotFound):
+        client.containers.get(f"{prefix}-pause")
+
+    ecs.register_task_definition(
+        family="netns-single",
+        networkMode="awsvpc",
+        requiresCompatibilities=["FARGATE"],
+        cpu="256",
+        memory="512",
+        containerDefinitions=[{"name": "app", "image": "alpine:3", "command": ["sleep", "60"]}],
+    )
+    single_arn = ecs.run_task(
+        cluster="netns-c", taskDefinition="netns-single", launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": ["subnet-test"]}},
+    )["tasks"][0]["taskArn"]
+    single = f"ministack-ecs-{single_arn.rsplit('/', 1)[-1][:8]}"
+    _wait_until(lambda: ecs.describe_tasks(cluster="netns-c", tasks=[single_arn])
+                ["tasks"][0]["lastStatus"] == "RUNNING", timeout=60)
+    assert not client.containers.list(all=True, filters={"name": f"{single}-pause"})
+    ecs.stop_task(cluster="netns-c", task=single_arn)
+
+
 @pytest.mark.parametrize("has_services", [False, True])
 def test_ecs_central_restore_reconciles_after_loading_state(monkeypatch, tmp_path, has_services):
     """Boot restores tasks and attributes before scheduling service relaunch."""
