@@ -2692,18 +2692,22 @@ def _foreign_queue_allows_role(spec, role_arn: str) -> bool:
 
 
 def _raise_if_queue_denies_events(spec, rule):
-    """Under AUTH=true a queue in the rule's account whose policy denies events.amazonaws.com
-    fails the delivery with NO_PERMISSIONS (AWS capture)."""
+    """Under AUTH=true a queue in the rule's account takes the event only when its policy allows
+    events.amazonaws.com; otherwise the delivery fails with NO_PERMISSIONS (AWS capture)."""
     from ministack.services import sqs as _sqs
 
     account = get_account_id()
     if spec.account_id != account:
         return
-    if _sqs.queue_policy_decision(str(spec), "events.amazonaws.com", rule.get("Arn", ""), account) == "Deny":
-        raise _TargetDeliveryError(
-            "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
-            f"{spec} with an explicit deny in a resource-based policy (Service: AmazonSQS; Status Code: 403; "
-            f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
+    decision = _sqs.queue_policy_decision(str(spec), "events.amazonaws.com", rule.get("Arn", ""), account)
+    if decision == "Allow":
+        return
+    reason = ("with an explicit deny in a resource-based policy" if decision == "Deny"
+              else "because no resource-based policy allows the sqs:sendmessage action")
+    raise _TargetDeliveryError(
+        "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
+        f"{spec} {reason} (Service: AmazonSQS; Status Code: 403; "
+        f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:

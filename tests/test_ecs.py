@@ -5180,6 +5180,30 @@ def test_gateway_validation(ecs, ec2, subnets):
     assert second and second[0]["gatewayArn"] != first["gateways"][0]["gatewayArn"]
 
 
+def test_gateway_route_after_a_removed_route_takes_a_free_priority(ecs, elbv2, subnets):
+    cluster = f"gwp{uuid.uuid4().hex[:6]}"
+    ecs.create_cluster(clusterName=cluster)
+    gw = _create(ecs, subnets, deletionProtection=False)["gatewayArn"]
+    ecs.register_task_definition(family=cluster, requiresCompatibilities=["FARGATE"], networkMode="awsvpc", cpu="256",
+                                 memory="512", containerDefinitions=[{"name": "web", "image": "nginx", "essential": True,
+                                 "portMappings": [{"name": "web", "containerPort": 80, "protocol": "tcp"}]}])
+    ecs.associate_gateway_with_cluster(gateway=gw, cluster=cluster)
+    net = {"awsvpcConfiguration": {"subnets": subnets, "assignPublicIp": "ENABLED"}}
+    for name in ("a", "b"):
+        ecs.create_service(cluster=cluster, serviceName=name, taskDefinition=cluster, desiredCount=0,
+                           networkConfiguration=net, gatewayConnectors=[{"portName": "web"}])
+    ecs.delete_service(cluster=cluster, service="a", force=True)
+    ecs.create_service(cluster=cluster, serviceName="c", taskDefinition=cluster, desiredCount=0,
+                       networkConfiguration=net, gatewayConnectors=[{"portName": "web"}])
+    hosts = [urlparse(ecs.describe_gateway_route(gatewayRouteArn=r["gatewayRouteArn"])["gatewayRoute"]["serviceUrl"]).hostname
+             for r in ecs.list_gateway_routes(gateway=gw)["gatewayRoutes"]]
+    assert len(hosts) == 2
+    lb, _ = _rule_for_host(elbv2, hosts[0])
+    listener = elbv2.describe_listeners(LoadBalancerArn=lb["LoadBalancerArn"])["Listeners"][0]["ListenerArn"]
+    priorities = [r["Priority"] for r in elbv2.describe_rules(ListenerArn=listener)["Rules"] if r["Priority"] != "default"]
+    assert len(priorities) == len(set(priorities)) == 2
+
+
 def test_gateway_route_serves_traffic(ecs, ec2, elbv2, subnets):
     cluster = f"gwc{uuid.uuid4().hex[:6]}"
     cluster_arn = ecs.create_cluster(clusterName=cluster)["cluster"]["clusterArn"]

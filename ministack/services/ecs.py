@@ -2957,6 +2957,10 @@ def _run_task(data):
                 bool(container.get("essential", True))
                 for container in td.get("containerDefinitions", [])
             ],
+            "_container_stop_timeouts": [
+                container.get("stopTimeout") or 30
+                for container in td.get("containerDefinitions", [])
+            ],
         }
 
         _tasks[task_arn] = task
@@ -3015,17 +3019,18 @@ def _stop_task(data):
 
 def _record_stop_exit_codes(task, docker_client):
     """A container stopped while running reports its process's exit code: 137
-    when SIGKILL ends it, its own code when it handles SIGTERM. Without a Docker
-    container the code stays 0."""
+    when SIGKILL ends it after its stopTimeout (default 30 s), its own code when
+    it handles SIGTERM. Without a Docker container the code stays 0."""
     task_arn = task.get("taskArn", "")
     with resource_lock("ecs-task", task_arn):
         docker_ids = list(task.get("_docker_ids") or [])
+        timeouts = list(task.get("_container_stop_timeouts") or [])
     for index, container in enumerate(task.get("containers", [])):
         code = 0
         if docker_client and index < len(docker_ids):
             try:
                 handle = docker_client.containers.get(docker_ids[index])
-                handle.stop(timeout=5)
+                handle.stop(timeout=timeouts[index] if index < len(timeouts) else 30)
                 handle.reload()
                 code = handle.attrs["State"]["ExitCode"]
             except Exception:
@@ -4415,8 +4420,7 @@ def _add_route(svc, gw, port_name):
     host = f"{_url_prefix(svc['serviceName'])}-{uuid.uuid4().hex}.ecs.{get_region()}.on.aws"
     port = _container_port(svc, port_name)
     tg_arn = _alb_target_group(gw["configuration"]["hostSharedAlb"]["networkConfiguration"]["subnets"], port)
-    priority = _RULE_PRIORITY - sum(1 for r in _routes.values() if r["gatewayArn"] == gw["gatewayArn"])
-    rule_arn = _alb_rule(lb["listenerArn"], priority, host, tg_arn)
+    rule_arn = _alb_rule(lb["listenerArn"], _free_rule_priority(lb["listenerArn"]), host, tg_arn)
     route_arn = _arn(f"gateway-route/{gw['name']}/{gw['gatewayArn'].rsplit('/', 1)[1]}/{uuid.uuid4()}")
     _routes[route_arn] = {
         "gatewayRouteArn": route_arn,
@@ -4537,6 +4541,12 @@ def _alb_target_group(subnets, port):
         params["VpcId"] = vpc
     alb._create_tg(params)
     return next(tg["TargetGroupArn"] for tg in alb._tgs.values() if tg["TargetGroupName"] == name)
+
+
+def _free_rule_priority(listener_arn):
+    from ministack.services import alb
+    used = {r["Priority"] for r in alb._rules.values() if r.get("ListenerArn") == listener_arn}
+    return next(p for p in range(_RULE_PRIORITY, 0, -1) if str(p) not in used)
 
 
 def _alb_rule(listener_arn, priority, host, tg_arn):

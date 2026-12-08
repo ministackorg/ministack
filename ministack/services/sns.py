@@ -634,6 +634,44 @@ def _remove_permission(params):
 # Subscriptions
 # ---------------------------------------------------------------------------
 
+_SUBSCRIBE_PROTOCOLS = {"http", "https", "email", "email-json", "sms", "sqs", "application", "lambda", "firehose"}
+_SUBSCRIBE_ATTRIBUTES = {"DeliveryPolicy", "FilterPolicy", "FilterPolicyScope", "RawMessageDelivery",
+                         "RedrivePolicy", "ReplayPolicy", "SubscriptionRoleArn"}
+
+
+def _subscribe_attributes(params):
+    attrs, i = {}, 1
+    while _p(params, f"Attributes.entry.{i}.key"):
+        key = _p(params, f"Attributes.entry.{i}.key")
+        val = _p(params, f"Attributes.entry.{i}.value") or ""
+        if key not in _SUBSCRIBE_ATTRIBUTES:
+            return None, _error("InvalidParameter", f"Invalid parameter: Attributes Reason: Unknown attribute {key}", 400)
+        if key == "RawMessageDelivery":
+            if val.lower() not in ("true", "false"):
+                return None, _error("InvalidParameter", "Invalid parameter: Attributes Reason: RawMessageDelivery: "
+                                    f"Invalid value [{val}]. Must be true or false.", 400)
+            val = val.lower()
+        attrs[key] = val
+        i += 1
+    return attrs, None
+
+
+def _repeat_matches(existing, attrs):
+    """A repeat Subscribe returns the existing subscription only when no attribute differs (AWS capture):
+    FilterPolicyScope is not compared, any non-empty FilterPolicy differs, and an unset attribute keeps its default."""
+    current = existing["attributes"]
+    for key, val in attrs.items():
+        if key == "FilterPolicyScope":
+            continue
+        if key == "FilterPolicy":
+            if val.strip() not in ("", "{}"):
+                return False
+            continue
+        if current.get(key, "false" if key == "RawMessageDelivery" else "") != val:
+            return False
+    return True
+
+
 def _subscribe(params):
     protocol = _p(params, "Protocol")
     endpoint = _p(params, "Endpoint")
@@ -645,14 +683,26 @@ def _subscribe(params):
 
     if not protocol:
         return _error("InvalidParameter", "Protocol is required", 400)
+    if protocol.lower() not in _SUBSCRIBE_PROTOCOLS:
+        return _error("InvalidParameter",
+                      f"Invalid parameter: Amazon SNS does not support this protocol string: {protocol}", 400)
+    protocol = protocol.lower()
     endpoint_error = _validate_subscription_endpoint(protocol, endpoint)
     if endpoint_error:
         return endpoint_error
+    attrs, err = _subscribe_attributes(params)
+    if err is not None:
+        return err
+    return_arn = _p(params, "ReturnSubscriptionArn").lower() == "true"
 
     for existing in topic["subscriptions"]:
         if existing["protocol"] == protocol and existing["endpoint"] == endpoint:
+            if not _repeat_matches(existing, attrs):
+                return _error("InvalidParameter", "Invalid parameter: Attributes Reason: "
+                              "Subscription already exists with different attributes", 400)
+            arn = existing["arn"] if existing["confirmed"] or return_arn else "pending confirmation"
             return _xml(200, "SubscribeResponse",
-                        f"<SubscribeResult><SubscriptionArn>{existing['arn']}</SubscriptionArn></SubscribeResult>")
+                        f"<SubscribeResult><SubscriptionArn>{arn}</SubscriptionArn></SubscribeResult>")
 
     sub_arn = f"{topic_arn}:{new_uuid()}"
     needs_confirmation = protocol in ("http", "https")
@@ -677,15 +727,7 @@ def _subscribe(params):
         },
     }
 
-    allowed_attrs = {"DeliveryPolicy", "FilterPolicy", "FilterPolicyScope",
-                     "RawMessageDelivery", "RedrivePolicy", "SubscriptionRoleArn"}
-    i = 1
-    while _p(params, f"Attributes.entry.{i}.key"):
-        key = _p(params, f"Attributes.entry.{i}.key")
-        val = _p(params, f"Attributes.entry.{i}.value")
-        if key in allowed_attrs:
-            sub["attributes"][key] = val or ""
-        i += 1
+    sub["attributes"].update(attrs)
 
     topic["subscriptions"].append(sub)
     _sub_arn_to_topic[sub_arn] = topic_arn
@@ -696,7 +738,7 @@ def _subscribe(params):
 
     # Real AWS returns the literal lowercase string "pending confirmation"
     # (with a space) as the SubscriptionArn until the subscriber confirms.
-    result_arn = "pending confirmation" if needs_confirmation else sub_arn
+    result_arn = "pending confirmation" if needs_confirmation and not return_arn else sub_arn
     return _xml(200, "SubscribeResponse",
                 f"<SubscribeResult><SubscriptionArn>{result_arn}</SubscriptionArn></SubscribeResult>")
 
@@ -755,7 +797,7 @@ def _list_subscriptions(params):
     for sub in page:
         members += (
             "<member>"
-            f"<SubscriptionArn>{sub['arn']}</SubscriptionArn>"
+            f"<SubscriptionArn>{sub['arn'] if sub.get('confirmed') else 'PendingConfirmation'}</SubscriptionArn>"
             f"<Owner>{sub.get('owner', get_account_id())}</Owner>"
             f"<TopicArn>{sub['topic_arn']}</TopicArn>"
             f"<Protocol>{sub['protocol']}</Protocol>"
@@ -781,7 +823,7 @@ def _list_subscriptions_by_topic(params):
     for sub in subs[start:start + 100]:
         members += (
             "<member>"
-            f"<SubscriptionArn>{sub['arn']}</SubscriptionArn>"
+            f"<SubscriptionArn>{sub['arn'] if sub.get('confirmed') else 'PendingConfirmation'}</SubscriptionArn>"
             f"<Owner>{sub.get('owner', get_account_id())}</Owner>"
             f"<TopicArn>{topic_arn}</TopicArn>"
             f"<Protocol>{sub['protocol']}</Protocol>"
