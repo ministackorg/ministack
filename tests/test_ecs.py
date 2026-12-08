@@ -497,8 +497,7 @@ def test_ecs_awsvpc_task_containers_share_localhost(ecs):
              "command": ["sh", "-c", "sleep 5; wget -q -O /dev/null -T 5 http://localhost:80 "
                          "&& echo REACHED || echo FAILED"]},
             {"name": "meta", "image": "alpine:3", "essential": False,
-             "command": ["sh", "-c", 'wget -q -O - "$ECS_CONTAINER_METADATA_URI_V4/task" '
-                         '| grep -q Containers && echo META || echo NOMETA']},
+             "command": ["sh", "-c", 'sleep 5; wget -q -O - "$ECS_CONTAINER_METADATA_URI_V4/task"; echo; echo METAEND']},
         ],
     )
     task_arn = ecs.run_task(
@@ -515,11 +514,22 @@ def test_ecs_awsvpc_task_containers_share_localhost(ecs):
 
     _wait_until(lambda: "REACHED" in logs("client") or "FAILED" in logs("client"), timeout=120)
     assert "REACHED" in logs("client")
-    _wait_until(lambda: "META" in logs("meta"), timeout=30)
-    assert "NOMETA" not in logs("meta")
+    _wait_until(lambda: "METAEND" in logs("meta"), timeout=30)
+    meta = json.loads(logs("meta").split("METAEND")[0].strip())
+    assert meta["Limits"] == {"CPU": 0.25, "Memory": 512}
+    assert [c["Name"] for c in meta["Containers"]] == ["web", "client", "meta"]
 
     task = ecs.describe_tasks(cluster="netns-c", tasks=[task_arn])["tasks"][0]
     assert [c["name"] for c in task["containers"]] == ["web", "client", "meta"]
+    task_ip = {d["name"]: d["value"] for d in task["attachments"][0]["details"]}["privateIPv4Address"]
+    for c in task["containers"]:
+        assert c["networkInterfaces"] == [
+            {"attachmentId": task["attachments"][0]["id"], "privateIpv4Address": task_ip}]
+    for c in meta["Containers"]:
+        assert c["Limits"] == {"CPU": 2}
+        net = c["Networks"][0]
+        assert net["NetworkMode"] == "awsvpc" and net["IPv4Addresses"] == [task_ip]
+        assert net["PrivateDNSName"].startswith(f"ip-{task_ip.replace('.', '-')}.")
     holder = client.containers.get(f"{prefix}-pause")
     assert holder.labels["com.amazonaws.ecs.container-name"] == "~internal~ecs~pause"
     holder_ips = {n["IPAddress"] for n in holder.attrs["NetworkSettings"]["Networks"].values()}

@@ -33,6 +33,7 @@ Container execution: if Docker socket is available, RunTask actually runs contai
 
 import base64
 import copy
+import ipaddress
 import json
 import logging
 import math
@@ -823,13 +824,43 @@ def _requested_subnet(data):
     return subnets[0] if isinstance(subnets[0], str) else None
 
 
-def _container_ip(container, ecs_network):
+def _container_net(container, ecs_network):
     try:
         container.reload()
         nets = container.attrs["NetworkSettings"]["Networks"]
-        return (nets.get(ecs_network) or next(iter(nets.values()), {})).get("IPAddress")
+        return nets.get(ecs_network) or next(iter(nets.values()), {})
     except Exception:
-        return None
+        return {}
+
+
+def _container_ip(container, ecs_network):
+    return _container_net(container, ecs_network).get("IPAddress")
+
+
+def _metadata_networks(net, ecs_network):
+    """The v4 `Networks` entry every container of an awsvpc task reports."""
+    ip = net.get("IPAddress")
+    prefix = net.get("IPPrefixLen")
+    cidr = ""
+    gateway = net.get("Gateway") or ""
+    try:
+        if prefix:
+            cidr = str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
+    except ValueError:
+        pass
+    domain = f"{get_region()}.compute.internal"
+    entry = {
+        "NetworkMode": "awsvpc",
+        "IPv4Addresses": [ip],
+        "AttachmentIndex": 0,
+        "MACAddress": net.get("MacAddress") or "",
+        "IPv4SubnetCIDRBlock": cidr,
+        "DomainNameServers": ["127.0.0.11"],
+        "DomainNameSearchList": [domain],
+        "PrivateDNSName": f"ip-{ip.replace('.', '-')}.{domain}",
+        "SubnetGatewayIpv4Address": f"{gateway}/{prefix}" if gateway and prefix else "",
+    }
+    return [entry]
 
 
 def _record_task_ip(task, container, ecs_network):
@@ -852,7 +883,8 @@ def _record_task_ip(task, container, ecs_network):
     """
     if task.get("_container_ip") or task.get("attachments"):
         return
-    ip = _container_ip(container, ecs_network)
+    net = _container_net(container, ecs_network)
+    ip = net.get("IPAddress")
     if not ip:
         return
     with resource_lock("ecs-task", task.get("taskArn", "")):
@@ -865,12 +897,16 @@ def _record_task_ip(task, container, ecs_network):
         subnet = task.get("_subnet")
         if subnet:
             details.insert(0, {"name": "subnetId", "value": subnet})
+        attachment_id = new_uuid()
         task["attachments"] = [{
-            "id": new_uuid(),
+            "id": attachment_id,
             "type": "ElasticNetworkInterface",
             "status": "ATTACHED",
             "details": details,
         }]
+        for c in task.get("containers") or []:
+            c["networkInterfaces"] = [{"attachmentId": attachment_id, "privateIpv4Address": ip}]
+    ecs_metadata.set_task_networks(task.get("taskArn", ""), _metadata_networks(net, ecs_network))
 
 
 def _task_ip(task):
@@ -1761,6 +1797,27 @@ def _build_task_containers(td, container_overrides):
     return containers
 
 
+def _metadata_task_limits(td):
+    limits = {}
+    try:
+        if td.get("cpu"):
+            cpu = int(td["cpu"]) / 1024
+            limits["CPU"] = int(cpu) if cpu.is_integer() else cpu
+        if td.get("memory"):
+            limits["Memory"] = int(td["memory"])
+    except (TypeError, ValueError):
+        return {}
+    return limits
+
+
+def _metadata_container_limits(cdef):
+    # Docker's minimum CPU shares is 2, which AWS reports for a container with cpu 0.
+    limits = {"CPU": max(int(cdef.get("cpu") or 0), 2)}
+    if cdef.get("memory"):
+        limits["Memory"] = int(cdef["memory"])
+    return limits
+
+
 def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
                        host_mode, ministack_net_ip):
     """Inject ECS_CONTAINER_METADATA_URI_V4 into env and register the
@@ -1801,6 +1858,7 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
             "KnownStatus": known,
             "AvailabilityZone": f"{get_region()}a",
             "LaunchType": launch_type,
+            **({"Limits": task_limits} if (task_limits := _metadata_task_limits(td)) else {}),
         },
         container_payload={
             "DockerId": "",
@@ -1815,6 +1873,7 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
             },
             "DesiredStatus": desired,
             "KnownStatus": container_known,
+            "Limits": _metadata_container_limits(cdef),
             "Type": "NORMAL",
         },
     )
