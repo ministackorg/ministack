@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ELBv2 — `LoadBalancerArns` of a target group a listener rule forwards to** — only a listener's default actions put its load balancer on a target group, so a group reached through `CreateRule` or `ModifyRule` reported `LoadBalancerArns` `[]` and `DescribeTargetGroups` with `LoadBalancerArn` left it out. A group now lists the load balancer while any of its rules or default actions forwards to it, and drops it after `DeleteRule`, `ModifyRule`, `ModifyListener` or `DeleteListener` leaves nothing forwarding there, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
