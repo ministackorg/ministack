@@ -6453,6 +6453,61 @@ def test_rule_to_queue_in_another_account_needs_its_policy_under_auth(xt, auth_e
 
 
 @pytest.mark.auth_contract
+@pytest.mark.parametrize("target_input", [{}, {"InputPath": "$.detail"}, {"Input": '{"const": "x"}'}])
+def test_rule_to_queue_whose_policy_denies_events_goes_to_target_dlq(eb, sqs, auth_enabled, target_input):
+    """Captured on AWS: under AUTH=true a same-account queue whose policy denies events.amazonaws.com
+    takes nothing, and the event goes to the target's DLQ with NO_PERMISSIONS, as the target would
+    have received it (InputPath or Input applied). AUTH=false delivers."""
+    slug = _uuid_mod.uuid4().hex[:8]
+    bus, rule = f"qp-bus-{slug}", f"qp-rule-{slug}"
+    url = sqs.create_queue(QueueName=f"qp-q-{slug}")["QueueUrl"]
+    dlq = sqs.create_queue(QueueName=f"qp-dlq-{slug}")["QueueUrl"]
+    arn, dlq_arn = (sqs.get_queue_attributes(QueueUrl=u, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+                    for u in (url, dlq))
+    eb.create_event_bus(Name=bus)
+    try:
+        rule_arn = eb.put_rule(Name=rule, EventBusName=bus, EventPattern=json.dumps({"source": ["qp.test"]}))["RuleArn"]
+        sqs.set_queue_attributes(QueueUrl=url, Attributes={"Policy": json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": "Deny", "Principal": {"Service": "events.amazonaws.com"},
+                                                    "Action": "sqs:SendMessage", "Resource": arn}]})})
+        sqs.set_queue_attributes(QueueUrl=dlq, Attributes={"Policy": json.dumps({
+            "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"},
+                                                    "Action": "sqs:SendMessage", "Resource": dlq_arn}]})})
+        target = {"Id": "q", "Arn": arn, "DeadLetterConfig": {"Arn": dlq_arn}, **target_input}
+        eb.put_targets(Rule=rule, EventBusName=bus, Targets=[target])
+        resp = eb.put_events(Entries=[{"EventBusName": bus, "Source": "qp.test", "DetailType": "qp",
+                                       "Detail": json.dumps({"marker": slug})}])
+        assert resp["FailedEntryCount"] == 0
+        received = sqs.receive_message(QueueUrl=url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", [])
+        failed = sqs.receive_message(QueueUrl=dlq, MaxNumberOfMessages=10, WaitTimeSeconds=1,
+                                     MessageAttributeNames=["All"]).get("Messages", [])
+        if not auth_enabled:
+            assert len(received) == 1 and failed == []
+            return
+        assert received == []
+        [msg] = failed
+        body = json.loads(msg["Body"])
+        if "InputPath" in target_input:
+            assert body == {"marker": slug}
+        elif "Input" in target_input:
+            assert body == {"const": "x"}
+        else:
+            assert body["id"] == resp["Entries"][0]["EventId"]
+        attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
+        assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
+        assert attrs["ERROR_MESSAGE"].startswith(
+            f"User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: {arn} with an explicit deny "
+            "in a resource-based policy (Service: AmazonSQS; Status Code: 403; Error Code: AccessDenied; Request ID: ")
+        assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
+    finally:
+        eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["q"])
+        eb.delete_rule(Name=rule, EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+        for u in (url, dlq):
+            sqs.delete_queue(QueueUrl=u)
+
+
+@pytest.mark.auth_contract
 def test_rule_does_not_deliver_to_queue_in_another_account_and_region(xt, auth_enabled):
     """Rule and target must share a region; a target in another account and region is accepted but not reached."""
     other = _xa_client("sqs", _XA_PUBLISHER)

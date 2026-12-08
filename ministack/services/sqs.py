@@ -159,17 +159,23 @@ def queue_policy_allows(queue_arn: str, service: str,
     Policy then denies service deliveries, exactly as a queue whose Policy is
     silent on the calling service does.
     """
+    return queue_policy_decision(queue_arn, service, source_arn, source_account) == "Allow"
+
+
+def queue_policy_decision(queue_arn: str, service: str,
+                          source_arn: str, source_account: str) -> str:
+    """``queue_policy_allows`` as its decision: "Allow", "Deny" (an explicit deny) or "ImplicitDeny"."""
     from ministack.app import AUTH
     if not AUTH:
-        return True
+        return "Allow"
     from ministack.core.iam_evaluator import EvalContext, evaluate_resource_policy
 
     q = _queue_by_arn(queue_arn)
     if q is None:
-        return False
+        return "ImplicitDeny"
     raw_policy = q["attributes"].get("Policy") or ""
     if not raw_policy:
-        return False
+        return "ImplicitDeny"
     # The caller is the service itself, not an IAM principal in the source
     # account: an account-ID grant must not authorize it (real AWS keeps the
     # service principal distinct), while Principal "*" legitimately matches.
@@ -187,7 +193,7 @@ def queue_policy_allows(queue_arn: str, service: str,
             "aws:sourceowner": source_account,
         },
     )
-    return evaluate_resource_policy(raw_policy, ctx, service=service).decision == "Allow"
+    return evaluate_resource_policy(raw_policy, ctx, service=service).decision
 
 
 def _externalize_url(url: str) -> str:

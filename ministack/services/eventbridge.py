@@ -2648,6 +2648,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
             _dispatch_to_lambda(arn, event_payload)
         elif spec.service == "sqs":
             if _foreign_queue_allows_role(spec, target.get("RoleArn", "")):
+                if from_rule:
+                    _raise_if_queue_denies_events(spec, rule)
                 _dispatch_to_sqs(spec, event_payload, target.get("SqsParameters") or {})
             else:
                 logger.warning("EventBridge: target %s not delivered: its queue policy does not allow %s",
@@ -2661,7 +2663,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
     except _TargetDeliveryError as failure:
         logger.warning("EventBridge: target %s not delivered: %s %s", arn, failure.code, failure.message)
         if from_rule:
-            _send_to_target_dlq(target, json.dumps(view.event_with_detail()), rule, failure)
+            # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
+            _send_to_target_dlq(target, event_payload, rule, failure)
     except Exception as e:
         logger.error("EventBridge target dispatch error for %s: %s", arn, e)
 
@@ -2686,6 +2689,21 @@ def _foreign_queue_allows_role(spec, role_arn: str) -> bool:
         region=spec.region,
     )
     return resource_policy_allows(found[0], ctx, same_account=False)
+
+
+def _raise_if_queue_denies_events(spec, rule):
+    """Under AUTH=true a queue in the rule's account whose policy denies events.amazonaws.com
+    fails the delivery with NO_PERMISSIONS (AWS capture)."""
+    from ministack.services import sqs as _sqs
+
+    account = get_account_id()
+    if spec.account_id != account:
+        return
+    if _sqs.queue_policy_decision(str(spec), "events.amazonaws.com", rule.get("Arn", ""), account) == "Deny":
+        raise _TargetDeliveryError(
+            "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
+            f"{spec} with an explicit deny in a resource-based policy (Service: AmazonSQS; Status Code: 403; "
+            f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:
