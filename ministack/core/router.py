@@ -1059,6 +1059,10 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
             "DeleteConfigurationSet": "ses",
             "DescribeConfigurationSet": "ses",
             "ListConfigurationSets": "ses",
+            "CreateConfigurationSetEventDestination": "ses",
+            "UpdateConfigurationSetEventDestination": "ses",
+            "DeleteConfigurationSetEventDestination": "ses",
+            "PutConfigurationSetDeliveryOptions": "ses",
             # Note: GetTemplate is shared by SES and CloudFormation.
             # Routed via credential scope or host header instead.
             "CreateTemplate": "ses",

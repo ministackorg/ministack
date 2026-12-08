@@ -1828,7 +1828,7 @@ def test_glue_reset_clears_every_store_across_regions():
 
     account = "123456789012"
     regional_stores = {key: store for key, store in gluemod._ALL_STATE.items() if key != "tags"}
-    assert len(regional_stores) == 17
+    assert len(regional_stores) == 18
 
     for index, store in enumerate(regional_stores.values()):
         store.set_scoped(account, "us-east-1", f"east-{index}", {"scope": "east"})
@@ -3715,3 +3715,138 @@ def test_glue_column_statistics_for_partition_missing_and_int_time(glue, partiti
     assert resp["body"]["ColumnStatisticsList"][0]["AnalyzedTime"] == 1700000000
     assert resp["body"]["Errors"] == [{"ColumnName": "y", "Error": {
         "ErrorCode": "EntityNotFoundException", "ErrorMessage": "Statistics do not exist for this column"}}]
+
+
+def _raw_glue_body(client, op):
+    holder = {}
+    client.meta.events.register(f"after-call.glue.{op}",
+                                lambda http_response, **_: holder.update(body=json.loads(http_response.content)))
+    return holder
+
+
+def _catalog_error(fn, **kwargs):
+    with pytest.raises(ClientError) as exc:
+        fn(**kwargs)
+    err = exc.value.response
+    return err["ResponseMetadata"]["HTTPStatusCode"], err["Error"]["Code"], err["Error"]["Message"]
+
+
+def _s3tables_catalog_input(region, acct, **extra):
+    return {
+        "FederatedCatalog": {"Identifier": f"arn:aws:s3tables:{region}:{acct}:bucket/*", "ConnectionName": "aws:s3tables"},
+        "CreateDatabaseDefaultPermissions": [],
+        "CreateTableDefaultPermissions": [],
+        **extra,
+    }
+
+
+def test_glue_default_catalog_shape_and_listing():
+    region = "ap-southeast-3"
+    glue = _glue_client(region)
+    acct = glue.get_catalog(CatalogId="000000000000")["Catalog"]["CatalogId"]
+    raw = _raw_glue_body(glue, "GetCatalog")
+    glue.get_catalog(CatalogId=acct)
+    assert raw["body"] == {"Catalog": {
+        "CatalogId": acct, "CatalogIdentifier": acct, "CatalogProperties": {}, "CatalogType": "NATIVE",
+        "CreateDatabaseDefaultPermissions": [], "CreateTableDefaultPermissions": [],
+        "Description": "This is the Default Catalog.", "Name": acct,
+        "ResourceArn": f"arn:aws:glue:{region}:{acct}:catalog"}}
+    assert glue.get_catalogs()["CatalogList"] == []
+    assert glue.get_catalogs(Recursive=True, IncludeRoot=True, HasDatabases=True)["CatalogList"] == []
+    assert glue.get_catalogs(MaxResults=1)["CatalogList"] == []
+    assert _catalog_error(glue.get_catalogs, NextToken="bogus") == (400, "InvalidInputException", "Invalid token value")
+    assert _catalog_error(glue.get_catalogs, ParentCatalogId="nope") == (
+        400, "EntityNotFoundException", "Catalog not found.")
+    for fn in (glue.get_catalog, glue.delete_catalog):
+        for cid in ("nope", f"{acct}:nope"):
+            assert _catalog_error(fn, CatalogId=cid) == (400, "EntityNotFoundException", "Catalog not found.")
+    assert _catalog_error(glue.update_catalog, CatalogId="nope", CatalogInput={"Description": "x"}) == (
+        400, "EntityNotFoundException", "Catalog not found.")
+
+
+def test_glue_create_catalog_validation(glue):
+    acct = glue.get_catalog(CatalogId="000000000000")["Catalog"]["CatalogId"]
+    good = _s3tables_catalog_input("us-east-1", acct)
+    raw = boto3.client("glue", endpoint_url=glue.meta.endpoint_url, region_name="us-east-1",
+                       aws_access_key_id="test", aws_secret_access_key="test",
+                       config=Config(parameter_validation=False))
+    invalid = lambda name, inp=good: _catalog_error(raw.create_catalog, Name=name, CatalogInput=inp)  # noqa: E731
+    charset = "Only lowercase letters, numbers, underscores and hyphens are allowed for catalog name"
+    assert invalid("") == (400, "InvalidInputException", "Catalog name cannot be equal to null or empty")
+    assert invalid("a" * 65) == (400, "InvalidInputException", "Catalog name cannot exceed the length of 64")
+    assert invalid("a/b") == (400, "InvalidInputException", "Catalog name must not have forward slash")
+    assert invalid("a.b") == (400, "InvalidInputException", charset)
+    assert invalid("aws:x") == (400, "InvalidInputException", charset)
+    assert invalid("qa-native", {"Description": "x"}) == (
+        400, "InvalidInputException", "Create glue native catalog is not supported.")
+    fed = {"FederatedCatalog": good["FederatedCatalog"]}
+    assert invalid("qa-fed", fed) == (
+        400, "InvalidInputException", "CatalogInput.createDatabaseDefaultPermissions must be empty list")
+    assert invalid("qa-fed", {**fed, "CreateDatabaseDefaultPermissions": []}) == (
+        400, "InvalidInputException", "CatalogInput.createTableDefaultPermissions must be empty list")
+    assert invalid("qa-link", {"TargetRedshiftCatalog": {"CatalogArn": f"arn:aws:glue:us-east-1:{acct}:catalog/nope"}}) == (
+        400, "InvalidInputException", "Can only create a link container pointing to a child catalog.")
+    with pytest.raises(ClientError):
+        glue.get_catalog(CatalogId="qa-fed")
+
+
+def test_glue_federated_catalog_lifecycle(glue):
+    region = "us-east-1"
+    acct = glue.get_catalog(CatalogId="000000000000")["Catalog"]["CatalogId"]
+    name = "s3tablescatalog"
+    glue.delete_catalog(CatalogId=name) if name in [
+        c["Name"] for c in glue.get_catalogs()["CatalogList"]] else None
+    inp = _s3tables_catalog_input(region, acct, AllowFullTableExternalDataAccess="True")
+    resp = glue.create_catalog(Name=name, CatalogInput=inp, Tags={"k": "v"})
+    assert set(resp) == {"ResponseMetadata"}
+    assert _catalog_error(glue.create_catalog, Name=name, CatalogInput=inp) == (
+        400, "AlreadyExistsException", "Catalog already exists.")
+    raw = _raw_glue_body(glue, "GetCatalog")
+    glue.get_catalog(CatalogId=name)
+    cat = raw["body"]["Catalog"]
+    assert re.fullmatch(r"[0-9a-f]{32}", cat.pop("CatalogIdentifier"))
+    assert isinstance(cat["CreateTime"], int)
+    cat.pop("CreateTime")
+    assert cat == {
+        "AllowFullTableExternalDataAccess": "True", "CatalogId": f"{acct}:{name}", "CatalogProperties": {},
+        "CatalogType": "FEDERATED", "CreateDatabaseDefaultPermissions": [], "CreateTableDefaultPermissions": [],
+        "FederatedCatalog": {"ConnectionName": "aws:s3tables", "ConnectionType": "aws:s3tables",
+                             "Identifier": f"arn:aws:s3tables:{region}:{acct}:bucket/*"},
+        "Name": name, "ResourceArn": f"arn:aws:glue:{region}:{acct}:catalog/{name}"}
+    glue.get_catalog(CatalogId=f"{acct}:{name}")
+    assert raw["body"]["Catalog"]["Name"] == name
+    identifier = raw["body"]["Catalog"]["CatalogIdentifier"]
+    assert _catalog_error(glue.get_catalog, CatalogId=identifier) == (
+        400, "EntityNotFoundException", "Catalog not found.")
+    assert glue.get_tags(ResourceArn=f"arn:aws:glue:{region}:{acct}:catalog/{name}")["Tags"] == {"k": "v"}
+
+    for kwargs in ({}, {"Recursive": True}, {"HasDatabases": True}, {"ParentCatalogId": acct}):
+        assert name in [c["Name"] for c in glue.get_catalogs(**kwargs)["CatalogList"]], kwargs
+    root_only = glue.get_catalogs(IncludeRoot=True)["CatalogList"]
+    assert [c["Name"] for c in root_only] == [acct]
+    assert glue.get_catalogs(ParentCatalogId=name)["CatalogList"] == []
+
+    link = "qa-link-" + os.urandom(4).hex()
+    glue.create_catalog(Name=link, CatalogInput={
+        "TargetRedshiftCatalog": {"CatalogArn": f"arn:aws:glue:{region}:{acct}:catalog/{name}"}})
+    page = glue.get_catalogs(MaxResults=1)
+    assert len(page["CatalogList"]) == 1 and page["NextToken"]
+    rest = glue.get_catalogs(NextToken=page["NextToken"])
+    assert {c["Name"] for c in page["CatalogList"] + rest["CatalogList"]} >= {name, link}
+    glue.delete_catalog(CatalogId=link)
+
+    assert _catalog_error(glue.update_catalog, CatalogId=name, CatalogInput={"Description": "d"}) == (
+        400, "InvalidInputException", "Update on FederateCatalog is not allowed.")
+    other = {**inp, "FederatedCatalog": {**inp["FederatedCatalog"], "Identifier": "arn:aws:s3tables:x"}}
+    assert _catalog_error(glue.update_catalog, CatalogId=name, CatalogInput=other) == (
+        400, "InvalidInputException", "Update on FederateCatalog is not allowed.")
+    glue.get_catalog(CatalogId=name)
+    assert "Description" not in raw["body"]["Catalog"] and "UpdateTime" not in raw["body"]["Catalog"]
+    assert set(glue.update_catalog(CatalogId=name, CatalogInput={**inp, "Description": "d"})) == {"ResponseMetadata"}
+    glue.get_catalog(CatalogId=name)
+    assert raw["body"]["Catalog"]["Description"] == "d"
+    assert isinstance(raw["body"]["Catalog"]["UpdateTime"], int)
+
+    assert set(glue.delete_catalog(CatalogId=name)) == {"ResponseMetadata"}
+    for fn in (glue.get_catalog, glue.delete_catalog):
+        assert _catalog_error(fn, CatalogId=name) == (400, "EntityNotFoundException", "Catalog not found.")
