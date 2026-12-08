@@ -150,6 +150,7 @@ _user_defined_functions = AccountRegionScopedDict()  # "db_name/function_name" -
 _table_column_statistics = AccountRegionScopedDict()  # "db/table" -> {column_name: stats}
 _partition_column_statistics = AccountRegionScopedDict()  # "db/table" -> [{"Values": [...], "Stats": {col: stats}}]
 _table_optimizers = AccountRegionScopedDict()  # "db/table" -> {optimizer type: TableOptimizer}
+_catalogs = AccountRegionScopedDict()  # catalog name -> Catalog
 
 _ALL_STATE = {
     "databases": _databases,
@@ -170,6 +171,7 @@ _ALL_STATE = {
     "table_column_statistics": _table_column_statistics,
     "table_optimizers": _table_optimizers,
     "partition_column_statistics": _partition_column_statistics,
+    "catalogs": _catalogs,
 }
 
 
@@ -311,6 +313,12 @@ def _handle_request_sync(method, path, headers, body, query_params):
         "GetDatabase": _get_database,
         "GetDatabases": _get_databases,
         "UpdateDatabase": _update_database,
+        # Catalogs
+        "CreateCatalog": _create_catalog,
+        "GetCatalog": _get_catalog,
+        "GetCatalogs": _get_catalogs,
+        "UpdateCatalog": _update_catalog,
+        "DeleteCatalog": _delete_catalog,
         # Tables
         "CreateTable": _create_table,
         "DeleteTable": _delete_table,
@@ -973,6 +981,173 @@ def _update_database(data):
     for k in safe_keys:
         if k in db_input:
             _databases[name][k] = db_input[k]
+    return json_response({})
+
+
+# ---- Catalogs ----
+
+_CATALOG_NAME_RE = re.compile(r"^[a-z0-9_-]+$")
+
+
+def _catalog_not_found():
+    return error_response_json("EntityNotFoundException", "Catalog not found.", 400)
+
+
+def _catalog_invalid(message):
+    return error_response_json("InvalidInputException", message, 400)
+
+
+def _root_catalog():
+    acct = get_account_id()
+    return {
+        "CatalogId": acct,
+        "CatalogIdentifier": acct,
+        "CatalogProperties": {},
+        "CatalogType": "NATIVE",
+        "CreateDatabaseDefaultPermissions": [],
+        "CreateTableDefaultPermissions": [],
+        "Description": "This is the Default Catalog.",
+        "Name": acct,
+        "ResourceArn": f"arn:aws:glue:{get_region()}:{acct}:catalog",
+    }
+
+
+def _child_catalog_name(catalog_id):
+    catalog_id = catalog_id or ""
+    prefix = f"{get_account_id()}:"
+    name = catalog_id[len(prefix):] if catalog_id.startswith(prefix) else catalog_id
+    return name if name in _catalogs else None
+
+
+def _federated_catalog(federated):
+    out = dict(federated)
+    if out.get("ConnectionName") is not None and out.get("ConnectionType") is None:
+        out["ConnectionType"] = out["ConnectionName"]
+    return out
+
+
+def _create_catalog(data):
+    name = data.get("Name") or ""
+    catalog_input = data.get("CatalogInput") or {}
+    if not name:
+        return _catalog_invalid("Catalog name cannot be equal to null or empty")
+    if len(name) > 64:
+        return _catalog_invalid("Catalog name cannot exceed the length of 64")
+    if "/" in name:
+        return _catalog_invalid("Catalog name must not have forward slash")
+    if not _CATALOG_NAME_RE.match(name):
+        return _catalog_invalid("Only lowercase letters, numbers, underscores and hyphens are allowed for catalog name")
+    if name in _catalogs:
+        return error_response_json("AlreadyExistsException", "Catalog already exists.", 400)
+    federated = catalog_input.get("FederatedCatalog")
+    target = catalog_input.get("TargetRedshiftCatalog")
+    if federated is None and target is None:
+        return _catalog_invalid("Create glue native catalog is not supported.")
+    if federated is not None:
+        if catalog_input.get("CreateDatabaseDefaultPermissions") != []:
+            return _catalog_invalid("CatalogInput.createDatabaseDefaultPermissions must be empty list")
+        if catalog_input.get("CreateTableDefaultPermissions") != []:
+            return _catalog_invalid("CatalogInput.createTableDefaultPermissions must be empty list")
+    if target is not None:
+        arn_prefix = f"arn:aws:glue:{get_region()}:{get_account_id()}:catalog/"
+        target_arn = target.get("CatalogArn") or ""
+        if not target_arn.startswith(arn_prefix) or target_arn[len(arn_prefix):] not in _catalogs:
+            return _catalog_invalid("Can only create a link container pointing to a child catalog.")
+    arn = _arn("catalog", name)
+    catalog = {
+        "AllowFullTableExternalDataAccess": catalog_input.get("AllowFullTableExternalDataAccess"),
+        "CatalogId": f"{get_account_id()}:{name}",
+        "CatalogIdentifier": new_uuid().replace("-", ""),
+        "CatalogProperties": catalog_input.get("CatalogProperties") or {},
+        "CreateDatabaseDefaultPermissions": catalog_input.get("CreateDatabaseDefaultPermissions") or [],
+        "CreateTableDefaultPermissions": catalog_input.get("CreateTableDefaultPermissions") or [],
+        "CreateTime": int(time.time()),
+        "Description": catalog_input.get("Description"),
+        "Name": name,
+        "Parameters": catalog_input.get("Parameters"),
+        "ResourceArn": arn,
+    }
+    if federated is not None:
+        catalog["CatalogType"] = "FEDERATED"
+        catalog["FederatedCatalog"] = _federated_catalog(federated)
+    if target is not None:
+        catalog["TargetRedshiftCatalog"] = dict(target)
+    _catalogs[name] = catalog
+    if data.get("Tags"):
+        _tags[arn] = dict(data["Tags"])
+    return json_response({})
+
+
+def _get_catalog(data):
+    catalog_id = data.get("CatalogId")
+    if catalog_id == get_account_id():
+        return json_response({"Catalog": _root_catalog()})
+    name = _child_catalog_name(catalog_id)
+    if name is None:
+        return _catalog_not_found()
+    return json_response({"Catalog": _catalogs[name]})
+
+
+def _catalog_token(offset):
+    return base64.b64encode(json.dumps({"catalogOffset": offset}).encode()).decode()
+
+
+def _catalog_token_offset(token):
+    if token is None:
+        return 0
+    try:
+        offset = json.loads(base64.b64decode(token, validate=True))["catalogOffset"]
+    except (ValueError, KeyError, TypeError):
+        offset = None
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError
+    return offset
+
+
+def _get_catalogs(data):
+    parent = data.get("ParentCatalogId")
+    if parent is not None and parent != get_account_id():
+        if _child_catalog_name(parent) is None:
+            return _catalog_not_found()
+        return json_response({"CatalogList": []})
+    try:
+        start = _catalog_token_offset(data.get("NextToken"))
+    except ValueError:
+        return _catalog_invalid("Invalid token value")
+    if data.get("IncludeRoot"):
+        catalogs = [] if data.get("HasDatabases") and not len(_databases) else [_root_catalog()]
+    else:
+        catalogs = sorted(_catalogs.values(), key=lambda c: c["Name"])
+    max_results = data.get("MaxResults")
+    end = start + max_results if max_results else len(catalogs)
+    resp = {"CatalogList": catalogs[start:end]}
+    if end < len(catalogs):
+        resp["NextToken"] = _catalog_token(end)
+    return json_response(resp)
+
+
+def _update_catalog(data):
+    name = _child_catalog_name(data.get("CatalogId"))
+    if name is None:
+        return _catalog_not_found()
+    catalog = _catalogs[name]
+    catalog_input = data.get("CatalogInput") or {}
+    if "FederatedCatalog" in catalog:
+        federated = catalog_input.get("FederatedCatalog")
+        if federated is None or _federated_catalog(federated) != catalog["FederatedCatalog"]:
+            return _catalog_invalid("Update on FederateCatalog is not allowed.")
+    for k in ("Description", "Parameters", "CatalogProperties", "AllowFullTableExternalDataAccess"):
+        if k in catalog_input:
+            catalog[k] = catalog_input[k]
+    catalog["UpdateTime"] = int(time.time())
+    return json_response({})
+
+
+def _delete_catalog(data):
+    name = _child_catalog_name(data.get("CatalogId"))
+    if name is None:
+        return _catalog_not_found()
+    _tags.pop(_catalogs.pop(name)["ResourceArn"], None)
     return json_response({})
 
 
@@ -3535,6 +3710,7 @@ def reset():
     _table_column_statistics.clear()
     _partition_column_statistics.clear()
     _table_optimizers.clear()
+    _catalogs.clear()
 
 
 async def handle_request(method, path, headers, body, query_params):
