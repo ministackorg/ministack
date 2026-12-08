@@ -136,7 +136,7 @@ def _live_container_ids():
     for _key, task in _tasks.all_items():
         if task.get("lastStatus") == "STOPPED":
             continue
-        for cid in task.get("_docker_ids") or []:
+        for cid in [*(task.get("_docker_ids") or []), task.get("_pause_id")]:
             if cid:
                 ids.add(cid)
     return ids
@@ -186,6 +186,7 @@ def get_state():
     for scoped_key, task in _tasks._data.items():
         t = copy.deepcopy(task)
         t.pop("_docker_ids", None)
+        t.pop("_pause_id", None)
         t.pop("_metadata_tokens", None)
         # The container is gone with the process; its address must not outlive it.
         t.pop("_container_ip", None)
@@ -1849,6 +1850,17 @@ def _container_override_for(container_overrides, container_name):
     return {}
 
 
+def _task_container_labels(td, task_arn, cluster_arn, container_name):
+    return {
+        **container_reaper.own_labels("ecs"),
+        "com.amazonaws.ecs.cluster": cluster_arn,
+        "com.amazonaws.ecs.container-name": container_name,
+        "com.amazonaws.ecs.task-arn": task_arn,
+        "com.amazonaws.ecs.task-definition-family": td.get("family", ""),
+        "com.amazonaws.ecs.task-definition-version": str(td.get("revision", 1)),
+    }
+
+
 def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
                       host_mode, task_id, task_arn, ministack_net_ip,
                       cluster_arn):
@@ -1879,14 +1891,7 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         environment=env,
         ports={k: container_reaper.published_port(v) for k, v in port_bindings.items()} or None,
         name=f"ministack-ecs-{task_id[:8]}-{cdef['name']}",
-        labels={
-            **container_reaper.own_labels("ecs"),
-            "com.amazonaws.ecs.cluster": cluster_arn,
-            "com.amazonaws.ecs.container-name": cdef["name"],
-            "com.amazonaws.ecs.task-arn": task_arn,
-            "com.amazonaws.ecs.task-definition-family": td.get("family", ""),
-            "com.amazonaws.ecs.task-definition-version": str(td.get("revision", 1)),
-        },
+        labels=_task_container_labels(td, task_arn, cluster_arn, cdef["name"]),
         command=cdef.get("command"),
         privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
     )
@@ -1915,6 +1920,40 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["platform"] = docker_platform
 
     return kwargs
+
+
+_PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
+
+
+def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn):
+    """Start the container whose network stack every container of an awsvpc task joins."""
+    from docker.errors import ImageNotFound
+    task_arn = task["taskArn"]
+    try:
+        docker_client.images.get(_PAUSE_IMAGE)
+    except ImageNotFound:
+        try:
+            docker_client.images.pull(_PAUSE_IMAGE)
+        except Exception as exc:
+            raise _ImagePullError(f"{_PAUSE_IMAGE}: {exc}") from exc
+    kwargs = dict(
+        detach=True,
+        name=f"ministack-ecs-{task_id[:8]}-pause",
+        labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~pause"),
+        network=ecs_network,
+    )
+    if not ministack_net_ip:
+        kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
+    with resource_lock("ecs-task", task_arn):
+        active = _task_is_active(task_arn, task)
+        if active:
+            task["_pause_id"] = holder.id
+    if not active:
+        _remove_docker_container(docker_client, holder)
+        return None
+    _record_task_ip(task, holder, ecs_network)
+    return holder
 
 
 def _awslogs_config(cdef, task_id, container_id):
@@ -2157,6 +2196,7 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
     with resource_lock("ecs-task", task_arn):
         docker_ids = list(task.get("_docker_ids") or [])
         metadata_tokens = list(task.get("_metadata_tokens") or [])
+        pause_id = task.pop("_pause_id", None)
         task["_docker_ids"] = []
         task["_metadata_tokens"] = []
 
@@ -2172,6 +2212,8 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
     for docker_id in docker_ids:
         if docker_id not in seen:
             _remove_docker_container(docker_client, docker_id)
+    if pause_id:
+        _remove_docker_container(docker_client or _get_docker(), pause_id)
 
 
 # The downward half of the lifecycle, and whether each state raises an event.
@@ -2589,6 +2631,14 @@ def _start_task_worker(task, td, container_overrides, docker_client):
     except Exception:
         logger.debug("ECS: could not detect Ministack network, using default")
 
+    holder = None
+    if td.get("networkMode") == "awsvpc" and len(td.get("containerDefinitions", [])) > 1:
+        holder = _start_task_holder(
+            task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn)
+        if holder is None:
+            _cleanup_task_resources(task, docker_client)
+            return
+
     for i, cdef in enumerate(td.get("containerDefinitions", [])):
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2645,6 +2695,10 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             effective_cdef, td, env, port_bindings, ecs_network,
             host_mode, task_id, task_arn, ministack_net_ip, cluster_arn,
         )
+        if holder is not None:
+            for key in ("network", "ports", "extra_hosts"):
+                run_kwargs.pop(key, None)
+            run_kwargs["network_mode"] = f"container:{holder.id}"
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
