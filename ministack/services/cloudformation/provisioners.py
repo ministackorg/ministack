@@ -24,10 +24,10 @@ from collections import defaultdict
 
 import ministack.services.acm as _acm
 import ministack.services.alb as _alb
-import ministack.services.application_autoscaling as _aas
 import ministack.services.apigateway as _apigw_v2
 import ministack.services.apigateway_v1 as _apigw_v1
 import ministack.services.appconfig as _appconfig
+import ministack.services.application_autoscaling as _aas
 import ministack.services.appsync as _appsync
 import ministack.services.athena as _athena
 import ministack.services.autoscaling as _asg
