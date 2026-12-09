@@ -1349,6 +1349,158 @@ def test_glue_partition_indexes(glue):
     glue.delete_database(Name=db)
 
 
+
+def _pidx_table(glue, db, tbl, **kwargs):
+    glue.create_database(DatabaseInput={"Name": db})
+    glue.create_table(
+        DatabaseName=db,
+        TableInput={
+            "Name": tbl,
+            "StorageDescriptor": {"Columns": [{"Name": "data", "Type": "string"}], "Location": "s3://b/pidx/"},
+            "PartitionKeys": [
+                {"Name": "year", "Type": "string"},
+                {"Name": "month", "Type": "int"},
+                {"Name": "day", "Type": "int"},
+            ],
+        },
+        **kwargs,
+    )
+
+
+def _error(exc):
+    return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+
+def test_glue_partition_index_keys_have_types(glue):
+    db, tbl = "qa-pidx-types-db", "t"
+    _pidx_table(glue, db, tbl)
+    try:
+        glue.create_partition_index(
+            DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": "ym", "Keys": ["year", "month"]}
+        )
+        indexes = glue.get_partition_indexes(DatabaseName=db, TableName=tbl)["PartitionIndexDescriptorList"]
+        assert indexes == [
+            {
+                "IndexName": "ym",
+                "Keys": [{"Name": "year", "Type": "string"}, {"Name": "month", "Type": "int"}],
+                "IndexStatus": "ACTIVE",
+            }
+        ]
+    finally:
+        glue.delete_database(Name=db)
+
+
+def test_glue_create_partition_index_errors(glue):
+    db, tbl = "qa-pidx-err-db", "t"
+    _pidx_table(glue, db, tbl)
+    try:
+        with pytest.raises(ClientError) as exc:
+            glue.create_partition_index(
+                DatabaseName="qa-pidx-nodb", TableName=tbl, PartitionIndex={"IndexName": "i", "Keys": ["year"]}
+            )
+        assert _error(exc) == ("EntityNotFoundException", "Database qa-pidx-nodb not found.")
+        with pytest.raises(ClientError) as exc:
+            glue.create_partition_index(
+                DatabaseName=db, TableName="nope", PartitionIndex={"IndexName": "i", "Keys": ["year"]}
+            )
+        assert _error(exc) == ("EntityNotFoundException", "Table nope not found.")
+        with pytest.raises(ClientError) as exc:
+            glue.create_partition_index(
+                DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": "i", "Keys": ["data"]}
+            )
+        assert _error(exc) == (
+            "InvalidInputException",
+            "IndexKeys not a part of PartitionColumns. Verify the indexKeys : [data]",
+        )
+        glue.create_partition_index(DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": "a", "Keys": ["year"]})
+        with pytest.raises(ClientError) as exc:
+            glue.create_partition_index(
+                DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": "a", "Keys": ["day"]}
+            )
+        assert _error(exc) == ("AlreadyExistsException", "Partition Index a already exists with the same name.")
+        for name, k in (("b", "month"), ("c", "day")):
+            glue.create_partition_index(DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": name, "Keys": [k]})
+        with pytest.raises(ClientError) as exc:
+            glue.create_partition_index(
+                DatabaseName=db, TableName=tbl, PartitionIndex={"IndexName": "d", "Keys": ["year", "month"]}
+            )
+        assert _error(exc) == ("ResourceNumberLimitExceededException", "Partition index limit exceeded. Maximum: 3")
+        assert len(glue.get_partition_indexes(DatabaseName=db, TableName=tbl)["PartitionIndexDescriptorList"]) == 3
+    finally:
+        glue.delete_database(Name=db)
+
+
+def test_glue_get_partition_indexes_missing_table(glue):
+    with pytest.raises(ClientError) as exc:
+        glue.get_partition_indexes(DatabaseName="qa-pidx-nodb", TableName="nope")
+    assert _error(exc) == ("EntityNotFoundException", "Database qa-pidx-nodb not found.")
+
+
+def test_glue_create_table_with_partition_indexes(glue):
+    db, tbl = "qa-pidx-ct-db", "t"
+    _pidx_table(
+        glue,
+        db,
+        tbl,
+        PartitionIndexes=[{"IndexName": "a", "Keys": ["year"]}, {"IndexName": "b", "Keys": ["month", "day"]}],
+    )
+    try:
+        indexes = glue.get_partition_indexes(DatabaseName=db, TableName=tbl)["PartitionIndexDescriptorList"]
+        assert indexes == [
+            {"IndexName": "a", "Keys": [{"Name": "year", "Type": "string"}], "IndexStatus": "ACTIVE"},
+            {
+                "IndexName": "b",
+                "Keys": [{"Name": "month", "Type": "int"}, {"Name": "day", "Type": "int"}],
+                "IndexStatus": "ACTIVE",
+            },
+        ]
+    finally:
+        glue.delete_database(Name=db)
+
+
+@pytest.mark.parametrize(
+    "indexes,message",
+    [
+        ([{"IndexName": "a", "Keys": ["data"]}], "IndexKeys not a part of PartitionColumns. Verify the indexKeys : [data]"),
+        (
+            [{"IndexName": "a", "Keys": ["year"]}, {"IndexName": "a", "Keys": ["month"]}],
+            "Index name should be unique for each index",
+        ),
+        ([{"IndexName": c, "Keys": ["year"]} for c in "abcd"], "Number of indexes in the request exceed max limit: 3"),
+    ],
+)
+def test_glue_create_table_partition_index_errors(glue, indexes, message):
+    db = "qa-pidx-cterr-db"
+    glue.create_database(DatabaseInput={"Name": db})
+    try:
+        with pytest.raises(ClientError) as exc:
+            glue.create_table(
+                DatabaseName=db,
+                TableInput={"Name": "t", "PartitionKeys": [{"Name": "year", "Type": "string"}, {"Name": "month", "Type": "int"}]},
+                PartitionIndexes=indexes,
+            )
+        assert _error(exc) == ("InvalidInputException", message)
+        assert glue.get_tables(DatabaseName=db)["TableList"] == []
+    finally:
+        glue.delete_database(Name=db)
+
+
+def test_glue_delete_partition_index(glue):
+    db, tbl = "qa-pidx-del-db", "t"
+    _pidx_table(glue, db, tbl, PartitionIndexes=[{"IndexName": "a", "Keys": ["year"]}, {"IndexName": "b", "Keys": ["month"]}])
+    try:
+        glue.delete_partition_index(DatabaseName=db, TableName=tbl, IndexName="a")
+        indexes = glue.get_partition_indexes(DatabaseName=db, TableName=tbl)["PartitionIndexDescriptorList"]
+        assert [i["IndexName"] for i in indexes] == ["b"]
+        with pytest.raises(ClientError) as exc:
+            glue.delete_partition_index(DatabaseName=db, TableName=tbl, IndexName="a")
+        assert _error(exc) == ("EntityNotFoundException", "Index with the given indexName : a does not exist.")
+        with pytest.raises(ClientError) as exc:
+            glue.delete_partition_index(DatabaseName=db, TableName="nope", IndexName="b")
+        assert _error(exc) == ("EntityNotFoundException", "Table nope not found.")
+    finally:
+        glue.delete_database(Name=db)
+
 # ── Spark job image selection (1.3.50) ─────────────────────
 
 
