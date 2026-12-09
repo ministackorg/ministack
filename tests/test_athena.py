@@ -1463,6 +1463,38 @@ def test_athena_s3_tables_query_in_a_non_default_account():
                         output=f"s3://{name}-results/") == ("SUCCEEDED", [["5"]])
 
 
+def test_athena_glue_data_catalog_reads_the_catalog_id_account():
+    """A GLUE data catalog with another account's catalog-id reads that account's Glue table and data;
+    the caller's own AwsDataCatalog does not have the table."""
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    owner, consumer = (dict(endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=acct,
+                            aws_secret_access_key="test") for acct in ("222222222222", "333333333333"))
+    suffix = _uuid_mod.uuid4().hex[:8]
+    bucket, database = f"ath-xacct-{suffix}", f"xacct_{suffix}"
+    boto3.client("s3", **owner).create_bucket(Bucket=bucket)
+    boto3.client("s3", **owner).put_object(Bucket=bucket, Key="orders/rows.csv", Body=b"id,customer\n1,a\n2,b\n3,c\n")
+    glue = boto3.client("glue", **owner)
+    glue.create_database(DatabaseInput={"Name": database})
+    glue.create_table(DatabaseName=database, TableInput={
+        "Name": "orders",
+        "StorageDescriptor": {
+            "Columns": [{"Name": "id", "Type": "string"}, {"Name": "customer", "Type": "string"}],
+            "Location": f"s3://{bucket}/orders/",
+            "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde",
+                          "Parameters": {"separatorChar": ","}},
+        },
+        "Parameters": {"classification": "csv", "skip.header.line.count": "1"},
+    })
+    boto3.client("s3", **consumer).create_bucket(Bucket=f"{bucket}-results")
+    athena = boto3.client("athena", **consumer)
+    athena.create_data_catalog(Name=f"owner-{suffix}", Type="GLUE", Parameters={"catalog-id": "222222222222"})
+    query, output = f'SELECT count(*) FROM "{database}"."orders"', f"s3://{bucket}-results/"
+    assert _athena_rows(athena, query, {"Catalog": f"owner-{suffix}", "Database": database},
+                        output=output) == ("SUCCEEDED", [["3"]])
+    assert _athena_rows(athena, query, {"Catalog": "AwsDataCatalog", "Database": database},
+                        output=output) == ("FAILED", None)
+
+
 
 def test_athena_start_query_without_output_location_is_refused():
     athena = _client("us-east-1")
