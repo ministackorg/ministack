@@ -4107,3 +4107,30 @@ def test_elbv2_dataplane_forward_through_network_load_balancer_address(elbv2, ec
         if alb:
             _alb_http_target_teardown(elbv2, *alb)
         _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
+
+
+def test_elbv2_dataplane_through_network_load_balancer_tls_listener(elbv2, ec2):
+    """A TLS listener ends the TLS of an HTTPS target group, and its TCP target group is reached in plain HTTP."""
+    import urllib.request as _req
+
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    nlb_arn = elbv2.create_load_balancer(
+        Name="dp-nlb-tls", Type="network", Scheme="internal", Subnets=[subnet])["LoadBalancers"][0]["LoadBalancerArn"]
+    nlb_tg_arn = nlb_l_arn = alb = None
+    try:
+        nlb_tg_arn = elbv2.create_target_group(
+            Name="dp-nlb-tls-tg", Protocol="TCP", Port=8443, VpcId="vpc-00000001",
+            TargetType="ip")["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.register_targets(TargetGroupArn=nlb_tg_arn, Targets=[{"Id": "127.0.0.1", "Port": _SERVER_GATEWAY_PORT}])
+        nlb_l_arn = elbv2.create_listener(
+            LoadBalancerArn=nlb_arn, Protocol="TLS", Port=8443, Certificates=[{"CertificateArn": _TLS_CERT}],
+            DefaultActions=[{"Type": "forward", "TargetGroupArn": nlb_tg_arn}])["Listeners"][0]["ListenerArn"]
+        (eni,) = ec2.describe_network_interfaces(Filters=[
+            {"Name": "description", "Values": ["ELB " + nlb_arn.split(":loadbalancer/")[1]]}])["NetworkInterfaces"]
+        alb = _alb_http_target_setup(elbv2, "dp-alb-tls", eni["PrivateIpAddress"], 8443, protocol="HTTPS")
+        resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/dp-alb-tls/_ministack/health", method="GET"))
+        assert resp.status == 200
+    finally:
+        if alb:
+            _alb_http_target_teardown(elbv2, *alb)
+        _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
