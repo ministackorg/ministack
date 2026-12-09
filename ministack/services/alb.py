@@ -2739,11 +2739,36 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
 
     if target_type in ("instance", "ip"):
         target = random.choice(registered)
+        if target_type == "ip":
+            target = _network_load_balancer_target(target, tg) or target
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
     return (502, {"Content-Type": "application/json"},
             json.dumps({"message": f"Target type '{target_type}' not supported."}).encode())
+
+
+def _network_load_balancer_target(target, tg):
+    """The target behind a network load balancer when an ip target is one of its addresses, else None.
+
+    The request goes through that load balancer's listener on the target's port to a target of the
+    listener's target group (us-east-2 capture).
+    """
+    from ministack.services import ec2
+
+    lb = ec2.network_load_balancer_at(target["Id"])
+    if not lb:
+        return None
+    port = target.get("Port") or tg["Port"]
+    for listener in _listeners.values():
+        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] == lb and listener.get("Port") == port:
+            behind_arn = _forward_target_group(listener["DefaultActions"][0])
+            behind = _targets.get(behind_arn)
+            if not behind:
+                return None
+            chosen = random.choice(behind)
+            return {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+    return None
 
 
 async def _invoke_lambda_target(function_ref, tg_arn, method, path, headers, body, query_params, raw_query_string=None):
