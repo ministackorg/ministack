@@ -1493,6 +1493,35 @@ def test_athena_glue_data_catalog_reads_the_catalog_id_account():
                         output=output) == ("SUCCEEDED", [["3"]])
     assert _athena_rows(athena, query, {"Catalog": "AwsDataCatalog", "Database": database},
                         output=output) == ("FAILED", None)
+    catalog = f"owner-{suffix}"
+    assert [d["Name"] for d in athena.list_databases(CatalogName=catalog)["DatabaseList"]].count(database) == 1
+    assert athena.get_database(CatalogName=catalog, DatabaseName=database)["Database"]["Name"] == database
+    assert [t["Name"] for t in athena.list_table_metadata(CatalogName=catalog, DatabaseName=database)
+            ["TableMetadataList"]] == ["orders"]
+    assert [c["Name"] for c in athena.get_table_metadata(CatalogName=catalog, DatabaseName=database, TableName="orders")
+            ["TableMetadata"]["Columns"]] == ["id", "customer"]
+
+
+def test_athena_glue_table_data_is_read_from_the_bucket_owner():
+    """A table's LOCATION names a bucket another account owns: bucket names are global, so its data is read there."""
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    data_owner, caller = (dict(endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=acct,
+                               aws_secret_access_key="test") for acct in ("444444444444", "555555555555"))
+    suffix = _uuid_mod.uuid4().hex[:8]
+    bucket, database = f"ath-owner-{suffix}", f"owned_{suffix}"
+    boto3.client("s3", **data_owner).create_bucket(Bucket=bucket)
+    boto3.client("s3", **data_owner).put_object(Bucket=bucket, Key="t/rows.csv", Body=b"id\n1\n2\n")
+    glue = boto3.client("glue", **caller)
+    glue.create_database(DatabaseInput={"Name": database})
+    glue.create_table(DatabaseName=database, TableInput={
+        "Name": "t",
+        "StorageDescriptor": {"Columns": [{"Name": "id", "Type": "string"}], "Location": f"s3://{bucket}/t/",
+                              "SerdeInfo": {"SerializationLibrary": "org.apache.hadoop.hive.serde2.OpenCSVSerde"}},
+        "Parameters": {"classification": "csv", "skip.header.line.count": "1"},
+    })
+    boto3.client("s3", **caller).create_bucket(Bucket=f"{bucket}-results")
+    assert _athena_rows(boto3.client("athena", **caller), f'SELECT count(*) FROM "{database}"."t"',
+                        {"Database": database}, output=f"s3://{bucket}-results/") == ("SUCCEEDED", [["2"]])
 
 
 

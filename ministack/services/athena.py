@@ -1193,17 +1193,15 @@ async def _rewrite_data_paths(query, database, catalog=None):
         # Read directly from glue's internal store rather than going through
         # the HTTP handler. The store is account-scoped via AccountScopedDict
         # and reads the current request's contextvar, so multi-tenancy is
-        # preserved without crafting synthetic Authorization headers. A GLUE
-        # data catalog with a catalog-id reads that account's table and data.
-        catalog_account = ((_data_catalogs.get(ref_catalog) or {}).get("Parameters") or {}).get("catalog-id")
-        with request_scope(catalog_account or account_id, get_region()):
+        # preserved without crafting synthetic Authorization headers.
+        with _catalog_scope(ref_catalog):
             table_data = glue_svc._tables.get(f"{db_name}/{ref.table}")
-            if not table_data:
-                continue
-            s3_location = (table_data.get("StorageDescriptor") or {}).get("Location")
-            if not s3_location:
-                continue
-            files = _materialize_table_files(s3_location, workdirs)
+        if not table_data:
+            continue
+        s3_location = (table_data.get("StorageDescriptor") or {}).get("Location")
+        if not s3_location:
+            continue
+        files = _materialize_table_files(s3_location, workdirs)
         relation = _table_relation(table_data, files) if files else _empty_relation(table_data)
         alias = "" if ref.aliased else f' AS "{ref.table}"'
         edits.append((ref.start, ref.end, relation + alias))
@@ -1221,6 +1219,12 @@ def _hidden(relative_key):
     return any(part.startswith(("_", ".")) for part in relative_key.split("/"))
 
 
+def _catalog_scope(catalog):
+    """The scope of the Glue catalog a data catalog names: a GLUE catalog's catalog-id account, else the caller's."""
+    account = ((_data_catalogs.get(catalog or "") or {}).get("Parameters") or {}).get("catalog-id")
+    return request_scope(account or get_account_id(), get_region())
+
+
 def _materialize_table_files(location, workdirs):
     """Copy every object under the table LOCATION out of the S3 store into a
     per-query directory, keeping relative paths for Hive partition folders.
@@ -1233,18 +1237,21 @@ def _materialize_table_files(location, workdirs):
     bucket_name, prefix = parsed.netloc, parsed.path.lstrip("/")
     if prefix and not prefix.endswith("/"):
         prefix += "/"
-    bucket = s3_svc._buckets.get(bucket_name)
-    if bucket is None:
+    # Bucket names are global: the data is read from whichever account owns the bucket.
+    owner = s3_svc._bucket_owner_for_caller(bucket_name)
+    if owner is None:
         return []
-    keys = sorted(k for k in list(bucket["objects"].keys())
-                  if k.startswith(prefix) and not k.endswith("/") and not _hidden(k[len(prefix):]))
+    with request_scope(owner, get_region()):
+        bucket = s3_svc._buckets.get(bucket_name)
+        keys = sorted(k for k in list(bucket["objects"].keys())
+                      if k.startswith(prefix) and not k.endswith("/") and not _hidden(k[len(prefix):]))
+        blobs = [(key, s3_svc._get_object_data(bucket_name, key)) for key in keys]
     if not keys:
         return []
     root = tempfile.mkdtemp(prefix="ministack-athena-")
     workdirs.append(root)
     files = []
-    for key in keys:
-        data = s3_svc._get_object_data(bucket_name, key)
+    for key, data in blobs:
         if data is None:
             continue
         path = os.path.join(root, key[len(prefix):])
@@ -2157,7 +2164,8 @@ def _get_database(data):
     from ministack.services import glue as glue_svc
     if data.get("CatalogName", "AwsDataCatalog") not in _data_catalogs:
         return error_response_json("MetadataException", f"Catalog {data.get('CatalogName')} not found", 400)
-    db = glue_svc._databases.get(data.get("DatabaseName", ""))
+    with _catalog_scope(data.get("CatalogName")):
+        db = glue_svc._databases.get(data.get("DatabaseName", ""))
     if not db:
         return error_response_json("MetadataException", f"Database {data.get('DatabaseName')} not found", 400)
     return json_response({"Database": _athena_database(db)})
@@ -2167,7 +2175,8 @@ def _list_databases(data):
     from ministack.services import glue as glue_svc
     if data.get("CatalogName", "AwsDataCatalog") not in _data_catalogs:
         return error_response_json("MetadataException", f"Catalog {data.get('CatalogName')} not found", 400)
-    databases = [_athena_database(db) for db in glue_svc._databases.values()]
+    with _catalog_scope(data.get("CatalogName")):
+        databases = [_athena_database(db) for db in glue_svc._databases.values()]
     token = data.get("NextToken") or "0"
     if not token.isdigit():
         return error_response_json("InvalidRequestException", "Invalid NextToken", 400)
@@ -2205,7 +2214,8 @@ def _get_table_metadata(data):
     from ministack.services import glue as glue_svc
     db = data.get("DatabaseName", "default")
     table = data.get("TableName", "")
-    t = glue_svc._tables.get(f"{db}/{table}")
+    with _catalog_scope(data.get("CatalogName")):
+        t = glue_svc._tables.get(f"{db}/{table}")
     if t:
         return json_response({"TableMetadata": _glue_table_to_metadata(t)})
     # Unknown table — keep the prior lenient empty shape.
@@ -2219,8 +2229,9 @@ def _get_table_metadata(data):
 def _list_table_metadata(data):
     from ministack.services import glue as glue_svc
     db = data.get("DatabaseName", "default")
-    tables = [_glue_table_to_metadata(t) for k, t in glue_svc._tables.items()
-              if k.startswith(f"{db}/")]
+    with _catalog_scope(data.get("CatalogName")):
+        tables = [_glue_table_to_metadata(t) for k, t in glue_svc._tables.items()
+                  if k.startswith(f"{db}/")]
     return json_response({"TableMetadataList": tables})
 
 
