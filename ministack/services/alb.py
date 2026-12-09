@@ -339,10 +339,9 @@ def _action_target_groups(action):
 
 
 def _sync_target_group_load_balancers(lb_arn):
-    """List lb_arn on exactly the target groups one of its rules forwards to.
-
-    Each listener's default rule carries its default actions, so the rules cover every forward.
-    """
+    """List lb_arn on exactly the target groups one of its rules, default rules included, forwards to."""
+    if not lb_arn:
+        return
     forwarded = set()
     for rule in _rules.values():
         if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn:
@@ -1189,6 +1188,15 @@ def _delete_lb(params):
         ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
+    # Deleting a load balancer also deletes its listeners, and with them their rules.
+    for l_arn in [k for k, v in list(_listeners.items()) if v.get("LoadBalancerArn") == arn]:
+        _listeners.pop(l_arn, None)
+        _listener_attrs.pop(l_arn, None)
+        _tags.pop(l_arn, None)
+        for r_arn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == l_arn]:
+            _rules.pop(r_arn, None)
+            _tags.pop(r_arn, None)
+    _sync_target_group_load_balancers(arn)
     return _empty("DeleteLoadBalancer")
 
 

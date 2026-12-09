@@ -839,11 +839,11 @@ def _get_subscription_attributes(params):
     sub_arn = _p(params, "SubscriptionArn")
     topic_arn = _sub_arn_to_topic.get(sub_arn)
     if not topic_arn or _topic_by_arn_any_scope(topic_arn) is None:
-        return _error("NotFound", f"Subscription does not exist: {sub_arn}", 404)
+        return _error("NotFound", "Subscription does not exist", 404)
 
     sub = _find_subscription(topic_arn, sub_arn)
     if not sub:
-        return _error("NotFound", f"Subscription does not exist: {sub_arn}", 404)
+        return _error("NotFound", "Subscription does not exist", 404)
 
     attrs = "".join(
         f"<entry><key>{k}</key><value>{_xml_escape(v)}</value></entry>"
@@ -857,11 +857,11 @@ def _set_subscription_attributes(params):
     sub_arn = _p(params, "SubscriptionArn")
     topic_arn = _sub_arn_to_topic.get(sub_arn)
     if not topic_arn or _topic_by_arn_any_scope(topic_arn) is None:
-        return _error("NotFound", f"Subscription does not exist: {sub_arn}", 404)
+        return _error("NotFound", "Subscription does not exist", 404)
 
     sub = _find_subscription(topic_arn, sub_arn)
     if not sub:
-        return _error("NotFound", f"Subscription does not exist: {sub_arn}", 404)
+        return _error("NotFound", "Subscription does not exist", 404)
 
     attr_name = _p(params, "AttributeName")
     attr_val = _p(params, "AttributeValue")

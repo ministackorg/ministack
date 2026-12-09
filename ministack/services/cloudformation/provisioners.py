@@ -9536,11 +9536,13 @@ def _elbv2_listener_create(logical_id, props, stack_name):
 
 
 def _elbv2_listener_delete(physical_id, props):
-    _alb._listeners.pop(physical_id, None)
+    listener = _alb._listeners.pop(physical_id, None)
     _alb._tags.pop(physical_id, None)
     for rule_arn in [k for k, v in list(_alb._rules.items()) if v.get("ListenerArn") == physical_id]:
         _alb._rules.pop(rule_arn, None)
         _alb._tags.pop(rule_arn, None)
+    if listener:
+        _alb._sync_target_group_load_balancers(listener.get("LoadBalancerArn"))
 
 
 def _elbv2_listener_update(physical_id, old_props, new_props, stack_name,
@@ -9573,6 +9575,7 @@ def _elbv2_listener_update(physical_id, old_props, new_props, stack_name,
     for rule in _alb._rules.values():
         if rule.get("ListenerArn") == physical_id and rule.get("IsDefault"):
             rule["Actions"] = actions
+    _alb._sync_target_group_load_balancers(listener["LoadBalancerArn"])
     _elbv2_merge_attributes(
         _alb._listener_attrs.setdefault(physical_id, []),
         new_props.get("ListenerAttributes"),
@@ -10400,11 +10403,15 @@ def _elbv2_listener_rule_create(logical_id, props, stack_name):
         "Transforms": transforms,
     }
     _alb._rules[rule_arn] = rule
+    _alb._sync_target_group_load_balancers(lb_arn)
     return rule_arn, {"RuleArn": rule_arn}
 
 
 def _elbv2_listener_rule_delete(physical_id, props):
-    _alb._rules.pop(physical_id, None)
+    rule = _alb._rules.pop(physical_id, None)
+    if rule:
+        _alb._sync_target_group_load_balancers(
+            _alb._listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
 
 
 def _elbv2_listener_rule_update(physical_id, old_props, new_props, stack_name,
@@ -10430,6 +10437,7 @@ def _elbv2_listener_rule_update(physical_id, old_props, new_props, stack_name,
     rule["Conditions"] = _flatten_listener_rule_conditions(new_props.get("Conditions") or [])
     rule["Actions"] = _elbv2_listener_actions(new_props, None, prop="Actions")
     rule["Transforms"] = transforms
+    _alb._sync_target_group_load_balancers(_alb._listeners.get(rule["ListenerArn"], {}).get("LoadBalancerArn"))
     return physical_id, {"RuleArn": physical_id}
 
 

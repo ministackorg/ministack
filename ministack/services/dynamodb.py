@@ -5986,6 +5986,9 @@ def _transact_write_action_error(op_type, op) -> tuple | None:
     """An action's own checks: expressions, then names, depth and values."""
     if not isinstance(op, dict):
         return None
+    for field in ("ExpressionAttributeNames", "ExpressionAttributeValues"):
+        if op.get(field) == {}:
+            return error_response_json("ValidationException", f"{field} must not be empty", 400)
     if op_type == "Update" and isinstance(op.get("UpdateExpression"), str) and _update_request_charge(
             op["UpdateExpression"], op.get("ExpressionAttributeValues"), op.get("ExpressionAttributeNames"), {}
     ) > _DDB_ITEM_MAX_BYTES:

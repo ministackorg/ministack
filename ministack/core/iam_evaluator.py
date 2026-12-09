@@ -1821,8 +1821,8 @@ def enforce(access_key_id: str, iam_action: str, service: str,
         found = ("", found[1])  # Only item calls reach another account's table by its ARN.
     if found is not None and service == "s3" and "MultiRegionAccessPoint" in iam_action:
         found = None  # The MRAP policy governs data requests, not S3 Control's MRAP calls.
-    if found is not None and service == "sns" and context.get("ministack:subscriptionowner") == principal.account:
-        found = None  # The subscription's owner needs only its identity policy, even on another account's topic.
+    if found is not None and service == "sns" and context.get("ministack:subscriptionowner") in ("", principal.account):
+        found = None  # Its owner, or anyone once it is gone, needs only an identity policy on another account's topic.
     if found is None and service == "s3" and context.get("ministack:s3foreignstep") == "bucket":
         # The owner's bucket policy, for a PutObject through the owner's access point.
         from ministack.services.s3 import bucket_policy_for_owner

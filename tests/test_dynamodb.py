@@ -4350,6 +4350,27 @@ def test_dynamodb_transact_write_empty_rejected():
     assert "ValidationException" in body.get("__type", "")
 
 
+def test_dynamodb_transact_write_member_empty_expression_maps_rejected(ddb):
+    """An empty ExpressionAttributeValues or ExpressionAttributeNames in an action fails the call, as in PutItem."""
+    name = f"tw-emptymap-{_uuid_mod.uuid4().hex[:8]}"
+    ddb.create_table(TableName=name, KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                     AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
+    key, cond = {"pk": {"S": "a"}}, "attribute_not_exists(pk)"
+    for field, action in (
+        ("ExpressionAttributeValues", {"Put": {"TableName": name, "Item": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeNames", {"Put": {"TableName": name, "Item": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeValues", {"Update": {"TableName": name, "Key": key, "UpdateExpression": "SET a = :v"}}),
+        ("ExpressionAttributeValues", {"Delete": {"TableName": name, "Key": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeValues", {"ConditionCheck": {"TableName": name, "Key": key, "ConditionExpression": cond}}),
+    ):
+        next(iter(action.values()))[field] = {}
+        with pytest.raises(ClientError) as exc:
+            ddb.transact_write_items(TransactItems=[action])
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == f"{field} must not be empty"
+    assert ddb.scan(TableName=name)["Count"] == 0
+
+
 def test_dynamodb_transact_get_empty_rejected():
     code, body = _raw_ddb("TransactGetItems", {"TransactItems": []})
     assert code == 400

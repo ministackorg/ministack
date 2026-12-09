@@ -389,6 +389,19 @@ def test_elbv2_target_group_load_balancer_dropped_when_no_rule_forwards(elbv2):
     elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
 
 
+def test_elbv2_delete_load_balancer_takes_its_listeners_and_target_group_links(elbv2):
+    lb_arn = elbv2.create_load_balancer(Name="qa-alb-del-children")["LoadBalancers"][0]["LoadBalancerArn"]
+    tg_arn = elbv2.create_target_group(Name="qa-tg-del-children", Protocol="HTTP", Port=80,
+                                       VpcId="vpc-00000001")["TargetGroups"][0]["TargetGroupArn"]
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80,
+                                  DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}])["Listeners"][0]["ListenerArn"]
+    assert _tg_lb_arns(elbv2, tg_arn) == [lb_arn]
+    elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+    assert _tg_lb_arns(elbv2, tg_arn) == []
+    assert l_arn not in [l["ListenerArn"] for l in elbv2.describe_listeners(LoadBalancerArn=lb_arn)["Listeners"]]
+    elbv2.delete_target_group(TargetGroupArn=tg_arn)
+
+
 def test_elbv2_register_deregister_targets(elbv2):
     tg_arn = elbv2.create_target_group(
         Name="qa-tg-targets",
