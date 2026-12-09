@@ -3783,6 +3783,15 @@ def create_load_balancer_interfaces(description, subnet_ids, sg_ids):
         }
 
 
+def network_load_balancer_at(private_ip):
+    """The "net/<name>/<id>" of the network load balancer whose interface holds `private_ip`, or None.
+    Called by alb."""
+    for eni in _network_interfaces.values():
+        if eni["PrivateIpAddress"] == private_ip and eni.get("InterfaceType") == "network_load_balancer":
+            return eni["Description"][len("ELB "):]
+    return None
+
+
 def delete_load_balancer_interfaces(description):
     for eni_id in [k for k, eni in _network_interfaces.items() if eni["Description"] == description]:
         del _network_interfaces[eni_id]

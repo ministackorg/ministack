@@ -338,6 +338,24 @@ def _action_target_groups(action):
     return arns
 
 
+def _sync_target_group_load_balancers(lb_arn):
+    """List lb_arn on exactly the target groups one of its rules forwards to.
+
+    Each listener's default rule carries its default actions, so the rules cover every forward.
+    """
+    forwarded = set()
+    for rule in _rules.values():
+        if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn:
+            for action in rule.get("Actions", []):
+                forwarded.update(_action_target_groups(action))
+    for tg_arn, tg in _tgs.items():
+        arns = tg["LoadBalancerArns"]
+        if tg_arn in forwarded and lb_arn not in arns:
+            arns.append(lb_arn)
+        elif tg_arn not in forwarded and lb_arn in arns:
+            arns.remove(lb_arn)
+
+
 def _forward_target_group(action):
     """The target group a forward action sends this request to: weighted across ForwardConfig."""
     if action.get("TargetGroupArn"):
@@ -1456,11 +1474,6 @@ def _modify_listener(params):
     listener.update(_listener_members(params))
     if actions:
         listener["DefaultActions"] = actions
-        for action in actions:
-            for tg_arn in _action_target_groups(action):
-                lb_arn = listener["LoadBalancerArn"]
-                if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-                    _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
         # CreateListener snapshots the default actions into an auto-created
         # default rule, and the data plane reads the rule, not the listener.
         # Updating only the listener leaves the old actions serving traffic —
@@ -1468,6 +1481,7 @@ def _modify_listener(params):
         for rule in _rules.values():
             if rule.get("ListenerArn") == arn and rule.get("IsDefault"):
                 rule["Actions"] = actions
+        _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _xml(200, "ModifyListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
 
 
@@ -1475,11 +1489,12 @@ def _delete_listener(params):
     arn = _p(params, "ListenerArn")
     if arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{arn}' not found", 400)
-    _listeners.pop(arn, None)
+    listener = _listeners.pop(arn, None)
     _listener_attrs.pop(arn, None)
     _tags.pop(arn, None)
     for rarn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == arn]:
         _rules.pop(rarn, None)
+    _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _empty("DeleteListener")
 
 
@@ -1626,6 +1641,7 @@ def _create_rule(params):
     }
     _rules[rule_arn] = rule
     _tags[rule_arn] = _parse_tags(params)
+    _sync_target_group_load_balancers(lb_arn)
     return _xml(200, "CreateRule", f"<Rules>{_rule_xml(rule)}</Rules>")
 
 
@@ -1672,6 +1688,7 @@ def _modify_rule(params):
         rule["Conditions"] = conds
     if acts:
         rule["Actions"] = acts
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     if transforms:
         rule["Transforms"] = transforms
     elif reset_transforms:
@@ -1683,8 +1700,10 @@ def _delete_rule(params):
     arn = _p(params, "RuleArn")
     if _rules.get(arn, {}).get("IsDefault"):
         return _error("OperationNotPermitted", "Cannot delete a default rule.")
-    _rules.pop(arn, None)
+    rule = _rules.pop(arn, None)
     _tags.pop(arn, None)
+    if rule:
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     return _empty("DeleteRule")
 
 
@@ -2712,11 +2731,36 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
 
     if target_type in ("instance", "ip"):
         target = random.choice(registered)
+        if target_type == "ip":
+            target = _network_load_balancer_target(target, tg) or target
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
     return (502, {"Content-Type": "application/json"},
             json.dumps({"message": f"Target type '{target_type}' not supported."}).encode())
+
+
+def _network_load_balancer_target(target, tg):
+    """The target behind a network load balancer when an ip target is one of its addresses, else None.
+
+    The request goes through that load balancer's listener on the target's port to a target of the
+    listener's target group (us-east-2 capture).
+    """
+    from ministack.services import ec2
+
+    lb = ec2.network_load_balancer_at(target["Id"])
+    if not lb:
+        return None
+    port = target.get("Port") or tg["Port"]
+    for listener in _listeners.values():
+        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] == lb and listener.get("Port") == port:
+            behind_arn = _forward_target_group(listener["DefaultActions"][0])
+            behind = _targets.get(behind_arn)
+            if not behind:
+                return None
+            chosen = random.choice(behind)
+            return {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+    return None
 
 
 async def _invoke_lambda_target(function_ref, tg_arn, method, path, headers, body, query_params, raw_query_string=None):
