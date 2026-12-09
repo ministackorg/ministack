@@ -5267,3 +5267,25 @@ def test_ec2_vpc_secondary_cidr_block_association_matches_aws(ec2):
         "InvalidVpc.Range", restricted.format("10.0.0.0/16"))
     ec2.delete_vpc(VpcId=vpc2)
     ec2.delete_vpc(VpcId=vpc_id)
+
+
+def test_ec2_describe_instances_filter_private_ip_address(ec2):
+    def matching(address):
+        reservations = ec2.describe_instances(
+            Filters=[{"Name": "private-ip-address", "Values": [address]}])["Reservations"]
+        return [i["InstanceId"] for r in reservations for i in r["Instances"]]
+
+    iid = ec2.run_instances(ImageId="ami-00000000", MinCount=1, MaxCount=1,
+                            InstanceType="t3.micro")["Instances"][0]["InstanceId"]
+    try:
+        ip = ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]["PrivateIpAddress"]
+        # Addresses are random, so another test's instance may share it; only ours is asserted.
+        assert iid in matching(ip)
+        assert matching("192.0.2.1") == []
+    finally:
+        ec2.terminate_instances(InstanceIds=[iid])
+    # A terminated instance has released its address: none is reported and the filter no longer finds it.
+    [inst] = ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"]
+    assert inst["State"]["Name"] == "terminated"
+    assert "PrivateIpAddress" not in inst
+    assert iid not in matching(ip)

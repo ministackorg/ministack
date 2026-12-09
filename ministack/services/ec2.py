@@ -4749,6 +4749,9 @@ def _instance_xml(inst):
         f"<item><key>{_esc(t['Key'])}</key><value>{_esc(t['Value'])}</value></item>"
         for t in _tags.get(inst["InstanceId"], [])
     )
+    private_ip = _instance_private_ip(inst)
+    private_ip_xml = ("" if private_ip is None
+                      else f"<privateIpAddress>{_esc(str(private_ip))}</privateIpAddress>")
     return f"""<item>
         <instanceId>{_esc(str(inst['InstanceId']))}</instanceId>
         <imageId>{_esc(str(inst['ImageId']))}</imageId>
@@ -4761,7 +4764,7 @@ def _instance_xml(inst):
         <launchTime>{_esc(str(inst['LaunchTime']))}</launchTime>
         <placement>{_struct_xml(inst['Placement'], _PLACEMENT_MEMBERS)}</placement>
         <privateDnsName>{_esc(str(inst['PrivateDnsName']))}</privateDnsName>
-        <privateIpAddress>{_esc(str(inst['PrivateIpAddress']))}</privateIpAddress>
+        {private_ip_xml}
         <!-- public address wire tags are dnsName/ipAddress (not publicDnsName/
              publicIpAddress) - the SDKs map those to PublicDnsName/PublicIpAddress -->
         <dnsName>{_esc(str(inst['PublicDnsName']))}</dnsName>
@@ -5276,6 +5279,15 @@ def _resource_matches_tag_filters(resource_id: str, filters: dict) -> bool:
     return True
 
 
+def _instance_private_ip(inst):
+    """The primary private IPv4 address DescribeInstances reports for an instance.
+    A terminated instance has released it: AWS reports no PrivateIpAddress and the
+    private-ip-address filter no longer finds the instance (eu-north-1)."""
+    if inst["State"]["Name"] == "terminated":
+        return None
+    return inst.get("PrivateIpAddress")
+
+
 def _matches_filters(inst, filters):
     if not _resource_matches_tag_filters(inst["InstanceId"], filters):
         return False
@@ -5288,6 +5300,9 @@ def _matches_filters(inst, filters):
                 return False
         elif name == "image-id":
             if inst["ImageId"] not in vals:
+                return False
+        elif name == "private-ip-address":
+            if _instance_private_ip(inst) not in vals:
                 return False
     return True
 

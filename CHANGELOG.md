@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EC2 — `DescribeInstances` `private-ip-address` filter and terminated instances** — the filter was ignored, so a query for an address no instance holds returned every instance instead of none, and a terminated instance kept reporting its `PrivateIpAddress`. The filter now matches an instance's primary private IPv4 address, and a terminated instance reports none and no longer matches it, as on AWS (eu-north-1). Contributed by @jictric.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added
