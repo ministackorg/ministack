@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **DynamoDB — empty `ExpressionAttributeValues` in `TransactWriteItems`** — a transaction member with `"ExpressionAttributeValues": {}` was accepted and applied, while `PutItem`, `UpdateItem` and `DeleteItem` already rejected the same map. The transaction now answers `ValidationException` "ExpressionAttributeValues must not be empty" and writes nothing, as on AWS (eu-west-1). Contributed by @bfreitastgtg.
+
 ## [1.6.0] — 2026-12-08
 
 ### Added

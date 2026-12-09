@@ -6986,6 +6986,26 @@ def test_dynamodb_transact_write_invalid_delete_key_rejected(ddb):
         ddb.delete_table(TableName=name)
 
 
+def test_dynamodb_transact_write_empty_expression_attribute_values_rejected(ddb):
+    """AWS rejects a transaction whose member carries an empty
+    ExpressionAttributeValues map, as PutItem does; nothing is applied."""
+    name = "val-txn-empty-eav"
+    _create_composite_table(ddb, name)
+    try:
+        with pytest.raises(ClientError) as exc:
+            ddb.transact_write_items(TransactItems=[
+                {"Put": {"TableName": name, "Item": {"pk": {"S": "tx"}, "sk": {"S": "1"}},
+                         "ConditionExpression": "attribute_not_exists(pk)",
+                         "ExpressionAttributeValues": {}}},
+            ])
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == "ExpressionAttributeValues must not be empty"
+        resp = ddb.get_item(TableName=name, Key={"pk": {"S": "tx"}, "sk": {"S": "1"}})
+        assert "Item" not in resp
+    finally:
+        ddb.delete_table(TableName=name)
+
+
 def test_dynamodb_transact_write_wrong_type_key_is_cancelled(ddb):
     """A wrong-typed key inside a transaction is a per-item ValidationError
     cancellation reason (TransactionCanceledException), NOT a top-level
