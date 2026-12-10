@@ -39,6 +39,7 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
     new_uuid,
+    request_scope,
     set_request_region,
     to_output_shape,
 )
@@ -1192,14 +1193,17 @@ async def _rewrite_data_paths(query, database, catalog=None):
         # Read directly from glue's internal store rather than going through
         # the HTTP handler. The store is account-scoped via AccountScopedDict
         # and reads the current request's contextvar, so multi-tenancy is
-        # preserved without crafting synthetic Authorization headers.
-        table_data = glue_svc._tables.get(f"{db_name}/{ref.table}")
-        if not table_data:
-            continue
-        s3_location = (table_data.get("StorageDescriptor") or {}).get("Location")
-        if not s3_location:
-            continue
-        files = _materialize_table_files(s3_location, workdirs)
+        # preserved without crafting synthetic Authorization headers. A GLUE
+        # data catalog with a catalog-id reads that account's table and data.
+        catalog_account = ((_data_catalogs.get(ref_catalog) or {}).get("Parameters") or {}).get("catalog-id")
+        with request_scope(catalog_account or account_id, get_region()):
+            table_data = glue_svc._tables.get(f"{db_name}/{ref.table}")
+            if not table_data:
+                continue
+            s3_location = (table_data.get("StorageDescriptor") or {}).get("Location")
+            if not s3_location:
+                continue
+            files = _materialize_table_files(s3_location, workdirs)
         relation = _table_relation(table_data, files) if files else _empty_relation(table_data)
         alias = "" if ref.aliased else f' AS "{ref.table}"'
         edits.append((ref.start, ref.end, relation + alias))
