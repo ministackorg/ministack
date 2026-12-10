@@ -57,6 +57,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "cloudfront-keyvaluestore": "cloudfront-keyvaluestore",
     "cloudtrail": "cloudtrail",
     "codebuild": "codebuild",
+    "codedeploy": "codedeploy",
     "cognito-identity": "cognito-identity",
     "cognito-idp": "cognito-idp",
     "config": "config",
@@ -1359,6 +1360,15 @@ def extract_resource_arn(service: str, method: str, path: str,
         name = _safe_json_field(body, "projectName") or _safe_json_field(body, "name")
         if name:
             return f"arn:aws:codebuild:{region}:{account_id}:project/{name}"
+        return "*"
+
+    if service == "codedeploy":
+        app = _safe_json_field(body, "applicationName")
+        group = _safe_json_field(body, "deploymentGroupName")
+        if app and group:
+            return f"arn:aws:codedeploy:{region}:{account_id}:deploymentgroup:{app}/{group}"
+        if app:
+            return f"arn:aws:codedeploy:{region}:{account_id}:application:{app}"
         return "*"
 
     if service == "ecr":
