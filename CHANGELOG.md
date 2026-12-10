@@ -7,6 +7,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Glue — partition indexes on `CreateTable` and `DeletePartitionIndex`** — `CreateTable` creates the indexes in `PartitionIndexes`, and refuses the table with `InvalidInputException` for more than 3 indexes ("Number of indexes in the request exceed max limit: 3"), a repeated index name ("Index name should be unique for each index") or a key that is not a partition key. `DeletePartitionIndex` removes an index, and an unknown index answers `EntityNotFoundException` "Index with the given indexName : <name> does not exist.", as on AWS (us-east-1).
+
+### Fixed
+- **Glue — `CreatePartitionIndex` validation** — a missing database or table answers `EntityNotFoundException`, a key that is not a partition key `InvalidInputException` "IndexKeys not a part of PartitionColumns. Verify the indexKeys : [<keys>]", a fourth index `ResourceNumberLimitExceededException` "Partition index limit exceeded. Maximum: 3", and a repeated name `AlreadyExistsException` "Partition Index <name> already exists with the same name." instead of a second index with that name. `GetPartitionIndexes` returns each key's `Type` from the table's partition keys and answers `EntityNotFoundException` for a missing database or table, as on AWS (us-east-1).
 ### Fixed
 - **Athena — GLUE data catalog with another account's `catalog-id`** — a query whose `QueryExecutionContext.Catalog` is a `GLUE` data catalog with `Parameters` `catalog-id` reads the table from that account's Glue catalog, and its data from that account's S3, instead of the caller's own, as on AWS (us-east-2). Contributed by @kharabasz.
 - **ELBv2 — ip target that is a Network Load Balancer's address** — an Application Load Balancer whose target group registers the private addresses of a Network Load Balancer's network interfaces answered 502, because its data plane connected to the interface address itself. The request now goes through that Network Load Balancer's listener on the target's port to a target of its target group, as on AWS (us-east-2). Contributed by @kharabasz.
