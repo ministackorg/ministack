@@ -14046,6 +14046,46 @@ def test_s3_storage_class_and_request_tag_condition_contract(auth_enabled, iam_u
 
 
 
+@pytest.mark.auth_contract
+def test_s3_conditional_write_condition_contract(auth_enabled, s3, iam_user, auth_condition_bucket):
+    """s3:if-none-match, s3:if-match (the ETag unquoted) and s3:ObjectCreationOperation, as captured on AWS."""
+    user = iam_user(policy=_ALLOW_ALL_S3)
+    client = user.client("s3")
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"Null": {"s3:if-none-match": "true"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(Bucket=bucket, Key="inm", Body=b"x", IfNoneMatch="*"))
+    s3.put_object(Bucket=bucket, Key="src", Body=b"x")
+    _assert_s3_condition(auth_enabled, True, lambda: client.copy_object(
+        Bucket=bucket, Key="copy", CopySource={"Bucket": bucket, "Key": "src"}, IfNoneMatch="*"))
+
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-none-match": "*"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="inm-star", Body=b"x", IfNoneMatch="*"))
+
+    etag = s3.put_object(Bucket=bucket, Key="seed", Body=b"x")["ETag"]
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-match": etag.strip('"')}})
+    s3.put_object(Bucket=bucket, Key="seed", Body=b"x")
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="seed", Body=b"x", IfMatch=etag))
+
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"Bool": {"s3:ObjectCreationOperation": "true"}})
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    upload_id = client.create_multipart_upload(Bucket=bucket, Key="mpu")["UploadId"]
+    part = client.upload_part(Bucket=bucket, Key="mpu", UploadId=upload_id, PartNumber=1, Body=b"x")["ETag"]
+    _assert_s3_condition(auth_enabled, False, lambda: client.complete_multipart_upload(
+        Bucket=bucket, Key="mpu", UploadId=upload_id, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part}]}))
+
+
+@pytest.mark.auth_contract
+def test_s3_put_object_if_match_also_needs_get_object(auth_enabled, s3, iam_user, auth_condition_bucket):
+    """On AWS a PutObject with If-Match is also checked as s3:GetObject on the key."""
+    user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": "s3:PutObject", "Resource": "*"}]})
+    client = user.client("s3")
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringEquals": {"s3:if-match": "never"}})
+    etag = s3.put_object(Bucket=bucket, Key="seed", Body=b"x")["ETag"]
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(Bucket=bucket, Key="plain", Body=b"x"))
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(Bucket=bucket, Key="seed", Body=b"x", IfMatch=etag))
+
+
 def test_s3_mrap_list_skips_nothing_when_one_is_deleted_between_pages(s3control_dns, mrap_members):
     """The page token marks the last access point returned, so deleting one mid-listing skips no other."""
     _, use1_bucket, _, euw1_bucket = mrap_members

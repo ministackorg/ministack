@@ -1910,7 +1910,7 @@ def _emit_execution_status_event(execution) -> None:
         return
     status = execution["status"]
     failed = status == "FAILED"
-    redrivable = failed  # FAILED is the one redrivable status emitted here; TIMED_OUT emits no status event locally
+    redrivable = status in ("FAILED", "TIMED_OUT")
     detail = {
         "executionArn": execution["executionArn"],
         "stateMachineArn": execution["stateMachineArn"],
@@ -1933,7 +1933,7 @@ def _emit_execution_status_event(execution) -> None:
             f"Execution is {status} and is redrivable" if redrivable
             else f"Execution is {status} and cannot be redriven"
         ),
-        "error": execution.get("error") if failed else None,
+        "error": execution.get("error") if failed else "States.Timeout" if status == "TIMED_OUT" else None,
         "cause": execution.get("cause") if failed else None,
     }
     if detail["input"] is not None and len(detail["input"]) > _STATUS_EVENT_PAYLOAD_CAP:
@@ -2107,7 +2107,8 @@ def _start_execution_timeout(execution, definition):
     # AWS counts the timeout from the execution's start, so the run thread's start delay counts too.
     started = _parse_ts(execution.get("startDate"))
     elapsed = (datetime.now(timezone.utc) - started).total_seconds() if started else 0.0
-    timer = threading.Timer(max(0.0, timeout - elapsed), _time_out_execution, args=(execution,))
+    timer = threading.Timer(max(0.0, timeout - elapsed), contextvars.copy_context().run,
+                            args=(_time_out_execution, execution))
     timer.daemon = True
     timer.start()
     return timer
@@ -2122,6 +2123,7 @@ def _time_out_execution(execution):
     _add_event(execution, "ExecutionTimedOut", {
         "executionTimedOutEventDetails": {"error": "States.Timeout"},
     })
+    _emit_execution_status_event(execution)
 
 
 def _fail_execution(execution, error, cause):

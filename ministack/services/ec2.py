@@ -428,6 +428,7 @@ def _reconcile_backed_instances_after_restore():
         if inst.get("State", {}).get("Name") in ("running", "stopped"):
             inst["State"] = {"Code": 48, "Name": "terminated"}
             inst["_terminated_at"] = time.time()
+            _release_instance_addresses(inst)
             inst.pop("_container_id", None)
             inst.pop("_container_name", None)
             inst.pop("_ssm_managed", None)
@@ -819,9 +820,7 @@ def _launch_instances_internal(image_id, instance_type, subnet_id, count, key_na
                 {},
             ).get("VpcId", _DEFAULT_VPC_ID),
             "PrivateIpAddress": private_ip,
-            "PublicIpAddress": _random_ip("54."),
-            "PrivateDnsName": f"ip-{private_ip.replace('.', '-')}.ec2.internal",
-            "PublicDnsName": f"ec2-{private_ip.replace('.', '-')}.compute-1.amazonaws.com",
+            "PrivateDnsName": _private_dns_name(private_ip),
             "SourceDestCheck": True,
             "SecurityGroups": [
                 {"GroupId": sg, "GroupName": _security_groups.get(sg, {}).get("GroupName", sg)}
@@ -855,6 +854,7 @@ def _launch_instances_internal(image_id, instance_type, subnet_id, count, key_na
                 inst[key] = copy.deepcopy(launch[key])
         if (launch.get("InstanceMarketOptions") or {}).get("MarketType") == "spot":
             inst["InstanceLifecycle"] = "spot"
+        _set_public_ip(inst, _random_ip("54."))
         _instances[instance_id] = inst
         if iam_profile:
             _upsert_iam_instance_profile_association(instance_id, iam_profile)
@@ -1266,6 +1266,7 @@ def _terminate_instances(p):
             prev = inst["State"].copy()
             inst["State"] = {"Code": 48, "Name": "terminated"}
             inst["_terminated_at"] = time.time()
+            _release_instance_addresses(inst)
             if inst.get("VmManager") == "docker":
                 _vm_remove_container(inst)
             assoc = _find_active_iam_instance_profile_association(iid)
@@ -1298,6 +1299,8 @@ def _stop_instances(p):
         if inst:
             prev = inst["State"].copy()
             inst["State"] = {"Code": 80, "Name": "stopped"}
+            if not _instance_elastic_ip(iid):
+                _set_public_ip(inst, None)
             items += f"""<item>
                 <instanceId>{_esc(str(iid))}</instanceId>
                 <previousState><code>{_esc(str(prev['Code']))}</code><name>{_esc(str(prev['Name']))}</name></previousState>
@@ -1324,6 +1327,8 @@ def _start_instances(p):
         if inst:
             prev = inst["State"].copy()
             inst["State"] = {"Code": 16, "Name": "running"}
+            if not inst.get("PublicIpAddress"):
+                _set_public_ip(inst, _random_ip("54."))
             items += f"""<item>
                 <instanceId>{_esc(str(iid))}</instanceId>
                 <previousState><code>{_esc(str(prev['Code']))}</code><name>{_esc(str(prev['Name']))}</name></previousState>
@@ -2502,9 +2507,8 @@ def _vm_apply_container_ip(inst, container, network):
                            inst["InstanceId"])
             return
         inst["PrivateIpAddress"] = ip
-        inst["PublicIpAddress"] = ip
-        inst["PrivateDnsName"] = f"ip-{ip.replace('.', '-')}.ec2.internal"
-        inst["PublicDnsName"] = f"ec2-{ip.replace('.', '-')}.compute-1.amazonaws.com"
+        inst["PrivateDnsName"] = _private_dns_name(ip)
+        _set_public_ip(inst, ip)
     except Exception as e:
         logger.warning("EC2: could not read container IP for %s: %s", inst["InstanceId"], e)
 
@@ -2773,6 +2777,7 @@ def _vm_reconcile_running(instances):
         # nothing here a start could recover — the container filesystem is gone.
         inst["State"] = {"Code": 48, "Name": "terminated"}
         inst["_terminated_at"] = time.time()
+        _release_instance_addresses(inst)
         inst.pop("_ssm_managed", None)
         inst.pop("_container_id", None)
         inst.pop("_container_name", None)
@@ -3784,8 +3789,7 @@ def create_load_balancer_interfaces(description, subnet_ids, sg_ids):
 
 
 def network_load_balancer_at(private_ip):
-    """The "net/<name>/<id>" of the network load balancer whose interface holds `private_ip`, or None.
-    Called by alb."""
+    """The "net/<name>/<id>" of the Network Load Balancer whose interface holds private_ip, or None."""
     for eni in _network_interfaces.values():
         if eni["PrivateIpAddress"] == private_ip and eni.get("InterfaceType") == "network_load_balancer":
             return eni["Description"][len("ELB "):]
@@ -4086,6 +4090,8 @@ def _associate_address(p):
     addr["NetworkInterfaceId"] = eni_id or None
     addr["PrivateIpAddress"] = _p(p, "PrivateIpAddress") or (
         eni.get("PrivateIpAddress") if eni else _instances.get(instance_id, {}).get("PrivateIpAddress")) or None
+    if instance_id in _instances:
+        _set_public_ip(_instances[instance_id], addr["PublicIp"])
     return _xml(200, "AssociateAddressResponse",
                 f"<return>true</return><associationId>{_esc(str(association_id))}</associationId>")
 
@@ -4094,6 +4100,11 @@ def _disassociate_address(p):
     association_id = _p(p, "AssociationId")
     for addr in _addresses.values():
         if addr.get("AssociationId") == association_id:
+            inst = _instances.get(addr.get("InstanceId")) if addr.get("InstanceId") else None
+            if inst and inst["State"]["Name"] in ("pending", "running"):
+                _set_public_ip(inst, _random_ip("54."))
+            elif inst:
+                _set_public_ip(inst, None)
             addr["AssociationId"] = None
             addr["InstanceId"] = None
             addr["NetworkInterfaceId"] = None
@@ -4769,15 +4780,15 @@ def _instance_xml(inst):
         <keyName>{_esc(str(inst.get('KeyName','')))}</keyName>
         <launchTime>{_esc(str(inst['LaunchTime']))}</launchTime>
         <placement>{_struct_xml(inst['Placement'], _PLACEMENT_MEMBERS)}</placement>
-        <privateDnsName>{_esc(str(inst['PrivateDnsName']))}</privateDnsName>
-        <privateIpAddress>{_esc(str(inst['PrivateIpAddress']))}</privateIpAddress>
+        <privateDnsName>{_esc(str(inst.get('PrivateDnsName') or ''))}</privateDnsName>
+        {f"<privateIpAddress>{_esc(str(inst['PrivateIpAddress']))}</privateIpAddress>" if inst.get('PrivateIpAddress') else ""}
         <!-- public address wire tags are dnsName/ipAddress (not publicDnsName/
              publicIpAddress) - the SDKs map those to PublicDnsName/PublicIpAddress -->
-        <dnsName>{_esc(str(inst['PublicDnsName']))}</dnsName>
-        <ipAddress>{_esc(str(inst['PublicIpAddress']))}</ipAddress>
+        <dnsName>{_esc(str(inst.get('PublicDnsName') or ''))}</dnsName>
+        {f"<ipAddress>{_esc(str(inst['PublicIpAddress']))}</ipAddress>" if inst.get('PublicIpAddress') else ""}
         <sourceDestCheck>{'true' if inst.get('SourceDestCheck', True) else 'false'}</sourceDestCheck>
-        <subnetId>{_esc(str(inst['SubnetId']))}</subnetId>
-        <vpcId>{_esc(str(inst['VpcId']))}</vpcId>
+        {f"<subnetId>{_esc(str(inst['SubnetId']))}</subnetId>" if inst.get('SubnetId') else ""}
+        {f"<vpcId>{_esc(str(inst['VpcId']))}</vpcId>" if inst.get('VpcId') else ""}
         <architecture>{_esc(str(inst['Architecture']))}</architecture>
         <rootDeviceType>{_esc(str(inst['RootDeviceType']))}</rootDeviceType>
         <rootDeviceName>{_esc(str(inst['RootDeviceName']))}</rootDeviceName>
@@ -5298,7 +5309,59 @@ def _matches_filters(inst, filters):
         elif name == "image-id":
             if inst["ImageId"] not in vals:
                 return False
+        elif name in _INSTANCE_SCALAR_FILTERS:
+            actual = _INSTANCE_SCALAR_FILTERS[name](inst)
+            if not actual or not _filter_value_matches(actual, vals):
+                return False
+        elif name == "network-interface.addresses.private-ip-address":
+            addrs = [inst.get("PrivateIpAddress")] + [
+                e.get("PrivateIpAddress") for eni in _network_interfaces.values()
+                if (eni.get("Attachment") or {}).get("InstanceId") == inst["InstanceId"]
+                for e in eni.get("PrivateIpAddresses") or [eni]]
+            if not any(a and _filter_value_matches(a, vals) for a in addrs):
+                return False
     return True
+
+
+def _private_dns_name(ip):
+    region = get_region()
+    return f"ip-{ip.replace('.', '-')}." + ("ec2.internal" if region == "us-east-1" else f"{region}.compute.internal")
+
+
+def _set_public_ip(inst, ip):
+    """The instance's public address and the DNS name built on it; None releases both."""
+    region = get_region()
+    inst["PublicIpAddress"] = ip
+    inst["PublicDnsName"] = (f"ec2-{ip.replace('.', '-')}." + (
+        "compute-1.amazonaws.com" if region == "us-east-1" else f"{region}.compute.amazonaws.com")) if ip else ""
+
+
+def _instance_elastic_ip(instance_id):
+    return next((a for a in _addresses.values() if a.get("InstanceId") == instance_id), None)
+
+
+def _release_instance_addresses(inst):
+    """Termination releases the addresses, DNS names, subnet, VPC and any Elastic IP association."""
+    addr = _instance_elastic_ip(inst["InstanceId"])
+    if addr:
+        addr.update({"AssociationId": None, "InstanceId": None, "NetworkInterfaceId": None, "PrivateIpAddress": None})
+    _set_public_ip(inst, None)
+    inst.update({"PrivateIpAddress": None, "PrivateDnsName": "", "SubnetId": None, "VpcId": None})
+
+
+_INSTANCE_SCALAR_FILTERS = {
+    "instance-id": lambda i: i["InstanceId"],
+    "private-ip-address": lambda i: i.get("PrivateIpAddress"),
+    "ip-address": lambda i: i.get("PublicIpAddress"),
+    "private-dns-name": lambda i: i.get("PrivateDnsName"),
+    "dns-name": lambda i: i.get("PublicDnsName"),
+    "vpc-id": lambda i: i.get("VpcId"),
+    "subnet-id": lambda i: i.get("SubnetId"),
+    "availability-zone": lambda i: (i.get("Placement") or {}).get("AvailabilityZone"),
+    "key-name": lambda i: i.get("KeyName"),
+    "architecture": lambda i: i.get("Architecture"),
+    "instance-state-code": lambda i: str(i["State"]["Code"]),
+}
 
 
 def _parse_legacy_ip_permission(params):

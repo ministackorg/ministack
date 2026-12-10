@@ -339,10 +339,9 @@ def _action_target_groups(action):
 
 
 def _sync_target_group_load_balancers(lb_arn):
-    """List lb_arn on exactly the target groups one of its rules forwards to.
-
-    Each listener's default rule carries its default actions, so the rules cover every forward.
-    """
+    """List lb_arn on exactly the target groups one of its rules, default rules included, forwards to."""
+    if not lb_arn:
+        return
     forwarded = set()
     for rule in _rules.values():
         if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn:
@@ -1189,6 +1188,15 @@ def _delete_lb(params):
         ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
+    # Deleting a load balancer also deletes its listeners, and with them their rules.
+    for l_arn in [k for k, v in list(_listeners.items()) if v.get("LoadBalancerArn") == arn]:
+        _listeners.pop(l_arn, None)
+        _listener_attrs.pop(l_arn, None)
+        _tags.pop(l_arn, None)
+        for r_arn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == l_arn]:
+            _rules.pop(r_arn, None)
+            _tags.pop(r_arn, None)
+    _sync_target_group_load_balancers(arn)
     return _empty("DeleteLoadBalancer")
 
 
@@ -2732,7 +2740,7 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
     if target_type in ("instance", "ip"):
         target = random.choice(registered)
         if target_type == "ip":
-            target = _network_load_balancer_target(target, tg) or target
+            target, tg = _network_load_balancer_target(target, tg) or (target, tg)
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
@@ -2741,11 +2749,7 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
 
 
 def _network_load_balancer_target(target, tg):
-    """The target behind a network load balancer when an ip target is one of its addresses, else None.
-
-    The request goes through that load balancer's listener on the target's port to a target of the
-    listener's target group (us-east-2 capture).
-    """
+    """(target, target group) behind a Network Load Balancer whose address the ip target is, else None."""
     from ministack.services import ec2
 
     lb = ec2.network_load_balancer_at(target["Id"])
@@ -2753,13 +2757,23 @@ def _network_load_balancer_target(target, tg):
         return None
     port = target.get("Port") or tg["Port"]
     for listener in _listeners.values():
-        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] == lb and listener.get("Port") == port:
-            behind_arn = _forward_target_group(listener["DefaultActions"][0])
-            behind = _targets.get(behind_arn)
-            if not behind:
-                return None
-            chosen = random.choice(behind)
-            return {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] != lb or listener.get("Port") != port:
+            continue
+        # The data plane reads the listener's default rule, which ModifyListener keeps in step.
+        rule = next((r for r in _rules.values() if r.get("ListenerArn") == listener["ListenerArn"]
+                     and r.get("IsDefault")), None)
+        actions = (rule or {}).get("Actions") or listener.get("DefaultActions") or []
+        forward = next((a for a in actions if (a.get("Type") or "").lower() == "forward"), None)
+        behind_arn = _forward_target_group(forward) if forward else ""
+        behind = _targets.get(behind_arn)
+        if not behind:
+            return None
+        chosen = random.choice(behind)
+        hop = {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+        # A TLS listener ends the client's TLS; its target group's protocol then sets the hop.
+        if (listener.get("Protocol") or "").upper() == "TLS":
+            return hop, dict(tg, Protocol="HTTPS" if (_tgs[behind_arn].get("Protocol") or "").upper() == "TLS" else "HTTP")
+        return hop, tg
     return None
 
 

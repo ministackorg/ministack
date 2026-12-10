@@ -1329,11 +1329,13 @@ def held_image_digest(image):
 def held_image_archive(image, architecture):
     """A ``docker load`` archive of an image this MiniStack holds, for ``architecture`` (amd64, arm64, ...).
 
-    Returns ``(archive bytes, config digest)``, or None when the image is not held here or cannot be
-    assembled (missing blobs, or a layer compression Docker's loaders may not take)."""
+    Returns ``(archive, config digest)``, the archive an open temporary file at offset 0 that the caller closes
+    (which deletes it), or None when the image is not held here or cannot be assembled (missing blobs, or a layer
+    compression Docker's loaders may not take). Layers are inflated in chunks, so memory stays bounded."""
     import gzip
     import io
     import tarfile
+    import tempfile
 
     held = _held_image(image)
     if held is None:
@@ -1360,29 +1362,43 @@ def held_image_archive(image, architecture):
         config = blobs[config_digest]
         layers = []
         for layer in manifest.get("layers", []):
-            data = blobs[layer["digest"]]
             if "zstd" in layer.get("mediaType", ""):
                 return None
-            layers.append(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
-    except (KeyError, TypeError, ValueError, OSError):
+            layers.append(blobs[layer["digest"]])
+    except (KeyError, TypeError, ValueError):
         return None
-
-    def add(tar, name, data):
-        info = tarfile.TarInfo(name)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
 
     tag = None if "@" in image.rsplit("/", 1)[-1] else image if ":" in image.rsplit("/", 1)[-1] else f"{image}:latest"
     config_name = f"{config_digest.split(':', 1)[1]}.json"
-    layer_names = [f"{hashlib.sha256(data).hexdigest()}/layer.tar" for data in layers]
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w") as tar:
-        add(tar, config_name, config)
-        for name, data in zip(layer_names, layers):
-            add(tar, name, data)
-        add(tar, "manifest.json", json.dumps([{"Config": config_name, "RepoTags": [tag] if tag else [],
-                                                "Layers": layer_names}]).encode())
-    return out.getvalue(), config_digest
+    archive = tempfile.TemporaryFile()
+    try:
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            def add(name, fileobj, size):
+                info = tarfile.TarInfo(name)
+                info.size = size
+                tar.addfile(info, fileobj)
+
+            add(config_name, io.BytesIO(config), len(config))
+            layer_names = []
+            for data in layers:
+                with tempfile.TemporaryFile() as inflated:
+                    source = gzip.GzipFile(fileobj=io.BytesIO(data)) if data[:2] == b"\x1f\x8b" else io.BytesIO(data)
+                    hasher = hashlib.sha256()
+                    while chunk := source.read(1 << 20):
+                        hasher.update(chunk)
+                        inflated.write(chunk)
+                    size = inflated.tell()
+                    inflated.seek(0)
+                    layer_names.append(f"{hasher.hexdigest()}/layer.tar")
+                    add(layer_names[-1], inflated, size)
+            manifest_json = json.dumps([{"Config": config_name, "RepoTags": [tag] if tag else [],
+                                         "Layers": layer_names}]).encode()
+            add("manifest.json", io.BytesIO(manifest_json), len(manifest_json))
+        archive.seek(0)
+        return archive, config_digest
+    except (OSError, EOFError):
+        archive.close()
+        return None
 
 
 _DOCKER_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
@@ -1420,7 +1436,8 @@ def load_held_image(docker_client, image, architecture=None):
     if built is None:
         return None
     archive, config_digest = built
-    loaded = _transfer_client(docker_client).images.load(archive)
+    with archive:
+        loaded = _transfer_client(docker_client).images.load(archive)
     if "@" not in image.rsplit("/", 1)[-1]:
         return image
     # An untagged load is named by its ID: the config digest on the classic store, the manifest digest on containerd's.

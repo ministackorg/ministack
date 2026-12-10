@@ -2466,3 +2466,219 @@ def test_ses_v1_delete_configuration_set_drops_destinations(ses):
                                          ConfigurationSetAttributeNames=["eventDestinations", "deliveryOptions"])
     assert "EventDestinations" not in out and "DeliveryOptions" not in out
     ses.delete_configuration_set(ConfigurationSetName=name)
+
+
+def _ses_sends(auth_enabled, allowed, call):
+    """Under AUTH a refused send answers 403; an allowed one (and every send without AUTH) gets a MessageId."""
+    if allowed or not auth_enabled:
+        assert call()["MessageId"]
+        return None
+    with pytest.raises(ClientError) as exc:
+        call()
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    return exc.value.response["Error"]
+
+
+@pytest.mark.auth_contract
+def test_ses_v2_send_condition_keys_contract(auth_enabled, iam_user, sesv2):
+    """ses:FromAddress (address only, case kept), ses:FromDisplayName, ses:Recipients (To, Cc, Bcc),
+    ses:FeedbackAddress and ses:ApiVersion, as captured on AWS; a Raw send is ses:SendRawEmail."""
+    domain = f"keys-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    sender, other, bounce, sim = f"noreply@{domain}", f"other@{domain}", f"bounce@{domain}", "ok@simulator.example"
+    sesv2.create_email_identity(EmailIdentity=domain)
+
+    def client(condition, deny=None, actions="ses:SendEmail"):
+        statements = [{"Effect": "Allow", "Action": actions, "Resource": "*", "Condition": condition}]
+        if deny:
+            statements = [{"Effect": "Allow", "Action": actions, "Resource": "*"},
+                          {"Effect": "Deny", "Action": actions, "Resource": "*", "Condition": deny}]
+        return iam_user(policy={"Version": "2012-10-17", "Statement": statements}).client("sesv2")
+
+    def send(c, frm=sender, to=(sim,), cc=(), raw=False, **extra):
+        dest = {"ToAddresses": list(to), **({"CcAddresses": list(cc)} if cc else {})}
+        content = ({"Raw": {"Data": f"From: {frm}\r\nTo: {sim}\r\nSubject: t\r\n\r\nb\r\n".encode()}} if raw
+                   else {"Simple": {"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}}})
+        return lambda: c.send_email(FromEmailAddress=frm, Destination=dest, Content=content, **extra)
+
+    try:
+        c = client({"StringEquals": {"ses:FromAddress": sender}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, True, send(c, frm=f"Sender <{sender}>"))
+        _ses_sends(auth_enabled, False, send(c, frm=sender.replace("noreply", "NoReply")))
+        error = _ses_sends(auth_enabled, False, send(c, frm=other))
+        if error:
+            assert error["Message"].endswith(f"to perform 'ses:SendEmail' on resource "
+                                             f"'arn:aws:ses:us-east-1:000000000000:identity/{other}'")
+        c = client(None, deny={"StringNotEquals": {"ses:FromAddress": sender}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, False, send(c, frm=other))
+        c = client({"ForAllValues:StringLike": {"ses:Recipients": "*@simulator.example"}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, False, send(c, to=(sim, other)))
+        _ses_sends(auth_enabled, False, send(c, cc=(other,)))
+        c = client({"StringEquals": {"ses:FromDisplayName": "Sender"}})
+        _ses_sends(auth_enabled, True, send(c, frm=f'"Sender" <{sender}>'))
+        _ses_sends(auth_enabled, False, send(c))
+        _ses_sends(auth_enabled, False, send(c, frm=f"Other <{sender}>"))
+        c = client({"StringEquals": {"ses:FeedbackAddress": bounce}})
+        _ses_sends(auth_enabled, True, send(c, FeedbackForwardingEmailAddress=bounce))
+        _ses_sends(auth_enabled, False, send(c))
+        c = client({"StringEquals": {"ses:ApiVersion": "2"}})
+        _ses_sends(auth_enabled, True, send(c))
+        c = client({"StringEquals": {"ses:FromAddress": sender}})
+        error = _ses_sends(auth_enabled, False, send(c, raw=True))
+        if error:
+            assert "'ses:SendRawEmail'" in error["Message"]
+        c = client({"StringEquals": {"ses:FromAddress": sender}}, actions="ses:SendRawEmail")
+        _ses_sends(auth_enabled, True, send(c, raw=True))
+    finally:
+        sesv2.delete_email_identity(EmailIdentity=domain)
+
+
+@pytest.mark.auth_contract
+def test_ses_v1_send_email_api_version_contract(auth_enabled, iam_user, ses):
+    """v1 SendEmail carries ses:ApiVersion "1" and is authorized on the Source address's identity; its denial is
+    AccessDenied naming both ARNs in quotes (AWS capture)."""
+    sender = f"noreply@v1-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    ses.verify_email_identity(EmailAddress=sender)
+
+    def client(version):
+        return iam_user(policy={"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Action": "ses:SendEmail", "Resource": "*",
+            "Condition": {"StringEquals": {"ses:ApiVersion": version, "ses:FromAddress": sender}}}]})
+
+    def send(c):
+        return lambda: c.client("ses").send_email(Source=sender, Destination={"ToAddresses": ["to@example.com"]},
+                                                  Message={"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}})
+    try:
+        _ses_sends(auth_enabled, True, send(client("1")))
+        denied = client("2")
+        error = _ses_sends(auth_enabled, False, send(denied))
+        if error:
+            assert error["Code"] == "AccessDenied"
+            assert error["Message"] == (f"User '{denied.arn}' is not authorized to perform 'ses:SendEmail' on resource "
+                                        f"'arn:aws:ses:us-east-1:000000000000:identity/{sender}'")
+    finally:
+        ses.delete_identity(Identity=sender)
+
+
+def test_ses_v2_email_identity_policies(sesv2):
+    """Create/Get/Update/DeleteEmailIdentityPolicy, with the answers captured on AWS."""
+    domain = f"pol-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    arn = f"arn:aws:ses:us-east-1:000000000000:identity/{domain}"
+    policy = {"Version": "2012-10-17", "Statement": [{
+        "Sid": "One", "Effect": "Allow", "Principal": {"Service": "cognito-idp.amazonaws.com"},
+        "Action": ["ses:SendEmail", "ses:SendRawEmail"], "Resource": arn}]}
+    sesv2.create_email_identity(EmailIdentity=domain)
+    try:
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {}
+        sesv2.create_email_identity_policy(EmailIdentity=domain, PolicyName="P1", Policy=json.dumps(policy, indent=2))
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P1",
+                            Policy=json.dumps(policy)) == ("AlreadyExistsException", "Policy <P1> already exists")
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {
+            "P1": json.dumps(policy, separators=(",", ":"))}
+        updated = {**policy, "Statement": [{**policy["Statement"][0], "Sid": "Two"}]}
+        sesv2.update_email_identity_policy(EmailIdentity=domain, PolicyName="P1", Policy=json.dumps(updated))
+        assert _sesv2_error(sesv2.update_email_identity_policy, EmailIdentity=domain, PolicyName="Missing",
+                            Policy=json.dumps(policy)) == ("NotFoundException", "Policy <Missing> does not exist")
+        assert sesv2.get_email_identity(EmailIdentity=domain)["Policies"] == {
+            "P1": json.dumps(updated, separators=(",", ":"))}
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P2",
+                            Policy="not json") == ("BadRequestException", "Unable to parse policy.")
+        other = {**policy, "Statement": [{**policy["Statement"][0],
+                                          "Resource": "arn:aws:ses:us-east-1:000000000000:identity/other.example.com"}]}
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P2",
+                            Policy=json.dumps(other)) == ("BadRequestException", (
+                                f"Expected the resource to be '{arn}' but was "
+                                "'arn:aws:ses:us-east-1:000000000000:identity/other.example.com'."))
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="a b",
+                            Policy=json.dumps(policy))[1].startswith("PolicyName is invalid.")
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=f"none-{domain}", PolicyName="P1",
+                            Policy=json.dumps(policy)) == (
+                                "NotFoundException", f"Email identity <none-{domain}> does not exist.")
+        sesv2.delete_email_identity_policy(EmailIdentity=domain, PolicyName="P1")
+        assert _sesv2_error(sesv2.delete_email_identity_policy, EmailIdentity=domain, PolicyName="P1") == (
+            "NotFoundException", "Policy <P1> does not exist")
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {}
+    finally:
+        sesv2.delete_email_identity(EmailIdentity=domain)
+
+
+def test_ses_v2_send_email_refuses_a_missing_configuration_set_or_tenant(sesv2):
+    """A SendEmail naming a configuration set or tenant that does not exist is 404, the set checked first."""
+    sender = f"noreply@nf-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    args = {"FromEmailAddress": sender, "Destination": {"ToAddresses": ["to@example.com"]},
+            "Content": {"Simple": {"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}}}}
+    assert _sesv2_error(sesv2.send_email, ConfigurationSetName="nf-set-none", **args) == (
+        "NotFoundException", "Configuration set <nf-set-none> does not exist.")
+    assert _sesv2_error(sesv2.send_email, TenantName="nf-tenant-none", **args) == (
+        "NotFoundException", "Tenant nf-tenant-none for AwsAccountId 000000000000 not found.")
+    assert _sesv2_error(sesv2.send_email, ConfigurationSetName="nf-set-none", TenantName="nf-tenant-none",
+                        **args)[1] == "Configuration set <nf-set-none> does not exist."
+
+
+@pytest.mark.auth_contract
+def test_ses_v2_tenant_calls_are_authorized_on_the_tenant_contract(auth_enabled, iam_user, sesv2):
+    """A tenant call is authorized on the tenant's ARN (named bare in the denial, * when it does not exist); an
+    association also on the resource ARN; CreateTenant on tenant/<name>/* (AWS capture)."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    a, b, c = f"t-{uid}-a", f"t-{uid}-b", f"t-{uid}-c"
+    domain = f"tn-{uid}.example.com"
+    identity = f"arn:aws:ses:us-east-1:000000000000:identity/{domain}"
+    sesv2.create_email_identity(EmailIdentity=domain)
+    arn_a = sesv2.create_tenant(TenantName=a)["TenantArn"]
+    sesv2.create_tenant(TenantName=b)
+
+    def user(*statements):
+        return iam_user(policy={"Version": "2012-10-17", "Statement": list(statements)})
+
+    def denied(u, call, action, resource):
+        if not auth_enabled:
+            return
+        with pytest.raises(ClientError) as exc:
+            call()
+        assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+        assert exc.value.response["Error"]["Message"] == (
+            f"User: {u.arn} is not authorized to perform: ses:{action} on resource: {resource} "
+            f"because no identity-based policy allows the ses:{action} action")
+    try:
+        for resource in (arn_a, f"arn:aws:ses:us-east-1:000000000000:tenant/{a}/*"):
+            reader = user({"Effect": "Allow", "Action": ["ses:GetTenant", "ses:ListTenantResources"],
+                           "Resource": resource})
+            s = reader.client("sesv2")
+            s.get_tenant(TenantName=a)
+            s.list_tenant_resources(TenantName=a)
+            denied(reader, lambda: s.get_tenant(TenantName=b), "GetTenant", b)
+            denied(reader, lambda: s.list_tenant_resources(TenantName=b), "ListTenantResources", b)
+        half = user({"Effect": "Allow", "Action": "ses:CreateTenantResourceAssociation", "Resource": arn_a})
+        denied(half, lambda: half.client("sesv2").create_tenant_resource_association(TenantName=a, ResourceArn=identity),
+               "CreateTenantResourceAssociation", identity)
+        manager = user({"Effect": "Allow", "Action": ["ses:CreateTenantResourceAssociation",
+                                                      "ses:DeleteTenantResourceAssociation"],
+                        "Resource": [arn_a, identity]},
+                       {"Effect": "Allow", "Action": "ses:ListResourceTenants", "Resource": identity},
+                       {"Effect": "Allow", "Action": ["ses:CreateTenant", "ses:DeleteTenant"],
+                        "Resource": f"arn:aws:ses:us-east-1:000000000000:tenant/{c}*"})
+        m = manager.client("sesv2")
+        m.create_tenant_resource_association(TenantName=a, ResourceArn=identity)
+        assert [t["TenantName"] for t in m.list_resource_tenants(ResourceArn=identity)["ResourceTenants"]] == [a]
+        m.delete_tenant_resource_association(TenantName=a, ResourceArn=identity)
+        denied(manager, lambda: m.create_tenant_resource_association(TenantName=b, ResourceArn=identity),
+               "CreateTenantResourceAssociation", b)
+        m.create_tenant(TenantName=c)
+        m.delete_tenant(TenantName=c)
+        denied(manager, lambda: m.delete_tenant(TenantName=b), "DeleteTenant", b)
+        nobody = user({"Effect": "Allow", "Action": "sts:GetCallerIdentity", "Resource": "*"})
+        n = nobody.client("sesv2")
+        denied(nobody, lambda: n.get_tenant(TenantName=f"{a}-none"), "GetTenant", "*")
+        denied(nobody, lambda: n.create_tenant(TenantName=c), "CreateTenant",
+               f"arn:aws:ses:us-east-1:000000000000:tenant/{c}/*")
+        denied(nobody, lambda: n.list_resource_tenants(ResourceArn=identity), "ListResourceTenants", identity)
+        denied(nobody, lambda: n.list_tenants(), "ListTenants", "*")
+    finally:
+        for name in (a, b, c):
+            try:
+                sesv2.delete_tenant(TenantName=name)
+            except ClientError:
+                pass
+        sesv2.delete_email_identity(EmailIdentity=domain)

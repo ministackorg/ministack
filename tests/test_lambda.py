@@ -17218,3 +17218,54 @@ def test_invoke_event_retry_reuses_request_id(lam, logs):
         assert seen_attempts == [expected_id, expected_id]
     finally:
         lam.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize("memory", [128, 1024, 10240])
+@pytest.mark.parametrize("package_type", ["Zip", "Image"])
+def test_lambda_container_memory_is_the_function_memory_size(monkeypatch, memory, package_type):
+    """The container gets the function's MemorySize as its memory and no swap on top (#2890)."""
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    captured = _spawn_capture_run_kwargs(monkeypatch, endpoint="http://localhost:4566", config_overrides={
+        "MemorySize": memory, "PackageType": package_type, "ImageUri": "public.ecr.aws/lambda/python:3.12"})
+    assert captured["mem_limit"] == captured["memswap_limit"] == f"{memory}m"
+
+
+def test_lambda_memory_size_is_validated_as_on_aws(lam):
+    """MemorySize below 128 or above 32768 fails the model constraint; 10241..32768 the 10240 quota; a string is a
+    SerializationException (#2890, AWS capture)."""
+    raw = boto3.client("lambda", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id="test",
+                       aws_secret_access_key="test", config=Config(parameter_validation=False))
+    name = f"mem-{_uuid_mod.uuid4().hex[:8]}"
+    zip_bytes = _make_zip("def handler(e, c):\n    return 1\n")
+
+    def create(memory):
+        return raw.create_function(FunctionName=name, Runtime="python3.12", Handler="index.handler",
+                                   Role="arn:aws:iam::000000000000:role/r", Code={"ZipFile": zip_bytes},
+                                   MemorySize=memory)
+
+    def refusal(call):
+        with pytest.raises(ClientError) as exc:
+            call()
+        return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+    low = "1 validation error detected: Value '{}' at 'memorySize' failed to satisfy constraint: " \
+          "Member must have value greater than or equal to 128"
+    quota = "'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to 10240"
+    for memory in (-1, 0, 64, 127):
+        assert refusal(lambda: create(memory)) == ("ValidationException", low.format(memory))
+    for memory in (10241, 32768):
+        assert refusal(lambda: create(memory)) == ("ValidationException", quota)
+    assert refusal(lambda: create(32769)) == ("ValidationException", (
+        "1 validation error detected: Value '32769' at 'memorySize' failed to satisfy constraint: "
+        "Member must have value less than or equal to 32768"))
+    assert refusal(lambda: create("abc")) == ("SerializationException", "STRING_VALUE can not be converted to an Integer")
+    try:
+        assert create(129)["MemorySize"] == 129
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=64)) == (
+            "ValidationException", low.format(64))
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=10241)) == (
+            "ValidationException", quota)
+        assert raw.get_function_configuration(FunctionName=name)["MemorySize"] == 129
+        assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
+    finally:
+        raw.delete_function(FunctionName=name)

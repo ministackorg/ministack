@@ -9131,6 +9131,30 @@ def test_sfn_execution_emits_status_change_events(sfn, eb, sqs):
         sqs.delete_queue(QueueUrl=q_url)
 
 
+def test_sfn_timed_out_execution_emits_status_event(sfn, eb, sqs):
+    """TIMED_OUT reports REDRIVABLE with error States.Timeout, per the documented payload."""
+    sm_arn = sfn.create_state_machine(
+        name=f"qa-evt-timeout-{_uuid_mod.uuid4().hex[:8]}",
+        definition=json.dumps({"TimeoutSeconds": 1, "StartAt": "W",
+                               "States": {"W": {"Type": "Wait", "Seconds": 30, "End": True}}}),
+        roleArn="arn:aws:iam::000000000000:role/R",
+    )["stateMachineArn"]
+    q_url, rule = _status_event_rule(eb, sqs, "timeout", [sm_arn])
+    try:
+        sfn.start_execution(stateMachineArn=sm_arn, input="{}")
+        details = [json.loads(m["Body"])["detail"] for m in _drain_queue(sqs, q_url, want=2)]
+        done = next(d for d in details if d["status"] == "TIMED_OUT")
+        assert done["redriveStatus"] == "REDRIVABLE"
+        assert done["redriveStatusReason"] == "Execution is TIMED_OUT and is redrivable"
+        assert done["error"] == "States.Timeout" and done["cause"] is None
+        assert isinstance(done["stopDate"], int)
+    finally:
+        sfn.delete_state_machine(stateMachineArn=sm_arn)
+        eb.remove_targets(Rule=rule, Ids=["t1"])
+        eb.delete_rule(Name=rule)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
 def test_sfn_failed_and_aborted_executions_emit_status_events(sfn, eb, sqs):
     """FAILED carries error/cause and reports REDRIVABLE; a StopExecution
     lands ABORTED with error/cause null, per the documented payloads."""

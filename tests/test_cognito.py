@@ -15684,3 +15684,108 @@ def test_cognito_token_responses_carry_empty_challenge_parameters(cognito_idp):
     for resp in (responded, initiated, admin, refreshed):
         assert resp["ChallengeParameters"] == {} and resp["AuthenticationResult"]["AccessToken"]
     assert "ChallengeParameters" not in cognito_idp.get_tokens_from_refresh_token(ClientId=cid, RefreshToken=refresh)
+
+
+def _code_from(headers):
+    return urllib.parse.parse_qs(urllib.parse.urlparse(headers.get("location", "")).query).get("code", [None])[0]
+
+
+def _authorize_with(client_id, cookie, **extra):
+    query = urllib.parse.urlencode({**_hosted_oauth(client_id), **extra})
+    req = urllib.request.Request(f"{ENDPOINT}/oauth2/authorize?{query}", headers={"Cookie": cookie} if cookie else {})
+    try:
+        resp = urllib.request.build_opener(_NoRedirectHandler).open(req, timeout=10)
+        return resp.status, _lower_headers(resp.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, _lower_headers(e.headers)
+
+
+def test_cognito_hosted_ui_session_cookie_skips_the_form(cognito_idp):
+    """A managed-login sign-in sets the `cognito` cookie (Max-Age 3600); with it /oauth2/authorize answers a code for
+    any client of the pool and any prompt, never for another pool, and /logout clears it (AWS capture)."""
+    pid, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    cid = client["ClientId"]
+    other = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="other", AllowedOAuthFlows=["code"], AllowedOAuthScopes=["openid"],
+        AllowedOAuthFlowsUserPoolClient=True, CallbackURLs=["http://localhost:3000/callback"],
+        SupportedIdentityProviders=["COGNITO"])["UserPoolClient"]["ClientId"]
+    pid2, client2 = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    try:
+        assert _authorize_with(cid, "")[0] == 200
+        status, headers, _ = _hosted_sign_in(cid)
+        assert status == 302 and _code_from(headers)
+        set_cookie = headers["set-cookie"]
+        assert set_cookie.startswith("cognito=") and "; Version=1; Domain=localhost; Max-Age=3600; Expires=" in set_cookie
+        assert set_cookie.endswith("; Path=/; Secure; HttpOnly; SameSite=Lax")
+        cookie = set_cookie.split(";", 1)[0]
+        for client_id, extra in ((cid, {}), (cid, {"prompt": "login"}), (cid, {"prompt": "none"}), (other, {})):
+            status, headers = _authorize_with(client_id, cookie, **extra)
+            assert status == 302 and _code_from(headers), (client_id, extra)
+            assert "set-cookie" not in headers
+        assert _authorize_with(client2["ClientId"], cookie)[0] == 200
+        req = urllib.request.Request(f"{ENDPOINT}/logout?" + urllib.parse.urlencode(
+            {"client_id": cid, "logout_uri": "http://localhost:3000/logout"}), headers={"Cookie": cookie})
+        try:
+            resp = urllib.request.build_opener(_NoRedirectHandler).open(req, timeout=10)
+            status, headers = resp.status, _lower_headers(resp.headers)
+        except urllib.error.HTTPError as e:
+            status, headers = e.code, _lower_headers(e.headers)
+        assert status == 302 and headers["set-cookie"] == (
+            'cognito=""; Domain=localhost; Expires=Thu, 01-Jan-1970 00:00:10 GMT; Path=/; Secure; HttpOnly; SameSite=Lax')
+        assert _authorize_with(cid, cookie)[0] == 200
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+        cognito_idp.delete_user_pool(UserPoolId=pid2)
+
+
+def test_cognito_session_code_carries_the_new_request(cognito_idp):
+    """A code from a session carries the new request's PKCE challenge, as a sign-in's code does."""
+    import base64
+    import hashlib
+
+    pid, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    cid = client["ClientId"]
+    try:
+        _status, headers, _ = _hosted_sign_in(cid)
+        cookie = headers["set-cookie"].split(";", 1)[0]
+        verifier = "v" * 50
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        _status, headers = _authorize_with(cid, cookie, code_challenge=challenge, code_challenge_method="S256")
+        status, _, body = _post_form(f"{ENDPOINT}/oauth2/token", {
+            "grant_type": "authorization_code", "client_id": cid, "code": _code_from(headers),
+            "redirect_uri": "http://localhost:3000/callback", "code_verifier": verifier})
+        assert status == 200 and "access_token" in json.loads(body)
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def test_cognito_refresh_grant_gives_the_pretoken_trigger_the_user(cognito_idp, lam):
+    """On /oauth2/token refresh the V2 trigger gets the user's attributes and groups, as at sign-in (AWS capture),
+    so a claim it derives from an attribute survives the refresh in both tokens."""
+    arn = _pretoken_lambda(lam, f"ministack-pretoken-refresh-attrs-{_uuid_mod.uuid4().hex[:6]}", (
+        "def handler(event, ctx):\n"
+        "    team = event['request'].get('userAttributes', {}).get('name', '')\n"
+        "    groups = event['request'].get('groupConfiguration', {}).get('groupsToOverride', [])\n"
+        "    add = {'claimsToAddOrOverride': {'team': team, 'seen_groups': ','.join(groups)}}\n"
+        "    event['response'] = {'claimsAndScopeOverrideDetails': {\n"
+        "        'accessTokenGeneration': add, 'idTokenGeneration': add}}\n"
+        "    return event\n"))
+    pid, client = _setup_pool_with_user(cognito_idp, generate_secret=False, lambda_config=_pretoken_lambda_config(arn))
+    cid = client["ClientId"]
+    cognito_idp.create_group(UserPoolId=pid, GroupName="admins")
+    cognito_idp.admin_add_user_to_group(UserPoolId=pid, Username="testuser", GroupName="admins")
+    try:
+        _status, headers, _ = _hosted_sign_in(cid)
+        status, _, body = _post_form(f"{ENDPOINT}/oauth2/token", {
+            "grant_type": "authorization_code", "client_id": cid, "code": _code_from(headers),
+            "redirect_uri": "http://localhost:3000/callback"})
+        tokens = json.loads(body)
+        status, _, body = _post_form(f"{ENDPOINT}/oauth2/token", {
+            "grant_type": "refresh_token", "client_id": cid, "refresh_token": tokens["refresh_token"]})
+        refreshed = json.loads(body)
+        for token in (tokens["access_token"], refreshed["access_token"], refreshed["id_token"]):
+            claims = _decode_jwt_claims(token)
+            assert (claims["team"], claims["seen_groups"], claims["cognito:groups"]) == ("Test User", "admins", ["admins"])
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+        lam.delete_function(FunctionName=arn.rsplit(":", 1)[-1])

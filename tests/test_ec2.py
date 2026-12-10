@@ -1284,6 +1284,47 @@ def test_ec2_describe_instances_tag_filter_excludes_untagged(ec2):
     ec2.terminate_instances(InstanceIds=[untagged_id, tagged_id])
 
 
+def test_ec2_describe_instances_private_ip_filter_and_terminate_release(ec2):
+    """Filters by address, and the addresses through stop, start, an Elastic IP and termination (AWS capture)."""
+    inst = ec2.run_instances(ImageId="ami-ipfilter", MinCount=1, MaxCount=1)["Instances"][0]
+    iid, ip = inst["InstanceId"], inst["PrivateIpAddress"]
+
+    def found(name, value):
+        resp = ec2.describe_instances(Filters=[{"Name": name, "Values": [value]}])
+        return [i["InstanceId"] for r in resp["Reservations"] for i in r["Instances"]]
+
+    assert found("private-ip-address", "192.0.2.1") == []
+    assert found("private-ip-address", ip) == [iid]
+    assert found("ip-address", inst["PublicIpAddress"]) == [iid]
+    assert found("network-interface.addresses.private-ip-address", ip) == [iid]
+    assert iid in found("instance-id", iid)
+    pub = inst["PublicIpAddress"]
+    assert inst["PublicDnsName"] == f"ec2-{pub.replace('.', '-')}.compute-1.amazonaws.com"
+
+    def view():
+        return ec2.describe_instances(InstanceIds=[iid])["Reservations"][0]["Instances"][0]
+
+    ec2.stop_instances(InstanceIds=[iid])
+    stopped = view()
+    assert "PublicIpAddress" not in stopped and stopped["PublicDnsName"] == ""
+    assert stopped["PrivateIpAddress"] == ip and found("ip-address", pub) == []
+    ec2.start_instances(InstanceIds=[iid])
+    assert view()["PublicIpAddress"] and view()["PublicDnsName"].startswith("ec2-")
+    eip = ec2.allocate_address(Domain="vpc")
+    ec2.associate_address(InstanceId=iid, AllocationId=eip["AllocationId"])
+    ec2.stop_instances(InstanceIds=[iid])
+    assert view()["PublicIpAddress"] == eip["PublicIp"]
+    ec2.terminate_instances(InstanceIds=[iid])
+    gone = view()
+    assert gone["State"]["Name"] == "terminated"
+    for field in ("PrivateIpAddress", "PublicIpAddress", "SubnetId", "VpcId"):
+        assert field not in gone
+    assert gone["PrivateDnsName"] == gone["PublicDnsName"] == ""
+    assert found("private-ip-address", ip) == []
+    assert "InstanceId" not in ec2.describe_addresses(AllocationIds=[eip["AllocationId"]])["Addresses"][0]
+    ec2.release_address(AllocationId=eip["AllocationId"])
+
+
 def test_ec2_describe_instances_tag_filter_wildcard(ec2):
     suffix = _uuid_mod.uuid4().hex[:8]
     tagged = ec2.run_instances(

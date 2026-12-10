@@ -2630,6 +2630,14 @@ def test_sns_subscription_owner_in_another_account_needs_only_its_identity_polic
         assert _auth_call(nobody.unsubscribe, SubscriptionArn=sub) == refused
     assert _auth_call(sns.unsubscribe, SubscriptionArn=sub) == "OK"
     assert sns_a.list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"] == []
+    # Once it is gone, an identity Allow is enough to learn so (AWS capture).
+    assert _auth_call(sns.get_subscription_attributes, SubscriptionArn=sub) == "NotFound"
+    assert _auth_call(sns.set_subscription_attributes, SubscriptionArn=sub, AttributeName="RawMessageDelivery",
+                      AttributeValue="true") == "NotFound"
+    assert _auth_call(sns.unsubscribe, SubscriptionArn=sub) == "OK"
+    assert _auth_call(sns.get_subscription_attributes, SubscriptionArn=f"{topic}:{_uuid_mod.uuid4()}") == "NotFound"
+    assert _auth_call(nobody.get_subscription_attributes, SubscriptionArn=sub) == ("AuthorizationError" if auth_enabled
+                                                                                   else "NotFound")
 
 
 
