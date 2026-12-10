@@ -986,6 +986,11 @@ def codebuild():
 
 
 @pytest.fixture(scope="session")
+def codedeploy():
+    return make_client("codedeploy")
+
+
+@pytest.fixture(scope="session")
 def autoscaling():
     return make_client("autoscaling")
 

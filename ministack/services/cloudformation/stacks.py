@@ -33,6 +33,7 @@ from .provisioners import (
     _custom_named_replacement_error,
     _delete_resource,
     _import_resource,
+    _lambda_alias_codedeploy,
     _property_enum_errors,
     _property_recreation,
     _provision_resource,
@@ -976,7 +977,19 @@ async def _deploy_stack_async(stack_name: str, stack_id: str, template: dict,
                                properties=resolved_props)
                 elif not refused:
                     update_attempt = (old_pid, new_tagged, old_tagged, old_attrs)
+                alias_policy = ((res_def or {}).get("UpdatePolicy") or {}).get("CodeDeployLambdaAliasUpdate")
                 try:
+                    if (alias_policy and update_attempt and resource_type == "AWS::Lambda::Alias"
+                            and old_tagged.get("FunctionVersion") != new_tagged.get("FunctionVersion")):
+                        def _deployment_started(deployment_id):
+                            for _ in range(2):  # AWS records the start twice (capture)
+                                _add_event(stack_id, stack_name, logical_id, resource_type, "UPDATE_IN_PROGRESS",
+                                           f"CodeDeploy deployment started: {deployment_id}", old_pid,
+                                           properties=resolved_props)
+                        await _lambda_alias_codedeploy(
+                            _resolve_refs(copy.deepcopy(alias_policy), provisioned_resources, param_values,
+                                          conditions, mappings, stack_name, stack_id),
+                            old_tagged, new_tagged, stack_id, _deployment_started)
                     if _runs_on_worker_thread(resource_type):
                         (physical_id, attrs), name_seed = await run_reentrant(
                             _update_keeping_seed, resource_type, old_pid, old_tagged,
