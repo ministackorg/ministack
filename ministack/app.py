@@ -2751,6 +2751,14 @@ def _enforce_ses_v2(method: str, path: str, headers: dict, body: bytes, query_pa
         return _authenticate_only("sesv2", headers, query_params, request_id)
     if iam_action == "ses:SendEmail" and path.rstrip("/") == f"{_SES_V2_PREFIX}/outbound-emails":
         return _enforce_ses_v2_send(headers, body, query_params, request_id)
+    data = _safe_json(body)
+    tenant_checks = _get_module("ses_v2").tenant_iam_checks(iam_action, data if isinstance(data, dict) else {})
+    if tenant_checks:
+        for resource_arn, named in tenant_checks:
+            if denied := _enforce_data_plane("sesv2", iam_action, headers, query_params, request_id,
+                                             resource_arn=resource_arn, named_resource=named):
+                return denied
+        return None
     resource_arn = extract_resource_arn("ses", method, path, headers, body, query_params,
                                         extract_region(headers, query_params), get_account_id())
     return _enforce_data_plane("sesv2", iam_action, headers, query_params, request_id, resource_arn=resource_arn,
@@ -2770,8 +2778,15 @@ def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request
     data = _safe_json(body)
     data = data if isinstance(data, dict) else {}
     content = data.get("Content") if isinstance(data.get("Content"), dict) else {}
-    iam_action = "ses:SendTemplatedEmail" if content.get("Template") else "ses:SendEmail"
+    iam_action = ("ses:SendTemplatedEmail" if content.get("Template")
+                  else "ses:SendRawEmail" if content.get("Raw") else "ses:SendEmail")
     region = extract_region(headers, query_params)
+    destination = data.get("Destination") if isinstance(data.get("Destination"), dict) else {}
+    recipients = [a for field in ("ToAddresses", "CcAddresses", "BccAddresses")
+                  for a in (destination.get(field) if isinstance(destination.get(field), list) else [])
+                  if isinstance(a, str)]
+    service_context = _ses_send_context("2", data.get("FromEmailAddress"), recipients,
+                                        data.get("FeedbackForwardingEmailAddress"))
 
     def identity(value):
         address = parseaddr(value)[1] if isinstance(value, str) else ""
@@ -2779,10 +2794,7 @@ def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request
 
     checks = []
     if not ses._production_access_enabled():
-        destination = data.get("Destination") if isinstance(data.get("Destination"), dict) else {}
-        for field in ("ToAddresses", "CcAddresses", "BccAddresses"):
-            addresses = destination.get(field)
-            checks += [identity(a) for a in addresses if isinstance(a, str)] if isinstance(addresses, list) else []
+        checks += [identity(a) for a in recipients]
     sender_arn = data.get("FromEmailAddressIdentityArn")
     if isinstance(sender_arn, str) and sender_arn:
         checks.append(sender_arn)
@@ -2793,7 +2805,8 @@ def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request
         checks.append(identity(feedback))
     access_key = extract_access_key_id(headers, query_params)
     for resource_arn in checks or ["*"]:
-        denied = enforce(access_key, iam_action, "sesv2", region, resource_arn=resource_arn)
+        denied = enforce(access_key, iam_action, "sesv2", region, resource_arn=resource_arn,
+                         service_context=service_context)
         if isinstance(denied, AuthError):
             return _credential_failure("sesv2", iam_action, request_id, denied, headers)
         if denied:
@@ -2801,6 +2814,53 @@ def _enforce_ses_v2_send(headers: dict, body: bytes, query_params: dict, request
                        f"on resource '{resource_arn}'")
             return 403, {"Content-Type": "application/json", "x-amzn-errortype": "AccessDeniedException"}, \
                 json.dumps({"message": message}).encode()
+    return None
+
+
+def _ses_send_context(api_version, sender, recipients, feedback=None) -> dict:
+    """SES's send condition keys as captured on AWS: ses:FromAddress is the address without its display name (case
+    kept), ses:FromDisplayName the name, ses:Recipients every To, Cc and Bcc address, ses:ApiVersion "1" or "2"."""
+    from email.utils import parseaddr
+
+    context = {"ses:ApiVersion": api_version}
+    if isinstance(sender, str) and sender:
+        name, address = parseaddr(sender)
+        context["ses:FromAddress"] = address or sender
+        if name:
+            context["ses:FromDisplayName"] = name
+    addresses = [parseaddr(a)[1] or a for a in recipients]
+    if addresses:
+        context["ses:Recipients"] = addresses
+    if isinstance(feedback, str) and feedback:
+        context["ses:FeedbackAddress"] = parseaddr(feedback)[1] or feedback
+    return context
+
+
+def _enforce_ses_v1_send(headers: dict, query_params: dict, request_id: str):
+    """v1 SendEmail, as captured on AWS: ses:SendEmail on the Source address's identity, with the send keys and
+    ses:ApiVersion "1"; the denial is AccessDenied naming both ARNs in quotes."""
+    from email.utils import parseaddr
+
+    from ministack.core.iam_actions import _query_param, access_denied_response
+    from ministack.core.iam_evaluator import AuthError, enforce
+    from ministack.core.responses import get_account_id
+
+    source = _query_param(query_params, "Source")
+    region = extract_region(headers, query_params)
+    recipients = [value for key, value in sorted(query_params.items())
+                  if key.startswith("Destination.") and ".member." in key
+                  for value in (value if isinstance(value, list) else [value]) if isinstance(value, str)]
+    address = parseaddr(source)[1] or source
+    resource_arn = f"arn:aws:ses:{region}:{get_account_id()}:identity/{address}" if address else "*"
+    denied = enforce(extract_access_key_id(headers, query_params), "ses:SendEmail", "ses", region,
+                     resource_arn=resource_arn, service_context=_ses_send_context("1", source, recipients))
+    if isinstance(denied, AuthError):
+        return _credential_failure("ses", "ses:SendEmail", request_id, denied, headers)
+    if denied:
+        message = (f"User '{denied.principal_arn}' is not authorized to perform 'ses:SendEmail' "
+                   f"on resource '{resource_arn}'")
+        return access_denied_response("ses", "ses:SendEmail", denied.principal_arn, request_id, headers=headers,
+                                      message=message, explicit_deny=denied.decision == "Deny")
     return None
 
 
@@ -3294,6 +3354,10 @@ async def _dispatch_service_request(
             # as the /v2/email operation it performs, never as an action the target header names.
             v2_path = path if path.startswith(_SES_V2_PREFIX) else f"{_SES_V2_PREFIX}/{path.lstrip('/')}"
             if denied := _enforce_ses_v2(method, v2_path, headers, body, query_params, request_id):
+                return denied
+            iam_action = None
+        elif service == "ses" and iam_action == "ses:SendEmail":
+            if denied := _enforce_ses_v1_send(headers, routing_params, request_id):
                 return denied
             iam_action = None
         elif iam_action is None and (failure := _authenticate_only(service, headers, query_params, request_id)):

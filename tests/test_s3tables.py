@@ -565,6 +565,28 @@ def test_s3tables_iceberg_config_returns_s3_defaults():
         assert key in defaults
 
 
+def test_s3tables_iceberg_s3_endpoint_is_the_address_the_caller_used(s3tables):
+    """A host client that reached MiniStack at localhost:<published port> and a sibling container that used its
+    in-network name each get their own address back as s3.endpoint, in /v1/config and in LoadTable."""
+    bucket_arn = s3tables.create_table_bucket(name=f"tb-ep-{_uuid_mod.uuid4().hex[:6]}")["arn"]
+    ns, table = f"ns_{_uuid_mod.uuid4().hex[:6]}", f"t_{_uuid_mod.uuid4().hex[:6]}"
+    s3tables.create_namespace(tableBucketARN=bucket_arn, namespace=[ns])
+    s3tables.create_table(tableBucketARN=bucket_arn, namespace=ns, name=table, format="ICEBERG")
+    try:
+        scheme = _ENDPOINT.split("://", 1)[0]
+        for host in (urllib.parse.urlparse(_ENDPOINT).netloc, "ministack:4566"):
+            for path, pick in ((f"/iceberg/v1/config?warehouse={_arn_prefix(bucket_arn)}", lambda r: r["defaults"]),
+                               (f"/iceberg/v1/{_arn_prefix(bucket_arn)}/namespaces/{ns}/tables/{table}",
+                                lambda r: r["config"])):
+                req = urllib.request.Request(f"{_ENDPOINT}{path}", headers={"Host": host})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    assert pick(json.loads(resp.read()))["s3.endpoint"] == f"{scheme}://{host}"
+    finally:
+        s3tables.delete_table(tableBucketARN=bucket_arn, namespace=ns, name=table)
+        s3tables.delete_namespace(tableBucketARN=bucket_arn, namespace=ns)
+        s3tables.delete_table_bucket(tableBucketARN=bucket_arn)
+
+
 @pytest.mark.parametrize("query", ["", "?warehouse=arn:aws:s3tables:us-east-1:000000000000:bucket"])
 def test_s3tables_iceberg_config_needs_a_table_bucket_arn(query):
     status, body = _iceberg_call(f"/iceberg/v1/config{query}")

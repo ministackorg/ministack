@@ -821,7 +821,6 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
     (layers inflated, the platform picked from an index) instead of asking the real ECR."""
     import gzip
     import hashlib
-    import io
     import json as _json
     import tarfile
 
@@ -852,7 +851,7 @@ def test_ecr_held_image_archive_loads_as_its_repository_uri():
         assert ecr.held_image_archive(uri, "amd64") is None  # no amd64 image in the index
         archive, config_digest = ecr.held_image_archive(uri, "arm64")
         assert config_digest == digest(config)
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        with archive, tarfile.open(fileobj=archive) as tar:
             manifest = _json.loads(tar.extractfile("manifest.json").read())[0]
             assert manifest["RepoTags"] == [uri]
             assert tar.extractfile(manifest["Layers"][0]).read() == layer
@@ -1166,7 +1165,8 @@ def test_ptc_fill_takes_the_host_image_like_ec2(ptc_rules, rule, image, upstream
         assert (repo["imageTagMutability"], repo["imageScanningConfiguration"], repo["encryptionConfiguration"]) == (
             "MUTABLE", {"scanOnPush": False}, {"encryptionType": "AES256"})
         assert ecr_svc.held_image_digest(image) == digest
-        _archive, config_digest = ecr_svc.held_image_archive(image, "amd64")
+        archive, config_digest = ecr_svc.held_image_archive(image, "amd64")
+        archive.close()
         assert config_digest == "sha256:" + hashlib.sha256(daemon.config).hexdigest()
         assert ecr_svc.fill_pull_through(image, docker_client=daemon) is None
     finally:

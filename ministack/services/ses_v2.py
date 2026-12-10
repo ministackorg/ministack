@@ -37,6 +37,7 @@ from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import getaddresses
+from urllib.parse import unquote
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
@@ -80,6 +81,7 @@ _ses_tags = AccountRegionScopedDict()  # resource_arn -> [tags]
 _tenants = AccountRegionScopedDict()
 _tenant_resources = AccountRegionScopedDict()  # tenant name -> {ARN: timestamp}
 _dedicated_ip_pools = AccountRegionScopedDict()  # pool name -> {PoolName, ScalingMode}
+_identity_policies = AccountRegionScopedDict()  # identity -> {policy name: policy text}
 
 
 def get_state() -> dict:
@@ -89,6 +91,7 @@ def get_state() -> dict:
         "_ses_tags": _ses_tags,
         "_tenants": _tenants,
         "_tenant_resources": _tenant_resources,
+        "_identity_policies": _identity_policies,
         "_dedicated_ip_pools": _dedicated_ip_pools,
     })
 
@@ -103,6 +106,7 @@ def _restore_state(data: dict):
     _restore_tag_store(data.get("_ses_tags", {}))
     _restore_regional_store(_tenants, data.get("_tenants", {}))
     _restore_regional_store(_tenant_resources, data.get("_tenant_resources", {}))
+    _restore_regional_store(_identity_policies, data.get("_identity_policies", {}))
     _restore_regional_store(_dedicated_ip_pools, data.get("_dedicated_ip_pools", {}))
 
 
@@ -337,8 +341,54 @@ def _email_identity_view(identity, rec):
     out["Tags"] = list(rec.get("Tags", []) if tags is None else tags)
     if rec.get("ConfigurationSetName"):
         out["ConfigurationSetName"] = rec["ConfigurationSetName"]
+    if _identity_policies.get(identity):
+        out["Policies"] = dict(_identity_policies[identity])
     out["VerificationStatus"] = "SUCCESS"
     return out
+
+
+_POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _identity_policy_request(method, identity, name, data):
+    """Create/Get/Update/DeleteEmailIdentityPolicy, with the answers captured on AWS."""
+    if identity not in _identities and identity not in _v1_identities:
+        return _json_err("NotFoundException", f"Email identity <{identity}> does not exist.", 404)
+    policies = _identity_policies.get(identity) or {}
+    if name is None:
+        return json_response({"Policies": dict(policies)}) if method == "GET" else None
+    if not _POLICY_NAME_RE.match(name):
+        return _json_err("BadRequestException", "PolicyName is invalid. Policy names must only include "
+                                                "alpha-numeric characters, dashes, and underscores.")
+    if method == "DELETE":
+        if name not in policies:
+            return _json_err("NotFoundException", f"Policy <{name}> does not exist", 404)
+        policies.pop(name)
+        _identity_policies[identity] = policies
+        return json_response({})
+    if method not in ("POST", "PUT"):
+        return None
+    try:
+        document = json.loads(data.get("Policy") or "")
+    except (TypeError, ValueError):
+        document = None
+    if not isinstance(document, dict):
+        return _json_err("BadRequestException", "Unable to parse policy.")
+    expected = _resource_arn("identity", identity)
+    statements = document.get("Statement")
+    for statement in statements if isinstance(statements, list) else [statements]:
+        resources = statement.get("Resource") if isinstance(statement, dict) else None
+        for resource in resources if isinstance(resources, list) else [resources]:
+            if isinstance(resource, str) and resource != expected:
+                return _json_err("BadRequestException",
+                                 f"Expected the resource to be '{expected}' but was '{resource}'.")
+    if method == "POST" and name in policies:
+        return _json_err("AlreadyExistsException", f"Policy <{name}> already exists")
+    if method == "PUT" and name not in policies:
+        return _json_err("NotFoundException", f"Policy <{name}> does not exist", 404)
+    policies[name] = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
+    _identity_policies[identity] = policies
+    return json_response({})
 
 
 _TRANSFER_ENCODERS = {
@@ -467,6 +517,30 @@ def _local_ses_v2_resource_arn(arn):
 _TENANT_RESOURCE_TYPES = {
     "identity": "EMAIL_IDENTITY", "configuration-set": "CONFIGURATION_SET", "template": "EMAIL_TEMPLATE",
 }
+
+
+def tenant_iam_checks(iam_action, data):
+    """``(resource ARN, the name a denial gives it)`` pairs a tenant call is authorized on, in order (AWS capture): a
+    tenant by its ARN, named bare, or ``*`` when it does not exist; CreateTenant on ``tenant/<name>/*``; an association
+    also on the resource ARN. Empty for any other action."""
+    action = iam_action.split(":", 1)[-1]
+    name = data.get("TenantName") if isinstance(data.get("TenantName"), str) else ""
+    resource = data.get("ResourceArn") if isinstance(data.get("ResourceArn"), str) else ""
+
+    def tenant():
+        rec = _tenants.get(name) if name else None
+        return (rec["TenantArn"], name) if rec else ("*", "*")
+
+    if action == "CreateTenant":
+        arn = _resource_arn("tenant", f"{name}/*")
+        return [(arn, arn)]
+    if action in ("GetTenant", "DeleteTenant", "ListTenantResources"):
+        return [tenant()]
+    if action in ("CreateTenantResourceAssociation", "DeleteTenantResourceAssociation"):
+        return [tenant()] + ([(resource, resource)] if resource else [])
+    if action == "ListResourceTenants":
+        return [(resource, resource)] if resource else [("*", "*")]
+    return []
 
 
 def _missing_tenant(name):
@@ -961,6 +1035,14 @@ async def handle_request(method, path, headers, body, query_params):
 
     # POST /v2/email/outbound-emails  (SendEmail)
     if sub == "/outbound-emails" and method == "POST":
+        # Checked before the message, the configuration set first (AWS capture).
+        named_set = data.get("ConfigurationSetName")
+        if named_set and named_set not in _config_sets and named_set not in _v1_config_sets:
+            return _missing_config_set(named_set)
+        named_tenant = data.get("TenantName")
+        if named_tenant and named_tenant not in _tenants:
+            return _json_err("NotFoundException",
+                             f"Tenant {named_tenant} for AwsAccountId {get_account_id()} not found.", 404)
         msg_id = f"{new_uuid()}@email.amazonses.com"
         source = data.get("FromEmailAddress", "")
         config_set = data.get("ConfigurationSetName", "")
@@ -1203,6 +1285,14 @@ async def handle_request(method, path, headers, body, query_params):
             rec["ConfigurationSetName"] = name
         return json_response({})
 
+    # /v2/email/identities/{identity}/policies[/{name}]  (Create/Get/Update/DeleteEmailIdentityPolicy)
+    m = re.match(r"^/identities/([^/]+)/policies(?:/([^/]+))?$", sub)
+    if m:
+        response = _identity_policy_request(method, unquote(m.group(1)),
+                                            unquote(m.group(2)) if m.group(2) is not None else None, data)
+        if response is not None:
+            return response
+
     # GET /v2/email/identities/{identity}
     m = re.match(r"^/identities/(.+)$", sub)
     if m:
@@ -1217,6 +1307,7 @@ async def handle_request(method, path, headers, body, query_params):
             if blocked:
                 return blocked
             _identities.pop(identity, None)
+            _identity_policies.pop(identity, None)
             return json_response({})
 
     # /v2/email/dedicated-ip-pools  (Create/Get/List/DeleteDedicatedIpPool)
@@ -1418,3 +1509,4 @@ def reset():
     _tenants.clear()
     _tenant_resources.clear()
     _dedicated_ip_pools.clear()
+    _identity_policies.clear()

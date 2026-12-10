@@ -2504,6 +2504,30 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
 # ---------------------------------------------------------------------------
 
 
+_MAX_MEMORY_SIZE = 10240  # the documented function memory quota; botocore's shape allows up to 32768
+
+
+def _memory_size_error(data: dict):
+    """MemorySize as AWS refuses it (eu-north-1 capture): the model's 128..32768, then the function memory quota."""
+    if "MemorySize" not in data:
+        return None
+    value = data["MemorySize"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        return error_response_json("SerializationException", "STRING_VALUE can not be converted to an Integer", 400)
+    if value < 128 or value > 32768:
+        bound = "greater than or equal to 128" if value < 128 else "less than or equal to 32768"
+        return error_response_json(
+            "ValidationException",
+            f"1 validation error detected: Value '{value}' at 'memorySize' failed to satisfy constraint: "
+            f"Member must have value {bound}", 400)
+    if value > _MAX_MEMORY_SIZE:
+        return error_response_json(
+            "ValidationException",
+            f"'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to "
+            f"{_MAX_MEMORY_SIZE}", 400)
+    return None
+
+
 def _create_function(data: dict):
     name = data.get("FunctionName")
     if not name:
@@ -2512,6 +2536,9 @@ def _create_function(data: dict):
             "FunctionName is required",
             400,
         )
+    err = _memory_size_error(data)
+    if err:
+        return err
     if name in _functions:
         return error_response_json(
             "ResourceConflictException",
@@ -3122,6 +3149,9 @@ def _update_code(name: str, data: dict):
 
 @_serialized_revision_update()
 def _update_config(name: str, data: dict):
+    err = _memory_size_error(data)
+    if err:
+        return err
     if name not in _functions:
         return error_response_json(
             "ResourceNotFoundException",
@@ -5081,6 +5111,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "stdin_open": False,
         "labels": container_reaper.own_labels("lambda"),
     }
+    # The function's MemorySize is the container's memory, with no swap on top (AWS's sandbox has none).
+    memory = f"{int(config.get('MemorySize') or 128)}m"
+    run_kwargs["mem_limit"] = run_kwargs["memswap_limit"] = memory
     if package_type == "Image":
         # User image brings its own entrypoint. ImageConfig can override.
         if image_config.get("EntryPoint"):

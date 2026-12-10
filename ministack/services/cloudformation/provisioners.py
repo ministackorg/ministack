@@ -2392,6 +2392,9 @@ def _lambda_create(logical_id, props, stack_name):
     role = props.get("Role", f"arn:aws:iam::{get_account_id()}:role/dummy-role")
     timeout = int(props.get("Timeout", 3))
     memory = int(props.get("MemorySize", 128))
+    err = _lambda_svc._memory_size_error({"MemorySize": memory})
+    if err:
+        raise ValueError(f"AWS::Lambda::Function create failed: {err[2]!r}")
     env_vars = props.get("Environment", {}).get("Variables", {})
     description = props.get("Description", "")
     # The Lambda API's own resolution, so a template cannot attach a foreign
