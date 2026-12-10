@@ -345,6 +345,7 @@ def _handle_request_sync(method, path, headers, body, query_params):
         # Partition Indexes
         "CreatePartitionIndex": _create_partition_index,
         "GetPartitionIndexes": _get_partition_indexes,
+        "DeletePartitionIndex": _delete_partition_index,
         # Column Statistics
         "UpdateColumnStatisticsForTable": _update_column_statistics_for_table,
         "GetColumnStatisticsForTable": _get_column_statistics_for_table,
@@ -1163,6 +1164,19 @@ def _create_table(data):
     key = f"{db_name}/{name}"
     if key in _tables:
         return error_response_json("AlreadyExistsException", f"Table {name} already exists", 400)
+    index_inputs = data.get("PartitionIndexes") or []
+    if len(index_inputs) > 3:
+        return error_response_json(
+            "InvalidInputException", "Number of indexes in the request exceed max limit: 3", 400
+        )
+    if len({i.get("IndexName") for i in index_inputs}) < len(index_inputs):
+        return error_response_json("InvalidInputException", "Index name should be unique for each index", 400)
+    for index_input in index_inputs:
+        err = _partition_index_keys_error(table_input, index_input.get("Keys", []))
+        if err:
+            return err
+    if index_inputs:
+        _partition_indexes[key] = [_partition_index_entry(i) for i in index_inputs]
     _tables[key] = {
         "Name": name,
         "DatabaseName": db_name,
@@ -2101,30 +2115,80 @@ def _batch_update_partition(data):
 # ---- Partition Indexes ----
 
 
+def _partition_index_keys_error(table, keys):
+    partition_names = {k.get("Name") for k in table.get("PartitionKeys", [])}
+    if any(k not in partition_names for k in keys):
+        return error_response_json(
+            "InvalidInputException",
+            f"IndexKeys not a part of PartitionColumns. Verify the indexKeys : [{', '.join(keys)}]",
+            400,
+        )
+    return None
+
+
+def _partition_index_entry(index_input):
+    return {
+        "IndexName": index_input.get("IndexName", ""),
+        "Keys": [{"Name": k} for k in index_input.get("Keys", [])],
+        "IndexStatus": "ACTIVE",
+    }
+
+
 def _create_partition_index(data):
     db_name = data.get("DatabaseName")
     table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
     index_input = data.get("PartitionIndex", {})
     key = f"{db_name}/{table_name}"
-    if key not in _partition_indexes:
-        _partition_indexes[key] = []
-    raw_keys = index_input.get("Keys", [])
-    key_schema = [{"Name": k} if isinstance(k, str) else k for k in raw_keys]
-    _partition_indexes[key].append(
-        {
-            "IndexName": index_input.get("IndexName", ""),
-            "Keys": key_schema,
-            "IndexStatus": "ACTIVE",
-        }
-    )
+    err = _partition_index_keys_error(_tables[key], index_input.get("Keys", []))
+    if err:
+        return err
+    indexes = _partition_indexes.get(key, [])
+    if len(indexes) >= 3:
+        return error_response_json(
+            "ResourceNumberLimitExceededException", "Partition index limit exceeded. Maximum: 3", 400
+        )
+    name = index_input.get("IndexName", "")
+    if any(i["IndexName"] == name for i in indexes):
+        return error_response_json(
+            "AlreadyExistsException", f"Partition Index {name} already exists with the same name.", 400
+        )
+    _partition_indexes[key] = indexes + [_partition_index_entry(index_input)]
     return json_response({})
 
 
 def _get_partition_indexes(data):
     db_name = data.get("DatabaseName")
     table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
     key = f"{db_name}/{table_name}"
-    return json_response({"PartitionIndexDescriptorList": _partition_indexes.get(key, [])})
+    types = {k.get("Name"): k.get("Type") for k in _tables[key].get("PartitionKeys", [])}
+    indexes = [
+        {**i, "Keys": [{"Name": k["Name"], "Type": types.get(k["Name"])} for k in i["Keys"]]}
+        for i in _partition_indexes.get(key, [])
+    ]
+    return json_response({"PartitionIndexDescriptorList": indexes})
+
+
+def _delete_partition_index(data):
+    db_name = data.get("DatabaseName")
+    table_name = data.get("TableName")
+    err = _partition_table_error(db_name, table_name)
+    if err:
+        return err
+    key = f"{db_name}/{table_name}"
+    name = data.get("IndexName")
+    indexes = _partition_indexes.get(key, [])
+    if not any(i["IndexName"] == name for i in indexes):
+        return error_response_json(
+            "EntityNotFoundException", f"Index with the given indexName : {name} does not exist.", 400
+        )
+    _partition_indexes[key] = [i for i in indexes if i["IndexName"] != name]
+    return json_response({})
 
 
 # ---- Column Statistics ----
