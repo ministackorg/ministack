@@ -412,10 +412,19 @@ def _start_airflow_container_in_scope(account_id, region, env_name, env):
                 db_volume_name: {"bind": "/opt/airflow", "mode": "rw"},
             }
 
-        container, host_port = container_reaper.run_on_free_port(
+        container, run_port = container_reaper.run_on_free_port(
             docker_client, lambda kwargs: docker_client.containers.run(**kwargs), container_kwargs, _next_port)
-        env["_host_port"] = host_port
+        if run_port != host_port:
+            host_port = env["_host_port"] = run_port
         env["_docker_container_id"] = container.id
+        if env.get("_deleted"):
+            try:
+                container.remove(force=True, v=True)
+            except Exception:
+                pass
+            _remove_volumes(docker_client, env)
+            _release_port(env.pop("_host_port", None))
+            return
 
         internal_host = "localhost"
         internal_port = host_port
@@ -564,6 +573,7 @@ def _delete_environment(method, path, headers, body, query_params):
         return error_response_json("ResourceNotFoundException",
                                    f"Environment {name} not found", 404)
 
+    env["_deleted"] = True
     container_id = env.get("_docker_container_id")
     if container_id:
         docker_client = _get_docker()
@@ -578,7 +588,7 @@ def _delete_environment(method, path, headers, body, query_params):
         if docker_client := _get_docker():
             _remove_volumes(docker_client, env)
 
-    _release_port(env.get("_host_port"))
+    _release_port(env.pop("_host_port", None))
     del _environments[name]
     return json_response({}, status=200)
 
@@ -803,6 +813,7 @@ def reset():
     """Stop all containers and clear state."""
     docker_client = _get_docker()
     for (_, _, name), env in list(_environments.all_items()):
+        env["_deleted"] = True
         container_id = env.get("_docker_container_id")
         if container_id and docker_client:
             try:
@@ -813,7 +824,7 @@ def reset():
                 pass
         if docker_client:
             _remove_volumes(docker_client, env)
-        _release_port(env.get("_host_port"))
+        _release_port(env.pop("_host_port", None))
     _environments.clear()
 
 

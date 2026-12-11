@@ -413,3 +413,72 @@ def test_reset_stops_containers_in_every_region(monkeypatch):
         mod._environments.clear()
         set_request_account_id(original_account)
         set_request_region(original_region)
+
+
+@pytest.mark.parametrize("cleanup", ["delete", "reset"])
+def test_container_started_after_delete_or_reset_is_removed(monkeypatch, cleanup):
+    from ministack.core.responses import (
+        get_account_id,
+        get_region,
+        set_request_account_id,
+        set_request_region,
+    )
+    from ministack.services import mwaa as mod
+
+    account_id, region, env_name = "111111111111", "us-east-1", "late-start"
+
+    class FakeContainer:
+        id = "late-container"
+        attrs = {}
+
+        def __init__(self):
+            self.remove_calls = []
+
+        def remove(self, **kwargs):
+            self.remove_calls.append(kwargs)
+
+    container = FakeContainer()
+
+    class FakeContainers:
+        def get(self, name):
+            raise RuntimeError("not found")
+
+        def run(self, **kwargs):
+            ports.append(env["_host_port"])
+            if cleanup == "delete":
+                mod._delete_environment("DELETE", f"/environments/{env_name}", {}, b"", {})
+            else:
+                mod.reset()
+            ports.append(mod._next_port())
+            return container
+
+    class FakeDocker:
+        containers = FakeContainers()
+
+    original_account = get_account_id()
+    original_region = get_region()
+    ports = []
+    env = {"AirflowVersion": "3.0.6", "AirflowConfigurationOptions": {}, "Status": "CREATING",
+           "_docker_container_id": None}
+    monkeypatch.setattr(mod, "_get_docker", lambda: FakeDocker())
+    monkeypatch.setattr(mod, "_ministack_network", "")
+    monkeypatch.setattr(mod, "_wait_for_port", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(mod, "_sync_dags_from_s3", lambda *_args: None)
+    mod._environments.clear()
+
+    try:
+        mod._environments.set_scoped(account_id, region, env_name, env)
+        mod._start_airflow_container(account_id, region, env_name, env)
+
+        assert not mod._environments.has_any()
+        assert container.remove_calls == [{"force": True, "v": True}]
+        assert ports[0] == ports[1]
+        assert ports[1] in mod._allocated_ports
+        assert "_host_port" not in env
+        assert "WebserverUrl" not in env
+    finally:
+        mod._environments.clear()
+        for port in ports[1:]:
+            mod._release_port(port)
+        set_request_account_id(original_account)
+        set_request_region(original_region)
