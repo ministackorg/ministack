@@ -14390,6 +14390,41 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         lam.delete_function(FunctionName=fname)
 
 
+def test_snapstart_version_reports_last_update_status_only_when_active(lam):
+    fname = f"snap-lus-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(
+            "import time\ntime.sleep(2)\ndef handler(event, context):\n    return 1\n")},
+        SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        good = lam.publish_version(FunctionName=fname)
+        assert good["State"] == "Pending"
+        assert "LastUpdateStatus" not in good
+        pending = lam.get_function_configuration(FunctionName=fname, Qualifier=good["Version"])
+        assert pending["State"] == "Pending"
+        assert "LastUpdateStatus" not in pending
+        active = _snap_wait_state(lam, fname, good["Version"], "Active")
+        assert active["LastUpdateStatus"] == "Successful"
+
+        lam.update_function_code(
+            FunctionName=fname,
+            ZipFile=_zip_lambda("raise RuntimeError('init fails')\n"),
+        )
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)
+        assert "LastUpdateStatus" not in bad
+        failed = _snap_wait_state(lam, fname, bad["Version"], "Failed")
+        assert "LastUpdateStatus" not in failed
+        assert "LastUpdateStatusReason" not in failed
+        assert "LastUpdateStatusReasonCode" not in failed
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
 _SNAP_HOOK_LIB = (
     "_before = []\n"
     "_after = []\n"

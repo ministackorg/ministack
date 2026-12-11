@@ -1717,6 +1717,8 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     ver_config["State"] = "Pending"
     ver_config["StateReason"] = "The function is being created."
     ver_config["StateReasonCode"] = "Creating"
+    for key in ("LastUpdateStatus", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+        ver_config.pop(key, None)
     return True
 
 
