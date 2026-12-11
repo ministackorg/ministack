@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **Step Functions — `events:putEvents` with an execution role that has no policy** — under `AUTH=true` the task failed only when the role's policies explicitly denied `events:PutEvents`, so a role with no policy at all still put the event and the execution succeeded. That task now fails as on AWS, with `EventBridge.AmazonEventBridgeException` and the AccessDeniedException cause "... because no identity-based policy allows the events:PutEvents action", and the Catch and Retry of the task apply. Contributed by @kharabasz.
 - **Lambda — `LastUpdateStatus` on a SnapStart version** — a version published from a function with SnapStart `ApplyOn` `PublishedVersions` reported `LastUpdateStatus` `Successful` while it was `Pending`, and kept it after it went `Failed`. Such a version now has no `LastUpdateStatus` until it is `Active`, and none when it fails, as on AWS (us-east-2). Contributed by @kharabasz.
 - **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or `/_ministack/reset` that ran while the environment's container was still starting left that container running, with no environment tracking it. The background start now removes its container, volumes and host port when the environment was deleted or reset in the meantime. Contributed by @kharabasz.
 
