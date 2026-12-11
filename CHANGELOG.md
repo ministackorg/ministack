@@ -9,6 +9,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or `/_ministack/reset` that ran while the environment's container was still starting left that container running, with no environment tracking it. The background start now removes its container, volumes and host port when the environment was deleted or reset in the meantime. Contributed by @kharabasz.
+- **AppConfig — a hosted configuration whose deployment key is disabled** — `GetLatestConfiguration` kept serving a hosted configuration after `DisableKey` on the customer managed key its deployment was started with. While that key is disabled it now answers 400 `BadRequestException` "Misconfigured resources required to decrypt configuration", and serves the configuration again once the key is enabled. Disabling only the profile's key changes nothing, as on AWS (us-east-2). Contributed by @kharabasz.
 
 ## [1.6.1] — 2026-12-10
 
