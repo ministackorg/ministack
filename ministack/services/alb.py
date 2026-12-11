@@ -1774,6 +1774,9 @@ def _register_targets(params):
     new_tgts = _parse_targets_param(params)
     existing = _targets.setdefault(tg_arn, [])
     existing_ids = {t["Id"] for t in existing}
+    if (_tgs[tg_arn].get("TargetType") == "lambda" and existing_ids
+            and any(t["Id"] not in existing_ids for t in new_tgts)):
+        return _error("TooManyTargets", f"The maximum number of targets on target group '{tg_arn}' has been reached")
     for t in new_tgts:
         if t["Id"] not in existing_ids:
             existing.append(t)
