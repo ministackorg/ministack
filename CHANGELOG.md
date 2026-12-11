@@ -13,6 +13,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Added
 - **Cognito — passkey sign-in** — `USER_AUTH` offers `WEB_AUTHN` to a user with a passkey for the pool's relying party and verifies the signed challenge, with AWS's errors, signature counter check and MFA rules (us-east-1, 2026-12-30). The hosted UI does not offer passkeys. Contributed by @davidarnarsson.
 - **Cognito — `amr` and `acr` claims** — access and ID tokens from a password, passkey or TOTP sign-in through the API now carry them, and refreshed tokens keep them (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+- **DMS — control plane** — Terraform's `aws_dms_replication_subnet_group`, `aws_dms_replication_instance`, `aws_dms_endpoint`, `aws_dms_s3_endpoint` and `aws_dms_replication_task` failed with `UnknownError`, as MiniStack had no `dms` service. Replication subnet groups, replication instances, endpoints and replication tasks can now be created, described, modified, tagged and deleted (#2969). No data is replicated and tasks cannot be started. Contributed by @kharabasz.
 
 ### Fixed
 - **Cognito — auth events of `USER_AUTH`** — with threat protection on, a sign-in is one event from its start: `InProgress`, then the result of the chosen factor, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
