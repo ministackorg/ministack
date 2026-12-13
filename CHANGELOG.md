@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **MWAA — an Airflow container that starts after its environment is gone** — a `DeleteEnvironment` or `/_ministack/reset` that ran while the environment's container was still starting left that container running, with no environment tracking it. The background start now removes its container, volumes and host port when the environment was deleted or reset in the meantime. Contributed by @kharabasz.
+
 ## [1.6.1] — 2026-12-10
 
 ### Added
