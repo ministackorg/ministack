@@ -4134,3 +4134,30 @@ def test_elbv2_dataplane_through_network_load_balancer_tls_listener(elbv2, ec2):
         if alb:
             _alb_http_target_teardown(elbv2, *alb)
         _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
+
+
+def test_elbv2_lambda_target_group_refuses_a_second_target(elbv2, lam):
+    """AWS: captured 2026-12-11 (fork-86 register-a, register-b, health). A lambda target group
+    holds one target; registering another function's alias is refused and the first one stays."""
+    tg_arn = elbv2.create_target_group(Name="lambda-one-target-tg", TargetType="lambda")["TargetGroups"][0]["TargetGroupArn"]
+    aliases = []
+    try:
+        for tag in ("a", "b"):
+            fn = f"lambda-one-target-{tag}"
+            lam.create_function(FunctionName=fn, Runtime="python3.12", Role="arn:aws:iam::000000000000:role/test-role",
+                                Handler="index.handler", Code={"ZipFile": _alb_zip("def handler(e, c):\n    return {}\n")})
+            version = lam.publish_version(FunctionName=fn)["Version"]
+            aliases.append(lam.create_alias(FunctionName=fn, Name="live", FunctionVersion=version)["AliasArn"])
+        elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": aliases[0]}])
+        with pytest.raises(ClientError) as exc:
+            elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": aliases[1]}])
+        _refused(exc, f"The maximum number of targets on target group '{tg_arn}' has been reached", "TooManyTargets")
+        health = elbv2.describe_target_health(TargetGroupArn=tg_arn)["TargetHealthDescriptions"]
+        assert [d["Target"]["Id"] for d in health] == [aliases[0]]
+    finally:
+        elbv2.delete_target_group(TargetGroupArn=tg_arn)
+        for tag in ("a", "b"):
+            try:
+                lam.delete_function(FunctionName=f"lambda-one-target-{tag}")
+            except ClientError:
+                pass

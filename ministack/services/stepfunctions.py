@@ -6207,7 +6207,7 @@ def _invoke_events_put_events(resource, input_data):
 
 
 def _put_events_denial(input_data):
-    """Under AUTH=true, fail the task as AWS does when the execution role's policies deny the put on a bus."""
+    """Under AUTH=true, fail the task as AWS does when the execution role's policies do not allow the put on a bus."""
     from ministack.app import AUTH
     role_arn = _execution_role_arn.get()
     if not AUTH or not role_arn:
@@ -6223,10 +6223,11 @@ def _put_events_denial(input_data):
         ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
                           action="events:PutEvents", resource_arn=bus_arn, region=region,
                           service_context=entry_context)
-        if evaluate(ctx, policies).decision == "Deny":
+        decision = evaluate(ctx, policies).decision
+        if decision != "Allow":
             raise _ExecutionError(
                 "EventBridge.AmazonEventBridgeException",
-                identity_denial_message("events:PutEvents", principal, bus_arn, True)
+                identity_denial_message("events:PutEvents", principal, bus_arn, decision == "Deny")
                 + f" (Service: AmazonEventBridge; Status Code: 400; Error Code: AccessDeniedException; "
                 f"Request ID: {new_uuid()}; Proxy: null)")
 

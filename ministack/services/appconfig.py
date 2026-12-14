@@ -1641,6 +1641,8 @@ def _get_latest_configuration(token):
         if "_Content" in deployment:
             version_record = {"Content": deployment["_Content"], "ContentType": deployment["_ContentType"]}
         else:
+            if kms.held_key_state(deployment.get("KmsKeyArn")) == "Disabled":
+                return _error(400, "BadRequestException", "Misconfigured resources required to decrypt configuration")
             version_record = _hosted_versions.get(f"{app_id}/{profile_id}/{cfg_version}")
         if version_record:
             content_type = version_record.get("ContentType", "application/octet-stream")
