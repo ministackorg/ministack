@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge — `PutEvents` with the `EndpointId` of a deleted global endpoint** — after `DeleteEndpoint`, `PutEvents` with the old endpoint's id answered 200 and delivered the events to the bus in the caller's region, as if no `EndpointId` had been given. An `EndpointId` that names no endpoint of the caller now answers 500 `InternalFailure` and delivers nothing, as on AWS (us-east-2). Contributed by @kharabasz.
+
 ## [1.6.2] — 2026-12-15
 
 ### Added
