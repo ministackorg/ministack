@@ -1722,6 +1722,22 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     return True
 
 
+def _snapstart_import_handler_in_container(container, config: dict) -> None:
+    module = config.get("Handler", "").rpartition(".")[0].replace("/", ".")
+    script = ("import importlib, sys; v = sys.version_info; "
+              "sys.path[:0] = ['/var/task', f'/opt/python/lib/python{v.major}.{v.minor}/site-packages', '/opt/python']; "
+              "importlib.import_module(sys.argv[1])")
+    try:
+        result = container.exec_run(["python3", "-c", script, module])
+    except Exception:
+        _kill_pool_entry({"container": container})
+        raise
+    if result.exit_code != 0:
+        _kill_pool_entry({"container": container})
+        lines = result.output.decode("utf-8", errors="replace").strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else f"init exited with {result.exit_code}")
+
+
 def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
     """SnapStart moves initialization to PublishVersion: create the version's
     execution environment now — a warm worker for python, a pooled RIE
@@ -1756,6 +1772,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             if use_docker:
                 if _docker_available and _get_docker_client() is not None:
                     container, tmpdir = _spawn_lambda_container(ver_config, code_zip)
+                    if package_type == "Zip" and runtime.startswith("python"):
+                        _snapstart_import_handler_in_container(container, ver_config)
                     key = _warm_pool_key(ver_config["FunctionName"], ver_config)
                     entry = _pool_register(key, container, tmpdir)
                     _pool_release(entry)

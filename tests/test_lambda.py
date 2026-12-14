@@ -14390,6 +14390,29 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         lam.delete_function(FunctionName=fname)
 
 
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+@pytest.mark.data_plane
+def test_snapstart_docker_publish_fails_version_on_broken_init(lam):
+    fname = f"snap-fail-docker-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda("raise RuntimeError('boom-init')\n")},
+        SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        bad = lam.publish_version(FunctionName=fname)
+        cfg = _snap_wait_state(lam, fname, bad["Version"], "Failed", attempts=240)
+        assert cfg["StateReasonCode"] == "FunctionError"
+        assert "LastUpdateStatus" not in cfg
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
 def test_snapstart_version_reports_last_update_status_only_when_active(lam):
     fname = f"snap-lus-{_uuid_mod.uuid4().hex[:8]}"
     lam.create_function(
