@@ -69,20 +69,9 @@ def test_imds_placement_region():
     assert r.text.strip()
 
 
-def test_container_credentials_returns_ecs_strict_shape():
-    """ECS task role endpoint: AWS_CONTAINER_CREDENTIALS_RELATIVE_URI=/v2/credentials/<uuid>.
-    Real AWS returns the strict 5-field shape (AccessKeyId, SecretAccessKey,
-    Token, Expiration, RoleArn). The IMDS-only fields (Code, Type, LastUpdated)
-    must NOT be present — distinguishing the ECS endpoint from the EC2 IMDS
-    endpoint at /latest/meta-data/iam/security-credentials/<role>."""
+def test_container_credentials_unknown_id_is_not_found():
     r = requests.get(f"{ENDPOINT}/v2/credentials/68e5868d-1bde-4f9e-9921-6e0442cb567b")
-    assert r.status_code == 200
-    doc = r.json()
-    for k in ("AccessKeyId", "SecretAccessKey", "Token", "Expiration", "RoleArn"):
-        assert k in doc and doc[k], f"missing or empty: {k}"
-    assert doc["RoleArn"].startswith("arn:aws:iam::") and ":role/" in doc["RoleArn"]
-    for k in ("Code", "Type", "LastUpdated"):
-        assert k not in doc, f"{k} is IMDS-only and must not leak into the ECS endpoint"
+    assert r.status_code == 404
 
 
 def test_container_credentials_requires_id_segment():
@@ -95,3 +84,31 @@ def test_container_credentials_requires_id_segment():
 def test_container_credentials_rejects_non_get():
     r = requests.post(f"{ENDPOINT}/v2/credentials/abc")
     assert r.status_code == 405
+
+
+def test_task_credentials_expire_after_an_hour_and_renew_before(monkeypatch):
+    import time as _time
+
+    from ministack.core.iam_evaluator import resolve_credential
+    from ministack.services import imds, sts
+
+    now = [_time.time()]
+    monkeypatch.setattr(imds.time, "time", lambda: now[0])
+    monkeypatch.setattr(sts.time, "time", lambda: now[0])
+    import ministack.core.iam_evaluator as ev
+    monkeypatch.setattr(ev.time, "time", lambda: now[0])
+    imds.register_task_credentials("cid", "arn:aws:ecs:us-east-1:000000000000:task/c/t1",
+                                   "arn:aws:iam::000000000000:role/r")
+    try:
+        first = imds._ecs_task_credentials_doc(imds._task_credentials["cid"])
+        now[0] += 2400
+        assert imds._ecs_task_credentials_doc(imds._task_credentials["cid"])["AccessKeyId"] == first["AccessKeyId"]
+        now[0] += 600
+        second = imds._ecs_task_credentials_doc(imds._task_credentials["cid"])
+        assert second["AccessKeyId"] != first["AccessKeyId"] and second["Expiration"] > first["Expiration"]
+        now[0] += 601
+        err = resolve_credential(first["AccessKeyId"], "000000000000")
+        assert getattr(err, "code", None) == "ExpiredTokenException"
+    finally:
+        imds.unregister_task_credentials("cid")
+    assert second["AccessKeyId"] not in sts._sessions

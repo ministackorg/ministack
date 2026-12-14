@@ -586,6 +586,11 @@ _BOTOCORE_SERVICE_MAP: dict[str, list[str]] = {
     "signer": ["signer"],
 }
 
+# REST services (botocore rest-json / rest-xml): the operation is the method and path, so an Action
+# parameter or X-Amz-Target header the caller adds never names the IAM action. SES is REST only for v2.
+_REST_SERVICES = (set(_BOTOCORE_SERVICE_MAP) - {"ses"}) | {
+    "account", "lambda", "lambda-core", "lambda-microvms", "s3", "schemas", "vpc-lattice"}
+
 # Compiled route: (http_method, compiled_regex, operation_name, specificity)
 # Compiled route: (http_method, compiled_regex, operation_name, specificity, required_query)
 _REST_ROUTE_CACHE: dict[str, list[tuple[str, re.Pattern, str, int, dict[str, str]]]] = {}
@@ -792,16 +797,17 @@ def extract_iam_action(service: str, method: str, path: str,
     if service == "apigateway":
         return f"apigateway:{method}" if method in {"GET", "POST", "PUT", "PATCH", "DELETE"} else None
 
-    # Tier 1: Action query param (query-protocol services)
-    action_name = _action_from_query(query_params, body,
-                                     headers.get("content-type", ""))
-    if action_name:
-        return f"{namespace}:{action_name}"
+    if service not in _REST_SERVICES and not (service == "ses" and path.startswith("/v2/")):
+        # Tier 1: Action query param (query-protocol services)
+        action_name = _action_from_query(query_params, body,
+                                         headers.get("content-type", ""))
+        if action_name:
+            return f"{namespace}:{action_name}"
 
-    # Tier 2: X-Amz-Target header (JSON-protocol services)
-    action_name = _action_from_target(headers)
-    if action_name:
-        return f"{namespace}:{action_name}"
+        # Tier 2: X-Amz-Target header (JSON-protocol services)
+        action_name = _action_from_target(headers)
+        if action_name:
+            return f"{namespace}:{action_name}"
 
     # Tier 3: REST path-based mapping
     if service == "s3":

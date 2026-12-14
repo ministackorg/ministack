@@ -14385,7 +14385,7 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         ver = lam.publish_version(FunctionName=fname)
         cfg = _snap_wait_state(lam, fname, ver["Version"], "Failed")
         assert cfg["StateReasonCode"] == "FunctionError"
-        assert "boom-init" in cfg["StateReason"]
+        assert cfg["StateReason"] == "An error occurred during function initialization."
     finally:
         lam.delete_function(FunctionName=fname)
 
@@ -14409,6 +14409,12 @@ def test_snapstart_version_reports_last_update_status_only_when_active(lam):
         assert "LastUpdateStatus" not in pending
         active = _snap_wait_state(lam, fname, good["Version"], "Active")
         assert active["LastUpdateStatus"] == "Successful"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in active
+        latest = lam.get_function_configuration(FunctionName=fname)
+        assert latest["State"] == "Active"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in latest
 
         lam.update_function_code(
             FunctionName=fname,

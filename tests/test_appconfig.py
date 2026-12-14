@@ -3230,5 +3230,10 @@ def test_hosted_configuration_with_a_disabled_customer_managed_key(secret_target
             400, "BadRequestException", "Misconfigured resources required to decrypt configuration")
         kms_client.enable_key(KeyId=key["KeyId"])
         assert t.poll(t.session(env, profile))[0] == b'{"probe": 1}'
-    finally:
         kms_client.schedule_key_deletion(KeyId=key["KeyId"], PendingWindowInDays=7)
+        with pytest.raises(ClientError) as exc:
+            t.poll(t.session(env, profile))
+        assert exc.value.response["Error"]["Message"] == "Misconfigured resources required to decrypt configuration"
+    finally:
+        if kms_client.describe_key(KeyId=key["KeyId"])["KeyMetadata"]["KeyState"] != "PendingDeletion":
+            kms_client.schedule_key_deletion(KeyId=key["KeyId"], PendingWindowInDays=7)

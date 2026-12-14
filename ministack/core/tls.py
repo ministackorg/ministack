@@ -20,6 +20,7 @@ def _write_atomic(path: str, data: bytes) -> "str | None":
         handle, staging = tempfile.mkstemp(dir=os.path.dirname(path))
         with os.fdopen(handle, "wb") as out:
             out.write(data)
+        os.chmod(staging, 0o644)  # Public certificates: other users' containers mount and trust them.
         os.replace(staging, path)
     except OSError:
         return None
@@ -193,6 +194,9 @@ def resolve_tls_material() -> "tuple[str, str]":
             + "".join(f"DNS:{host}," for host in _generated_cert_names())
             + "IP:127.0.0.1,IP:0:0:0:0:0:0:0:1",
         ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.chmod(cert_path, 0o600)
         os.chmod(key_path, 0o600)
+    try:
+        os.chmod(cert_path, 0o644)  # The certificate is public, so a cached 0600 one is opened up too.
+    except OSError:
+        pass
     return cert_path, key_path

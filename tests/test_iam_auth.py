@@ -6853,3 +6853,32 @@ def test_dynamodb_leading_keys_come_from_the_request():
             assert dynamodb_leading_keys("dynamodb:Scan", {"TableName": name}, arn) == {}
         finally:
             ddb._tables.pop(name, None)
+
+
+@pytest.mark.parametrize("service,method,path,expected", [
+    ("eks", "GET", "/clusters/c1", "eks:DescribeCluster"),
+    ("s3", "PUT", "/bucket/key", "s3:PutObject"),
+    ("lambda", "DELETE", "/2015-03-31/functions/f", "lambda:DeleteFunction"),
+    ("ses", "GET", "/v2/email/identities", "ses:ListEmailIdentities"),
+])
+@pytest.mark.parametrize("spoof", ["target", "query", "form"])
+def test_rest_action_ignores_caller_action_and_target(service, method, path, expected, spoof):
+    """A REST request's IAM action comes from its method and path, never from an Action parameter or
+    X-Amz-Target header the caller adds."""
+    headers, body, query = {}, b"", {}
+    if spoof == "target":
+        headers = {"x-amz-target": "x.ListClusters"}
+    elif spoof == "query":
+        query = {"Action": "ListClusters"}
+    else:
+        headers, body = {"content-type": "application/x-www-form-urlencoded"}, b"Action=ListClusters"
+    assert extract_iam_action(service, method, path, headers, body, query) == expected
+
+
+@pytest.mark.parametrize("service,headers,body,query,expected", [
+    ("sqs", {"x-amz-target": "AmazonSQS.SendMessage"}, b"{}", {}, "sqs:SendMessage"),
+    ("iam", {"content-type": "application/x-www-form-urlencoded"}, b"Action=CreateUser&Version=2010-05-08", {}, "iam:CreateUser"),
+    ("ses", {"content-type": "application/x-www-form-urlencoded"}, b"Action=SendEmail", {}, "ses:SendEmail"),
+])
+def test_query_and_json_services_still_name_their_action(service, headers, body, query, expected):
+    assert extract_iam_action(service, "POST", "/", headers, body, query) == expected
