@@ -1054,6 +1054,9 @@ def _handle_lambda_download_request(path: str, method: str):
             )
         if len(path_parts) >= 4:
             return _get_module("lambda_svc").serve_function_code(path_parts[3])
+
+    if path.startswith("/2018-06-01/runtime/"):
+        return _get_module("lambda_svc").serve_snapstart_runtime_api(path, method)
     return None
 
 

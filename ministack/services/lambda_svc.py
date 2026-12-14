@@ -50,7 +50,7 @@ import zlib
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
@@ -1722,6 +1722,65 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     return True
 
 
+_snapstart_init_lock = threading.Lock()
+_snapstart_init_result: dict = {}
+_snapstart_init_done = threading.Event()
+
+
+def serve_snapstart_runtime_api(path: str, method: str):
+    if not _snapstart_init_lock.locked():
+        return 404, {"Content-Type": "text/plain"}, b"Not found"
+    if method == "GET" and path.endswith("/runtime/invocation/next"):
+        _snapstart_init_result.setdefault("ok", True)
+    elif method == "POST" and path.endswith("/runtime/init/error"):
+        _snapstart_init_result.setdefault("ok", False)
+    else:
+        return 404, {"Content-Type": "text/plain"}, b"Not found"
+    _snapstart_init_done.set()
+    if method == "GET":
+        return 500, {"Content-Type": "application/json"}, b"{}"
+    return 202, {"Content-Type": "application/json"}, b"{}"
+
+
+def _snapstart_init_in_container(container, config: dict) -> None:
+    attrs = container.attrs.get("Config") or {}
+    env = dict(item.split("=", 1) for item in attrs.get("Env") or [] if "=" in item)
+    endpoint = urlparse(env.get("AWS_ENDPOINT_URL", ""))
+    if endpoint.scheme != "http":
+        return
+    command = (attrs.get("Entrypoint") or []) + ([env["_MS_REAL_HANDLER"]] if "_MS_REAL_HANDLER" in env else attrs.get("Cmd") or [])
+    pid_file = "/tmp/.ministack-snapstart-init.pid"
+    api = container.client.api
+
+    def run_init() -> bool:
+        with _snapstart_init_lock:
+            _snapstart_init_result.clear()
+            _snapstart_init_done.clear()
+            deadline = time.monotonic() + max(130, int(config.get("Timeout", 3)))
+            exec_id = api.exec_create(
+                container.id, ["sh", "-c", f'echo $$ > {pid_file}; exec "$@"', "sh", *command],
+                environment={"AWS_LAMBDA_RUNTIME_API": endpoint.netloc},
+            )["Id"]
+            api.exec_start(exec_id, detach=True)
+            while not _snapstart_init_done.wait(0.5):
+                if not api.exec_inspect(exec_id).get("Running") or time.monotonic() > deadline:
+                    break
+            container.exec_run(["sh", "-c", f"kill -9 $(cat {pid_file}) 2>/dev/null"])
+            stop_by = time.monotonic() + 5
+            while api.exec_inspect(exec_id).get("Running") and time.monotonic() < stop_by:
+                time.sleep(0.1)
+            return _snapstart_init_result.get("ok", False)
+
+    try:
+        ok = run_init()
+    except Exception:
+        _kill_pool_entry({"container": container})
+        raise
+    if not ok:
+        _kill_pool_entry({"container": container})
+        raise RuntimeError("init did not reach the Runtime API's first invocation/next")
+
+
 def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
     """SnapStart moves initialization to PublishVersion: create the version's
     execution environment now — a warm worker for python, a pooled RIE
@@ -1756,6 +1815,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             if use_docker:
                 if _docker_available and _get_docker_client() is not None:
                     container, tmpdir = _spawn_lambda_container(ver_config, code_zip)
+                    if package_type == "Zip":
+                        _snapstart_init_in_container(container, ver_config)
                     key = _warm_pool_key(ver_config["FunctionName"], ver_config)
                     entry = _pool_register(key, container, tmpdir)
                     _pool_release(entry)
