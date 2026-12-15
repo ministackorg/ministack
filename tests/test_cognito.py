@@ -15168,6 +15168,8 @@ def test_hosted_ui_mfa_session_lasts_the_clients_auth_session_validity(monkeypat
                  AuthParameters={"USERNAME": "tim", "PASSWORD": "TestPass1!"})["AuthenticationResult"]["AccessToken"]
     secret = call("AssociateSoftwareToken", AccessToken=token)["SecretCode"]
     call("VerifySoftwareToken", AccessToken=token, UserCode=mod._totp_code(secret))
+    call("AdminSetUserMFAPreference", UserPoolId=pid, Username="tim",
+         SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
 
     oauth = _hosted_oauth(cid)
 
@@ -15789,3 +15791,52 @@ def test_cognito_refresh_grant_gives_the_pretoken_trigger_the_user(cognito_idp, 
     finally:
         cognito_idp.delete_user_pool(UserPoolId=pid)
         lam.delete_function(FunctionName=arn.rsplit(":", 1)[-1])
+
+
+def test_cognito_user_auth_factors_and_webauthn_credentials(cognito_idp):
+    import boto3
+
+    # Unsigned calls carry no region: the pool comes from the token, so use a non-default one.
+    cognito_idp = boto3.client("cognito-idp", endpoint_url=cognito_idp.meta.endpoint_url, region_name="eu-north-1",
+                               aws_access_key_id="test", aws_secret_access_key="test")
+    pid = cognito_idp.create_user_pool(PoolName="auth-factors")["UserPool"]["Id"]
+    cid = cognito_idp.create_user_pool_client(
+        UserPoolId=pid, ClientName="c", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
+    )["UserPoolClient"]["ClientId"]
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="fay", MessageAction="SUPPRESS",
+                                  UserAttributes=[{"Name": "email", "Value": "fay@example.com"}])
+    cognito_idp.admin_create_user(UserPoolId=pid, Username="gil", MessageAction="SUPPRESS")
+    gil = cognito_idp.admin_get_user_auth_factors(UserPoolId=pid, Username="gil")
+    gil.pop("ResponseMetadata")
+    assert gil == {"Username": "gil", "ConfiguredUserAuthFactors": ["PASSWORD"]}
+    cognito_idp.admin_set_user_password(UserPoolId=pid, Username="fay", Password="Correct1!", Permanent=True)
+    access = cognito_idp.initiate_auth(ClientId=cid, AuthFlow="USER_PASSWORD_AUTH",
+                                       AuthParameters={"USERNAME": "fay", "PASSWORD": "Correct1!"},
+                                       )["AuthenticationResult"]["AccessToken"]
+
+    assert cognito_idp.get_user_auth_factors(AccessToken=access)["ConfiguredUserAuthFactors"] == ["PASSWORD", "EMAIL_OTP"]
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, SoftwareTokenMfaConfiguration={"Enabled": True},
+                                         MfaConfiguration="OPTIONAL")
+    secret = cognito_idp.associate_software_token(AccessToken=access)["SecretCode"]
+    assert "SOFTWARE_TOKEN" not in cognito_idp.get_user_auth_factors(AccessToken=access)["ConfiguredUserAuthFactors"]
+    cognito_idp.verify_software_token(AccessToken=access, UserCode=_totp_code(secret))
+    for out in (cognito_idp.get_user_auth_factors(AccessToken=access),
+                cognito_idp.admin_get_user_auth_factors(UserPoolId=pid, Username="fay")):
+        assert out["Username"] == "fay"
+        assert out["ConfiguredUserAuthFactors"] == ["PASSWORD", "EMAIL_OTP", "SOFTWARE_TOKEN"]
+        assert "PreferredMfaSetting" not in out and "UserMFASettingList" not in out
+    cognito_idp.admin_set_user_mfa_preference(UserPoolId=pid, Username="fay",
+                                              SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
+    out = cognito_idp.admin_get_user_auth_factors(UserPoolId=pid, Username="fay")
+    assert out["PreferredMfaSetting"] == "SOFTWARE_TOKEN_MFA" and out["UserMFASettingList"] == ["SOFTWARE_TOKEN_MFA"]
+    assert cognito_idp.list_web_authn_credentials(AccessToken=access)["Credentials"] == []
+
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.get_user_auth_factors(AccessToken="not-a-token")
+    assert exc.value.response["Error"] == {"Code": "NotAuthorizedException", "Message": "Invalid Access Token"}
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.list_web_authn_credentials(AccessToken="not-a-token")
+    assert exc.value.response["Error"]["Code"] == "NotAuthorizedException"
+    with pytest.raises(ClientError) as exc:
+        cognito_idp.admin_get_user_auth_factors(UserPoolId=pid, Username="nobody")
+    assert exc.value.response["Error"]["Code"] == "UserNotFoundException"
