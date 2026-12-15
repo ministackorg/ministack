@@ -1722,6 +1722,19 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     return True
 
 
+def _snapstart_init_in_rie(container, tmpdir, config: dict) -> None:
+    """Run init in the pooled RIE container through one invoke the python shim answers itself."""
+    env = (container.attrs.get("Config") or {}).get("Env") or []
+    token = next((item.split("=", 1)[1] for item in env if item.startswith("_MS_INIT_PROBE=")), "")
+    if not token:
+        return
+    result = _invoke_rie(container, {"_ms_init_probe": token}, int(config.get("Timeout", 3)), new_uuid())
+    if result.get("error"):
+        _kill_pool_entry({"container": container, "tmpdir": tmpdir})
+        body = result.get("body")
+        raise RuntimeError(body.get("errorMessage") if isinstance(body, dict) else str(body))
+
+
 def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
     """SnapStart moves initialization to PublishVersion: create the version's
     execution environment now — a warm worker for python, a pooled RIE
@@ -1756,6 +1769,7 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             if use_docker:
                 if _docker_available and _get_docker_client() is not None:
                     container, tmpdir = _spawn_lambda_container(ver_config, code_zip)
+                    _snapstart_init_in_rie(container, tmpdir, ver_config)
                     key = _warm_pool_key(ver_config["FunctionName"], ver_config)
                     entry = _pool_register(key, container, tmpdir)
                     _pool_release(entry)
@@ -4681,9 +4695,12 @@ _real = os.environ.get("_MS_REAL_HANDLER", "index.handler")
 _mod_name, _, _fn_name = _real.rpartition(".")
 _target = getattr(importlib.import_module(_mod_name.replace("/", ".")), _fn_name)
 _ARN = os.environ.get("_LAMBDA_FUNCTION_ARN", "")
+_INIT_PROBE = os.environ.get("_MS_INIT_PROBE", "")
 
 
 def handler(event, context):
+    if _INIT_PROBE and isinstance(event, dict) and event.get("_ms_init_probe") == _INIT_PROBE:
+        return None
     if _ARN:
         try:
             context.invoked_function_arn = _ARN
@@ -5139,6 +5156,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         if shim_cmd:
             container_env["_MS_REAL_HANDLER"] = handler
             run_kwargs["command"] = [shim_cmd]
+            if runtime.startswith("python"):
+                container_env["_MS_INIT_PROBE"] = secrets.token_hex(16)
 
     trust_copies = [] if _running_in_container() else None
     _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies)
