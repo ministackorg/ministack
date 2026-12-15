@@ -1781,6 +1781,8 @@ def _worker_class_for(config: dict):
     ``provided.*`` speaks the HTTP Lambda Runtime API; python/nodejs speak the
     JSON-line stdio protocol of the bundled worker scripts.
     """
+    if runs_snapstart_in_container(config):
+        return ContainerWorker
     if str(config.get("Runtime", "")).startswith("provided"):
         return ProvidedWorker
     return Worker
@@ -2164,6 +2166,13 @@ class ProvidedWorker(Worker):
                 self._respond(500, b'{"errorMessage":"execution environment stopped"}')
 
             def do_GET(self):
+                if not self.path.startswith(worker._path_prefix + "/"):
+                    self._respond(404)
+                    return
+                if "/runtime/restore/next" in self.path:
+                    # SnapStart: init is done; with no snapshot to take, restore at once.
+                    self._respond(200 if worker._mark_first_poll(generation) else 500)
+                    return
                 if "/runtime/invocation/next" not in self.path:
                     self._respond(404)
                     return
@@ -2205,12 +2214,15 @@ class ProvidedWorker(Worker):
 
             def do_POST(self):
                 body = self._read_body()
+                if not self.path.startswith(worker._path_prefix + "/"):
+                    self._respond(404)
+                    return
                 try:
                     parsed = json.loads(body)
                 except json.JSONDecodeError:
                     parsed = body.decode("utf-8", errors="replace")
 
-                if "/runtime/init/error" in self.path:
+                if "/runtime/init/error" in self.path or "/runtime/restore/error" in self.path:
                     worker._record_init_error(generation, parsed)
                     self._respond(202)
                     return
@@ -2274,18 +2286,16 @@ class ProvidedWorker(Worker):
 
     # -- Lifecycle --------------------------------------------------------
 
-    def _spawn(self, init_timeout: float | None = None):
-        import socketserver
+    _bind_host = "127.0.0.1"
+    _path_prefix = ""
 
+    def _start_process(self, port: int):
+        """Start the bootstrap against the Runtime API on ``port``; set ``self._proc``."""
         from ministack.services.lambda_svc import (
             _provided_code_lock,
             _provided_runtime_code_dir,
             _provided_worker_env,
         )
-
-        # A respawn used to abandon the previous generation's HTTP server,
-        # thread and listening socket — one leaked set per bootstrap crash.
-        self._teardown()
 
         code_dir = _provided_runtime_code_dir(self.code_zip)
         bootstrap_path = os.path.join(code_dir, "bootstrap")
@@ -2298,6 +2308,35 @@ class ProvidedWorker(Worker):
                 else "Couldn't execute the bootstrap binary: permission denied",
                 "Runtime.InvalidEntrypoint",
             )
+        proc_env = _provided_worker_env(self.config, code_dir, port)
+
+        # Spawn under the code lock: no fork may overlap an extraction write
+        # elsewhere, or the child inherits the open write fd and execve fails
+        # with ETXTBSY (#1051).
+        with _provided_code_lock:
+            try:
+                self._proc = subprocess.Popen(
+                    [bootstrap_path],
+                    cwd=code_dir,
+                    env=proc_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+            except OSError as exc:
+                # A bootstrap the host cannot execute is the same class of
+                # failure as a missing one, and AWS names it the same way.
+                raise ProvidedRuntimeError(
+                    f"Couldn't execute the bootstrap binary: {exc}",
+                    "Runtime.InvalidEntrypoint",
+                ) from exc
+
+    def _spawn(self, init_timeout: float | None = None):
+        import socketserver
+
+        # A respawn used to abandon the previous generation's HTTP server,
+        # thread and listening socket — one leaked set per bootstrap crash.
+        self._teardown()
 
         pending: queue.Queue = queue.Queue(maxsize=1)
         log_queue: queue.Queue = queue.Queue(maxsize=_PROVIDED_LOG_MAX_LINES)
@@ -2329,35 +2368,14 @@ class ProvidedWorker(Worker):
             # Threading server: /next long-polls, so a single-threaded server
             # would wedge the response POST behind the next poll.
             self._server = _QuietThreadingServer(
-                ("127.0.0.1", 0), self._build_handler_class(generation, pending))
+                (self._bind_host, 0), self._build_handler_class(generation, pending))
             port = self._server.server_address[1]
             self._server_thread = threading.Thread(
                 target=self._server.serve_forever, kwargs={"poll_interval": 0.1},
                 daemon=True, name=f"provided-api-{self.func_name}")
             self._server_thread.start()
 
-            proc_env = _provided_worker_env(self.config, code_dir, port)
-
-            # Spawn under the code lock: no fork may overlap an extraction write
-            # elsewhere, or the child inherits the open write fd and execve fails
-            # with ETXTBSY (#1051).
-            with _provided_code_lock:
-                try:
-                    self._proc = subprocess.Popen(
-                        [bootstrap_path],
-                        cwd=code_dir,
-                        env=proc_env,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                    )
-                except OSError as exc:
-                    # A bootstrap the host cannot execute is the same class of
-                    # failure as a missing one, and AWS names it the same way.
-                    raise ProvidedRuntimeError(
-                        f"Couldn't execute the bootstrap binary: {exc}",
-                        "Runtime.InvalidEntrypoint",
-                    ) from exc
+            self._start_process(port)
 
             self._log_thread = threading.Thread(
                 target=self._pump_output, args=(self._proc.stdout, log_queue),
@@ -2550,3 +2568,105 @@ class ProvidedWorker(Worker):
             self._stopping = True
         self._shutdown_server()
         self._join_log_thread()
+
+
+def runs_snapstart_in_container(config: dict) -> bool:
+    """A published java/dotnet SnapStart version: its runtime runs straight against our Runtime API."""
+    return (config.get("PackageType", "Zip") == "Zip"
+            and str(config.get("Runtime", "")).startswith(("java", "dotnet"))
+            and config.get("Version", "$LATEST") != "$LATEST"
+            and (config.get("SnapStart") or {}).get("OptimizationStatus") == "On")
+
+
+class _ContainerLogStream:
+    """``readline`` over a container's followed log stream."""
+
+    def __init__(self, container, secret: str = ""):
+        self._chunks = container.logs(stream=True, follow=True, stdout=True, stderr=True)
+        self._buf = b""
+        self._secret = secret.encode()
+
+    def readline(self) -> bytes:
+        while b"\n" not in self._buf:
+            try:
+                self._buf += next(self._chunks)
+            except Exception:
+                line, self._buf = self._buf, b""
+                return self._scrub(line)
+        line, _, self._buf = self._buf.partition(b"\n")
+        return self._scrub(line + b"\n")
+
+    def _scrub(self, line: bytes) -> bytes:
+        # A runtime that reports a Runtime API error prints the URL, token included.
+        return line.replace(self._secret, b"") if self._secret else line
+
+    def close(self):
+        try:
+            self._chunks.close()
+        except Exception:
+            pass
+
+
+class _ContainerProc:
+    """The ``Popen`` surface ProvidedWorker uses, over a Lambda container."""
+
+    def __init__(self, container, tmpdir, secret: str = ""):
+        self.container = container
+        self._tmpdir = tmpdir
+        self.returncode = None
+        self.stdout = _ContainerLogStream(container, secret)
+        threading.Thread(target=self._wait, daemon=True, name="lambda-container-wait").start()
+
+    def _wait(self):
+        try:
+            code = self.container.wait().get("StatusCode", 1)
+        except Exception:
+            code = 1
+        self.returncode = code
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        pass
+
+    def wait(self, timeout=None):
+        from ministack.services.lambda_svc import _kill_pool_entry
+        _kill_pool_entry({"container": self.container, "tmpdir": self._tmpdir})
+        if self.returncode is None:
+            self.returncode = -9
+        return self.returncode
+
+    def kill(self):
+        self.wait()
+
+
+class ContainerWorker(ProvidedWorker):
+    """ProvidedWorker whose bootstrap is the official runtime image's, in a Lambda container.
+
+    With ``AWS_LAMBDA_RUNTIME_API`` set, ``/lambda-entrypoint.sh`` runs the runtime
+    directly instead of RIE, so init runs once at container start, as SnapStart does at
+    publish. The server listens only on the address the container reaches, and a
+    per-generation token in the path keeps every other client out.
+    """
+
+    _bind_host = "0.0.0.0"
+
+    def _start_process(self, port: int):
+        import secrets
+
+        from ministack.services.lambda_svc import _spawn_lambda_container
+
+        token = secrets.token_hex(16)
+        self._path_prefix = "/" + token
+        config = {**self.config, "_ms_runtime_api": f"{port}{self._path_prefix}"}
+        container, tmpdir = _spawn_lambda_container(config, self.code_zip)
+        self._proc = _ContainerProc(container, tmpdir, token)
+
+    def _spawn(self, init_timeout: float | None = None):
+        from ministack.services.lambda_svc import runtime_api_bind_host
+
+        self._bind_host = runtime_api_bind_host()
+        if init_timeout is None:
+            init_timeout = max(_PROVIDED_INIT_TIMEOUT, float(self.config.get("Timeout", 3)))
+        super()._spawn(init_timeout)

@@ -513,7 +513,7 @@ def _validate_redrive_policy(rp_str: str, source_arn: str | None = None) -> None
         and allow.get("redrivePermission") == "byQueue"
         and source_arn not in (allow.get("sourceQueueArns") or [])
     ):
-        raise _Err("InvalidParameterValue",
+        raise _Err("InvalidParameterValueException",
                    f"Value RedrivePolicy(maxReceiveCount={mrc_int}, deadLetterTargetArn={dlta}) for parameter "
                    "RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy "
                    "attribute prevents you from completing this request.", 400)
