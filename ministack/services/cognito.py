@@ -2716,8 +2716,10 @@ _UNSIGNED_IDP_ACTIONS = {
     "GetTokensFromRefreshToken",
     "GetUser",
     "GetUserAttributeVerificationCode",
+    "GetUserAuthFactors",
     "GlobalSignOut",
     "InitiateAuth",
+    "ListWebAuthnCredentials",
     "ResendConfirmationCode",
     "RespondToAuthChallenge",
     "RevokeToken",
@@ -2971,6 +2973,7 @@ async def _dispatch_idp(action: str, data: dict):
         "AdminCreateUser": _admin_create_user,
         "AdminDeleteUser": _admin_delete_user,
         "AdminGetUser": _admin_get_user,
+        "AdminGetUserAuthFactors": _admin_get_user_auth_factors,
         "ListUsers": _list_users,
         "AdminSetUserPassword": _admin_set_user_password,
         "AdminUpdateUserAttributes": _admin_update_user_attributes,
@@ -3001,6 +3004,8 @@ async def _dispatch_idp(action: str, data: dict):
         "ConfirmForgotPassword": _confirm_forgot_password,
         "ChangePassword": _change_password,
         "GetUser": _get_user,
+        "GetUserAuthFactors": _get_user_auth_factors,
+        "ListWebAuthnCredentials": _list_web_authn_credentials,
         "UpdateUserAttributes": _update_user_attributes,
         "GetUserAttributeVerificationCode": _get_user_attribute_verification_code,
         "VerifyUserAttribute": _verify_user_attribute,
@@ -5495,7 +5500,8 @@ def _mfa_challenge_for_user(pool: dict, user: dict, pid: str, username: str) -> 
         return None
     enabled_mfa = user.get("_mfa_enabled", [])
     # A TOTP enrolled on the hosted page signs in with a code too, though it sets no MFA preference.
-    has_totp = "SOFTWARE_TOKEN_MFA" in enabled_mfa or bool(user.get("_totp_hosted") and user.get("_totp_secret"))
+    has_totp = "SOFTWARE_TOKEN_MFA" in enabled_mfa or bool(
+        user.get("_totp_secret") and (user.get("_totp_hosted") or mfa_config == "ON"))
     # OPTIONAL: only challenge if user has TOTP set up
     if mfa_config == "OPTIONAL" and not has_totp:
         return None
@@ -6711,6 +6717,53 @@ def _get_user(data):
     return json_response(out)
 
 
+def _auth_factors_out(user):
+    # AWS lists EMAIL_OTP for any email attribute, verified or not, whatever the pool's sign-in policy.
+    factors = []
+    if user.get("_password"):
+        factors.append("PASSWORD")
+    if _attr_list_to_dict(user.get("Attributes", [])).get("email"):
+        factors.append("EMAIL_OTP")
+    if user.get("_totp_secret"):
+        factors.append("SOFTWARE_TOKEN")
+    out = {"Username": user["Username"], "ConfiguredUserAuthFactors": factors}
+    if user.get("_preferred_mfa"):
+        out["PreferredMfaSetting"] = user["_preferred_mfa"]
+    if user.get("_mfa_enabled"):
+        out["UserMFASettingList"] = user["_mfa_enabled"]
+    return out
+
+
+def _get_user_auth_factors(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    user, _pool = _user_pool_for_access_token(access_token)
+    if not user:
+        return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
+    return json_response(_auth_factors_out(user))
+
+
+def _admin_get_user_auth_factors(data):
+    pool, err = _resolve_pool(data.get("UserPoolId"))
+    if err:
+        return err
+    user, err = _resolve_user(pool, data.get("Username"))
+    if err:
+        return err
+    return json_response(_auth_factors_out(user))
+
+
+def _list_web_authn_credentials(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    user, _pool = _user_pool_for_access_token(access_token)
+    if not user:
+        return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
+    return json_response({"Credentials": []})
+
+
 def _update_user_attributes(data):
     access_token = data.get("AccessToken", "")
     if not access_token:
@@ -7844,10 +7897,12 @@ def _verify_software_token(data):
         user["_totp_secret"] = secret
         user.pop("_totp_pending_secret", None)
         user.pop("_totp_device_name", None)
-        user.setdefault("_mfa_enabled", [])
-        if "SOFTWARE_TOKEN_MFA" not in user["_mfa_enabled"]:
-            user["_mfa_enabled"].append("SOFTWARE_TOKEN_MFA")
-        user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
+        # With an access token AWS only verifies: TOTP stays off until SetUserMFAPreference (capture, eu-north-1).
+        if owner:
+            user.setdefault("_mfa_enabled", [])
+            if "SOFTWARE_TOKEN_MFA" not in user["_mfa_enabled"]:
+                user["_mfa_enabled"].append("SOFTWARE_TOKEN_MFA")
+            user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
     if session:
         _totp_session_secrets.pop(session, None)
 
@@ -8844,7 +8899,8 @@ def _hosted_mfa_kind(pool, user):
     if mfa == "OFF":
         return None
     enabled = user.get("_mfa_enabled") or []
-    totp = bool(user.get("_totp_secret")) and ("SOFTWARE_TOKEN_MFA" in enabled or user.get("_totp_hosted"))
+    totp = bool(user.get("_totp_secret")) and ("SOFTWARE_TOKEN_MFA" in enabled or user.get("_totp_hosted")
+                                               or mfa == "ON")
     sms = "SMS_MFA" in enabled
     if totp and sms:
         return "sms" if user.get("_preferred_mfa") == "SMS_MFA" else "verify"
