@@ -1393,6 +1393,43 @@ def test_sqs_set_queue_attributes_validates_redrive_policy(sqs):
     assert exc.value.response["Error"]["Code"] == "InvalidAttributeValue"
 
 
+def test_sqs_redrive_allow_policy_by_queue_refuses_unnamed_source(sqs):
+    suffix = _uuid_mod.uuid4().hex[:8]
+    dlq_url, dlq_arn = _make_dlq(sqs, name=f"rap-dlq-{suffix}")
+    app_url, app_arn = _make_dlq(sqs, name=f"rap-app-{suffix}")
+    other_url = sqs.create_queue(QueueName=f"rap-other-{suffix}")["QueueUrl"]
+    sqs.set_queue_attributes(QueueUrl=dlq_url, Attributes={"RedriveAllowPolicy": json.dumps(
+        {"redrivePermission": "byQueue", "sourceQueueArns": [app_arn]})})
+    rp = json.dumps({"deadLetterTargetArn": dlq_arn, "maxReceiveCount": 1})
+    message = (f"Value RedrivePolicy(maxReceiveCount=1, deadLetterTargetArn={dlq_arn}) for parameter RedrivePolicy "
+               "is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy attribute prevents you "
+               "from completing this request.")
+    try:
+        sqs.set_queue_attributes(QueueUrl=app_url, Attributes={"RedrivePolicy": rp})
+        with pytest.raises(ClientError) as exc:
+            sqs.set_queue_attributes(QueueUrl=other_url, Attributes={"RedrivePolicy": rp})
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["Error"]["Message"] == message
+        with pytest.raises(ClientError) as exc:
+            sqs.create_queue(QueueName=f"rap-fresh-{suffix}", Attributes={"RedrivePolicy": rp})
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterValue"
+        assert exc.value.response["Error"]["Message"] == message
+        attrs = sqs.get_queue_attributes(QueueUrl=other_url, AttributeNames=["RedrivePolicy"]).get("Attributes", {})
+        assert "RedrivePolicy" not in attrs
+
+        for url, body in ((app_url, "from-app"), (other_url, "from-other")):
+            sqs.send_message(QueueUrl=url, MessageBody=body)
+            for _ in range(3):
+                sqs.receive_message(QueueUrl=url, VisibilityTimeout=0, WaitTimeSeconds=1)
+        moved = sqs.receive_message(QueueUrl=dlq_url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", [])
+        assert [m["Body"] for m in moved] == ["from-app"]
+        left = sqs.get_queue_attributes(QueueUrl=other_url, AttributeNames=["ApproximateNumberOfMessages"])
+        assert left["Attributes"]["ApproximateNumberOfMessages"] == "1"
+    finally:
+        for url in (other_url, app_url, dlq_url):
+            sqs.delete_queue(QueueUrl=url)
+
+
 def test_sqs_fifo_receive_with_redrive_policy_does_not_500(sqs):
     """The original symptom from #644: ReceiveMessage on a FIFO queue with a
     valid RedrivePolicy attached must not crash with InternalError.
