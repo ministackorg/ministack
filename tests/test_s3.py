@@ -6166,6 +6166,27 @@ def test_s3_put_object_with_sha256_checksum_roundtrips(s3):
     s3.delete_bucket(Bucket=bucket)
 
 
+def test_s3_list_objects_reports_checksum_algorithm(s3):
+    bucket = "list-checksum-bucket"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        s3.put_object(Bucket=bucket, Key="with", Body=b"wages v1", ChecksumAlgorithm="SHA256")
+        # Send the body directly so the SDK doesn't add a default CRC32 checksum.
+        url = s3.generate_presigned_url("put_object", Params={"Bucket": bucket, "Key": "plain"})
+        requests.put(url, data=b"plain", timeout=10).raise_for_status()
+
+        for list_objects in (s3.list_objects, s3.list_objects_v2):
+            by_key = {obj["Key"]: obj for obj in list_objects(Bucket=bucket)["Contents"]}
+            assert by_key["with"]["ChecksumAlgorithm"] == ["SHA256"]
+            assert by_key["with"]["ChecksumType"] == "FULL_OBJECT"
+            assert "ChecksumAlgorithm" not in by_key["plain"]
+            assert "ChecksumType" not in by_key["plain"]
+    finally:
+        for key in ("with", "plain"):
+            s3.delete_object(Bucket=bucket, Key=key)
+        s3.delete_bucket(Bucket=bucket)
+
+
 def test_s3_put_object_with_explicit_sha256_value_validated(s3):
     """PutObject with both ChecksumAlgorithm + ChecksumSHA256: the supplied
     value must match the server-computed one (BadDigest otherwise)."""
@@ -6284,6 +6305,11 @@ def test_s3_multipart_checksum_sha256_composite(s3):
     head = s3.head_object(Bucket=bucket, Key="k", ChecksumMode="ENABLED")
     assert head["ChecksumSHA256"] == composite
     assert head["ChecksumType"] == "COMPOSITE"
+
+    for list_objects in (s3.list_objects, s3.list_objects_v2):
+        obj = list_objects(Bucket=bucket)["Contents"][0]
+        assert obj["ChecksumAlgorithm"] == ["SHA256"]
+        assert obj["ChecksumType"] == "COMPOSITE"
 
     s3.delete_object(Bucket=bucket, Key="k")
     s3.delete_bucket(Bucket=bucket)

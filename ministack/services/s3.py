@@ -8865,6 +8865,23 @@ def _collect_list_entries(bucket_objects: dict, prefix: str, delimiter: str, max
     return contents, common_prefixes, is_truncated, next_marker
 
 
+def _append_list_object(root: Element, key: str, obj: dict, *, encode: bool, fetch_owner: bool) -> None:
+    entry = SubElement(root, "Contents")
+    SubElement(entry, "Key").text = _url_encode(key) if encode else key
+    SubElement(entry, "LastModified").text = obj["last_modified"]
+    SubElement(entry, "ETag").text = obj["etag"]
+    if checksums := obj.get("checksums"):
+        for algorithm in checksums:
+            SubElement(entry, "ChecksumAlgorithm").text = algorithm
+        SubElement(entry, "ChecksumType").text = obj.get("checksum_type") or "FULL_OBJECT"
+    SubElement(entry, "Size").text = str(obj["size"])
+    SubElement(entry, "StorageClass").text = obj.get("storage_class") or "STANDARD"
+    if fetch_owner:
+        owner = SubElement(entry, "Owner")
+        SubElement(owner, "ID").text = _canonical_owner_id()
+        SubElement(owner, "DisplayName").text = "ministack"
+
+
 def _list_objects_v1(bucket_name: str, query_params: dict):
     bucket = _ensure_bucket(bucket_name)
     if bucket is None:
@@ -8901,16 +8918,7 @@ def _list_objects_v1(bucket_name: str, query_params: dict):
         SubElement(root, "NextMarker").text = _url_encode(next_marker) if encode else next_marker
 
     for k in contents:
-        obj = bucket["objects"][k]
-        c = SubElement(root, "Contents")
-        SubElement(c, "Key").text = _url_encode(k) if encode else k
-        SubElement(c, "LastModified").text = obj["last_modified"]
-        SubElement(c, "ETag").text = obj["etag"]
-        SubElement(c, "Size").text = str(obj["size"])
-        SubElement(c, "StorageClass").text = obj.get("storage_class") or "STANDARD"
-        owner = SubElement(c, "Owner")
-        SubElement(owner, "ID").text = _canonical_owner_id()
-        SubElement(owner, "DisplayName").text = "ministack"
+        _append_list_object(root, k, bucket["objects"][k], encode=encode, fetch_owner=True)
 
     for cp in sorted(common_prefixes):
         cpe = SubElement(root, "CommonPrefixes")
@@ -8970,17 +8978,7 @@ def _list_objects_v2(bucket_name: str, query_params: dict):
         SubElement(root, "NextContinuationToken").text = token
 
     for k in contents:
-        obj = bucket["objects"][k]
-        c = SubElement(root, "Contents")
-        SubElement(c, "Key").text = _url_encode(k) if encode else k
-        SubElement(c, "LastModified").text = obj["last_modified"]
-        SubElement(c, "ETag").text = obj["etag"]
-        SubElement(c, "Size").text = str(obj["size"])
-        SubElement(c, "StorageClass").text = obj.get("storage_class") or "STANDARD"
-        if fetch_owner:
-            owner = SubElement(c, "Owner")
-            SubElement(owner, "ID").text = _canonical_owner_id()
-            SubElement(owner, "DisplayName").text = "ministack"
+        _append_list_object(root, k, bucket["objects"][k], encode=encode, fetch_owner=fetch_owner)
 
     for cp in sorted(common_prefixes):
         cpe = SubElement(root, "CommonPrefixes")
