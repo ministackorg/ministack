@@ -406,6 +406,24 @@ def _fresh_tls(tmp_path, monkeypatch):
     monkeypatch.delenv("MINISTACK_SSL_KEY", raising=False)
 
 
+def test_generated_cert_and_bundles_are_readable_and_the_key_is_not(tmp_path, monkeypatch):
+    """Other users' containers mount the TLS dir and trust the cert, so only the key stays private."""
+    import stat
+
+    from ministack.core import tls
+
+    _fresh_tls(tmp_path, monkeypatch)
+    cert_path, key_path = tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(cert_path).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(key_path).st_mode) == 0o600
+    bundle = tls.ca_bundle_path(cert_path)
+    assert bundle and stat.S_IMODE(os.stat(bundle).st_mode) == 0o644
+
+    os.chmod(cert_path, 0o600)  # A cert cached by an older build.
+    tls.resolve_tls_material()
+    assert stat.S_IMODE(os.stat(cert_path).st_mode) == 0o644
+
+
 def test_generated_cert_is_a_server_certificate_not_a_ca(tmp_path, monkeypatch):
     """webpki (rustls) refuses a CA certificate presented as the server's, CaUsedAsEndEntity."""
     from ministack.core import tls

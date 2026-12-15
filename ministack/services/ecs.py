@@ -59,7 +59,7 @@ from ministack.core.responses import (
     now_iso,
     request_scope,
 )
-from ministack.services import ecr, ecs_metadata, secretsmanager
+from ministack.services import ecr, ecs_metadata, imds, secretsmanager
 
 logger = logging.getLogger("ecs")
 
@@ -137,7 +137,8 @@ def _live_container_ids():
     for _key, task in _tasks.all_items():
         if task.get("lastStatus") == "STOPPED":
             continue
-        for cid in [*(task.get("_docker_ids") or []), task.get("_pause_id")]:
+        for cid in [*(task.get("_docker_ids") or []), *(task.get("_net_holder_ids") or []),
+                    task.get("_pause_id"), task.get("_credentials_container_id")]:
             if cid:
                 ids.add(cid)
     return ids
@@ -189,6 +190,9 @@ def get_state():
         t.pop("_docker_ids", None)
         t.pop("_pause_id", None)
         t.pop("_metadata_tokens", None)
+        t.pop("_credentials_id", None)
+        t.pop("_credentials_container_id", None)
+        t.pop("_net_holder_ids", None)
         # The container is gone with the process; its address must not outlive it.
         t.pop("_container_ip", None)
         tasks._data[scoped_key] = t
@@ -1819,7 +1823,7 @@ def _metadata_container_limits(cdef):
 
 
 def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
-                       host_mode, ministack_net_ip):
+                       host_mode, ministack_net_ip, credentials_id=None, relative=False):
     """Inject ECS_CONTAINER_METADATA_URI_V4 into env and register the
     container with the metadata server. Returns the token so the caller can
     record it on the task and update DockerId once the container starts.
@@ -1837,8 +1841,12 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
         host = "host.docker.internal"
     port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
     env["ECS_CONTAINER_METADATA_URI_V4"] = f"http://{host}:{port}/v4/{token}"
-    env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{port}/v2/credentials/{new_uuid()}"
-    env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = secrets.token_urlsafe(32)
+    if credentials_id and relative:
+        # As on AWS: SDKs read it from 169.254.170.2, which the task's holder forwards to us.
+        env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = f"/v2/credentials/{credentials_id}"
+    elif credentials_id:
+        env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{port}/v2/credentials/{credentials_id}"
+        env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = secrets.token_urlsafe(32)
     env["AWS_ENDPOINT_URL"] = f"http://{host}:{port}"
     # Seeded from the record, not a literal: the task is not RUNNING yet here.
     # Later transitions are pushed by _mark_task_activating/_running/_stopped.
@@ -1982,28 +1990,98 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
 
 
 _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
+# A task with a role reads credentials from 169.254.170.2:80, outside its own network stack as on AWS: the
+# holder routes that address to a per-task container that owns it and forwards to us, so the task's ports stay free.
+_CREDS_IMAGE = "busybox:1.37"
+_CREDS_SCRIPT = "ip addr add 169.254.170.2/32 dev lo && exec nc -lk -s 169.254.170.2 -p 80 -e nc {host} {port}"
+_ROUTE_SCRIPT = "ip route add 169.254.170.2/32 via {ip} && exec sleep 2147483647"
 
 
-def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn):
-    """Start the container whose network stack every container of an awsvpc task joins."""
+def _ensure_image(docker_client, image):
     from docker.errors import ImageNotFound
-    task_arn = task["taskArn"]
     try:
-        docker_client.images.get(_PAUSE_IMAGE)
+        docker_client.images.get(image)
     except ImageNotFound:
         try:
-            docker_client.images.pull(_PAUSE_IMAGE)
+            docker_client.images.pull(image)
         except Exception as exc:
-            raise _ImagePullError(f"{_PAUSE_IMAGE}: {exc}") from exc
+            raise _ImagePullError(f"{image}: {exc}") from exc
+
+
+def _start_task_credentials(task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn):
+    """Start the container that owns 169.254.170.2 for this task; returns its address on the task network."""
+    task_arn = task["taskArn"]
+    _ensure_image(docker_client, _CREDS_IMAGE)
+    port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+    kwargs = dict(
+        detach=True,
+        name=f"ministack-ecs-{task_id[:8]}-credentials",
+        labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~credentials"),
+        network=ecs_network,
+        cap_add=["NET_ADMIN"],
+        command=["sh", "-c", _CREDS_SCRIPT.format(host=ministack_net_ip or "host.docker.internal", port=port)],
+    )
+    if not ministack_net_ip:
+        kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
+    creds = docker_client.containers.run(_CREDS_IMAGE, **kwargs)
+    with resource_lock("ecs-task", task_arn):
+        active = _task_is_active(task_arn, task)
+        if active:
+            task["_credentials_container_id"] = creds.id
+    if not active:
+        _remove_docker_container(docker_client, creds)
+        return None
+    creds.reload()
+    nets = creds.attrs["NetworkSettings"]["Networks"] or {}
+    ip = (nets.get(ecs_network) if ecs_network else next(iter(nets.values()), None) or {}) or {}
+    if not ip.get("IPAddress"):
+        raise RuntimeError("the task credentials endpoint has no address on the task network")
+    return ip["IPAddress"]
+
+
+def _start_container_net_holder(task, td, docker_client, run_kwargs, credentials_ip, task_id, cluster_arn, name):
+    """A bridge container's own network stack, carrying its ports, with the route to the credentials address."""
+    task_arn = task["taskArn"]
+    _ensure_image(docker_client, _CREDS_IMAGE)
+    kwargs = dict(
+        detach=True,
+        name=f"ministack-ecs-{task_id[:8]}-{name}-net",
+        labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~pause"),
+        cap_add=["NET_ADMIN"],
+        command=["sh", "-c", _ROUTE_SCRIPT.format(ip=credentials_ip)],
+    )
+    for key in ("network", "ports", "extra_hosts"):
+        if run_kwargs.get(key) is not None:
+            kwargs[key] = run_kwargs[key]
+    net = docker_client.containers.run(_CREDS_IMAGE, **kwargs)
+    with resource_lock("ecs-task", task_arn):
+        active = _task_is_active(task_arn, task)
+        if active:
+            task.setdefault("_net_holder_ids", []).append(net.id)
+    if not active:
+        _remove_docker_container(docker_client, net)
+        return None
+    return net
+
+
+def _start_task_holder(task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn,
+                       credentials_ip=None):
+    """Start the container whose network stack every container of an awsvpc task joins."""
+    task_arn = task["taskArn"]
+    image = _CREDS_IMAGE if credentials_ip else _PAUSE_IMAGE
+    _ensure_image(docker_client, image)
     kwargs = dict(
         detach=True,
         name=f"ministack-ecs-{task_id[:8]}-pause",
         labels=_task_container_labels(td, task_arn, cluster_arn, "~internal~ecs~pause"),
         network=ecs_network,
     )
+    if credentials_ip:
+        kwargs["cap_add"] = ["NET_ADMIN"]
+        kwargs["command"] = ["sh", "-c", _ROUTE_SCRIPT.format(ip=credentials_ip)]
     if not ministack_net_ip:
         kwargs["extra_hosts"] = {"host.docker.internal": "host-gateway"}
-    holder = docker_client.containers.run(_PAUSE_IMAGE, **kwargs)
+    holder = docker_client.containers.run(image, **kwargs)
     with resource_lock("ecs-task", task_arn):
         active = _task_is_active(task_arn, task)
         if active:
@@ -2256,11 +2334,16 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
         docker_ids = list(task.get("_docker_ids") or [])
         metadata_tokens = list(task.get("_metadata_tokens") or [])
         pause_id = task.pop("_pause_id", None)
+        credentials_id = task.pop("_credentials_id", None)
+        credentials_container_id = task.pop("_credentials_container_id", None)
+        net_holder_ids = task.pop("_net_holder_ids", None) or []
         task["_docker_ids"] = []
         task["_metadata_tokens"] = []
 
     for token in metadata_tokens:
         ecs_metadata.unregister_token(token)
+    if credentials_id:
+        imds.unregister_task_credentials(credentials_id)
 
     seen = set()
     if extra_container is not None:
@@ -2273,6 +2356,9 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
             _remove_docker_container(docker_client, docker_id)
     if pause_id:
         _remove_docker_container(docker_client or _get_docker(), pause_id)
+    for cid in [*net_holder_ids, credentials_container_id]:
+        if cid:
+            _remove_docker_container(docker_client or _get_docker(), cid)
 
 
 # The downward half of the lifecycle, and whether each state raises an event.
@@ -2405,7 +2491,7 @@ def _mark_task_running(task_arn, task):
     return True
 
 
-def _attach_started_container(task, container, index, metadata_token, ecs_network):
+def _attach_started_container(task, container, index, metadata_token, ecs_network, net_container=None):
     task_arn = task["taskArn"]
     container_id = container.id
     with resource_lock("ecs-task", task_arn):
@@ -2419,7 +2505,7 @@ def _attach_started_container(task, container, index, metadata_token, ecs_networ
     ecs_metadata.set_docker_id(metadata_token, container_id)
     # The container's own KnownStatus, not the task's: AWS reports them apart.
     ecs_metadata.set_container_status(metadata_token, "RUNNING")
-    _record_task_ip(task, container, ecs_network)
+    _record_task_ip(task, net_container or container, ecs_network)
     logger.info("ECS: started container %s for task %s", container_id, task_arn[:8])
     return True
 
@@ -2690,10 +2776,26 @@ def _start_task_worker(task, td, container_overrides, docker_client):
     except Exception:
         logger.debug("ECS: could not detect Ministack network, using default")
 
-    holder = None
-    if td.get("networkMode") == "awsvpc" and len(td.get("containerDefinitions", [])) > 1:
-        holder = _start_task_holder(
+    role_arn = (task.get("overrides") or {}).get("taskRoleArn") or td.get("taskRoleArn")
+    credentials_id = None
+    if role_arn:
+        credentials_id = new_uuid()
+        with resource_lock("ecs-task", task_arn):
+            task["_credentials_id"] = credentials_id
+        imds.register_task_credentials(credentials_id, task_arn, role_arn)
+
+    awsvpc = td.get("networkMode") == "awsvpc"
+    credentials_ip = None
+    if role_arn and td.get("networkMode") != "host":
+        credentials_ip = _start_task_credentials(
             task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn)
+        if credentials_ip is None:
+            _cleanup_task_resources(task, docker_client)
+            return
+    holder = None
+    if awsvpc and (len(td.get("containerDefinitions", [])) > 1 or credentials_ip):
+        holder = _start_task_holder(
+            task, td, docker_client, ecs_network, ministack_net_ip, task_id, cluster_arn, credentials_ip)
         if holder is None:
             _cleanup_task_resources(task, docker_client)
             return
@@ -2739,7 +2841,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         host_mode = td.get("networkMode") == "host"
         metadata_token = _register_metadata(
             task_arn, cluster_arn, td, cdef, launch_type, env,
-            host_mode, ministack_net_ip,
+            host_mode, ministack_net_ip, credentials_id, credentials_ip is not None,
         )
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2754,10 +2856,17 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             effective_cdef, td, env, port_bindings, ecs_network,
             host_mode, task_id, task_arn, ministack_net_ip, cluster_arn,
         )
-        if holder is not None:
+        net_container = holder
+        if holder is None and credentials_ip:
+            net_container = _start_container_net_holder(
+                task, td, docker_client, run_kwargs, credentials_ip, task_id, cluster_arn, cdef["name"])
+            if net_container is None:
+                _cleanup_task_resources(task, docker_client)
+                return
+        if net_container is not None:
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
-            run_kwargs["network_mode"] = f"container:{holder.id}"
+            run_kwargs["network_mode"] = f"container:{net_container.id}"
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2777,7 +2886,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         )
 
         if not _attach_started_container(
-                task, container, i, metadata_token, ecs_network):
+                task, container, i, metadata_token, ecs_network,
+                net_container if holder is None else None):
             _cleanup_task_resources(task, docker_client, container)
             return
         _start_awslogs_forwarder(container, effective_cdef, task_id)

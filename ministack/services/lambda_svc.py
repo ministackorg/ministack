@@ -1776,12 +1776,12 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             logger.warning("Lambda %s: SnapStart init failed at publish: %s",
                            name, exc)
             ver_config["State"] = "Failed"
-            ver_config["StateReason"] = str(exc)
+            ver_config["StateReason"] = "An error occurred during function initialization."
             ver_config["StateReasonCode"] = "FunctionError"
             return
         ver_config["State"] = "Active"
-        ver_config["StateReason"] = ""
-        ver_config["StateReasonCode"] = ""
+        ver_config.pop("StateReason", None)
+        ver_config.pop("StateReasonCode", None)
         ver_config["LastUpdateStatus"] = "Successful"
 
     ctx_snapshot = contextvars.copy_context()
@@ -3895,11 +3895,9 @@ def _schedule_state_transition(func_name: str, delay: float) -> None:
             ):
                 continue
             cfg["State"] = "Active"
-            cfg["StateReason"] = ""
-            cfg["StateReasonCode"] = ""
             cfg["LastUpdateStatus"] = "Successful"
-            cfg["LastUpdateStatusReason"] = ""
-            cfg["LastUpdateStatusReasonCode"] = ""
+            for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+                cfg.pop(key, None)
 
     ctx_snapshot = contextvars.copy_context()
     threading.Thread(target=ctx_snapshot.run, args=(_flip,), daemon=True).start()
