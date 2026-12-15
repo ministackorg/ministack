@@ -2632,6 +2632,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
         elif spec.service == "events":
             _dispatch_to_event_bus(spec, event, rule, target, target_input_payload, from_rule)
         elif spec.service == "states":
+            if from_rule:
+                _raise_if_role_denies_start_execution(arn, target)
             _dispatch_to_stepfunctions(arn, event_payload)
         elif not _target_matches_request_scope(spec, target):
             # AWS parity: EventBridge accepts cross-region SNS/SQS targets at PutTargets, then records a
@@ -2708,6 +2710,29 @@ def _raise_if_queue_denies_events(spec, rule):
         "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
         f"{spec} {reason} (Service: AmazonSQS; Status Code: 403; "
         f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
+
+
+def _raise_if_role_denies_start_execution(arn, target):
+    from ministack.app import AUTH
+    role_arn = target.get("RoleArn", "")
+    if not AUTH or not role_arn:
+        return
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
+    from ministack.services import iam as _iam
+
+    account = get_account_id()
+    role_name = role_arn.rsplit("/", 1)[-1]
+    role = _iam._roles.get_scoped(account, None, role_name)
+    if role is None or role.get("Arn") != role_arn:
+        return
+    principal = f"arn:aws:sts::{account}:assumed-role/{role_name}/{new_uuid().replace('-', '')}"
+    ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
+                      action="states:StartExecution", resource_arn=arn, region=get_region())
+    if evaluate(ctx, _gather_role_policies(role_name, account)).decision == "Deny":
+        raise _TargetDeliveryError(
+            "NO_PERMISSIONS", f"User: {principal} is not authorized to perform: states:StartExecution on resource: "
+            f"{arn} with an explicit deny in an identity-based policy (Service: AWSStepFunctions; Status Code: 400; "
+            f"Error Code: AccessDeniedException; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:
@@ -2827,7 +2852,7 @@ def _event_bus_target_denial(spec, event, rule, target):
 
 
 def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None, from_rule=True):
-    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE."""
+    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE, and NO_PERMISSIONS goes to the target's DLQ."""
     if not spec.resource.startswith("event-bus/"):
         logger.warning("EventBridge -> Event bus: unsupported event target ARN %s", spec)
         return
@@ -2841,6 +2866,8 @@ def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None,
             logger.warning("EventBridge -> Event bus %s: not delivered: the rule's own bus", target["Arn"])
             return
         code = _event_bus_hop_refusal(event, same_region) or _event_bus_target_denial(spec, event, rule, target)
+        if code == "NO_PERMISSIONS":
+            raise _TargetDeliveryError(code, "Lack of permissions to invoke cross account target.")
         if code:
             logger.warning("EventBridge -> Event bus %s: not delivered from rule %s: %s",
                            target["Arn"], rule.get("Arn"), code)
