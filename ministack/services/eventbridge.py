@@ -495,6 +495,10 @@ def _rule_key(rule_name: str, bus_name: str) -> str:
 
 _RATE_RE = re.compile(r"^rate\(\d+\s+(minute|minutes|hour|hours|day|days)\)$")
 
+# Captured on AWS: PutRule accepts a 2048-character pattern and refuses 2049. It counts the characters of the
+# string as sent, whitespace included; 2048 characters of 2148 UTF-8 bytes pass.
+_EVENT_PATTERN_MAX_SIZE = 2048
+
 
 def _validate_schedule_expression(expr: str) -> bool:
     if not expr:
@@ -529,6 +533,10 @@ def _put_rule(data):
     pattern_error = _event_pattern_error(event_pattern)
     if pattern_error:
         return _invalid_event_pattern(pattern_error)
+    if isinstance(event_pattern, str) and len(event_pattern) > _EVENT_PATTERN_MAX_SIZE:
+        return error_response_json(
+            "InvalidEventPatternException",
+            f"Parameter EventPattern for rule {name} exceeds limit of {_EVENT_PATTERN_MAX_SIZE}.", 400)
 
     arn = _rule_arn(name, bus)
     key = _rule_key(name, bus)
@@ -2625,6 +2633,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
         elif spec.service == "events":
             _dispatch_to_event_bus(spec, event, rule, target, target_input_payload, from_rule)
         elif spec.service == "states":
+            if from_rule:
+                _raise_if_role_denies_start_execution(arn, target)
             _dispatch_to_stepfunctions(arn, event_payload)
         elif not _target_matches_request_scope(spec, target):
             # AWS parity: EventBridge accepts cross-region SNS/SQS targets at PutTargets, then records a
@@ -2641,6 +2651,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
             _dispatch_to_lambda(arn, event_payload)
         elif spec.service == "sqs":
             if _foreign_queue_allows_role(spec, target.get("RoleArn", "")):
+                if from_rule:
+                    _raise_if_queue_denies_events(spec, rule)
                 _dispatch_to_sqs(spec, event_payload, target.get("SqsParameters") or {})
             else:
                 logger.warning("EventBridge: target %s not delivered: its queue policy does not allow %s",
@@ -2654,7 +2666,8 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
     except _TargetDeliveryError as failure:
         logger.warning("EventBridge: target %s not delivered: %s %s", arn, failure.code, failure.message)
         if from_rule:
-            _send_to_target_dlq(target, json.dumps(view.event_with_detail()), rule, failure)
+            # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
+            _send_to_target_dlq(target, event_payload, rule, failure)
     except Exception as e:
         logger.error("EventBridge target dispatch error for %s: %s", arn, e)
 
@@ -2679,6 +2692,51 @@ def _foreign_queue_allows_role(spec, role_arn: str) -> bool:
         region=spec.region,
     )
     return resource_policy_allows(found[0], ctx, same_account=False)
+
+
+def _raise_if_queue_denies_events(spec, rule):
+    """Under AUTH=true a queue in the rule's account takes the event only when its policy allows
+    events.amazonaws.com; otherwise the delivery fails with NO_PERMISSIONS (AWS capture)."""
+    from ministack.services import sqs as _sqs
+
+    account = get_account_id()
+    if spec.account_id != account:
+        return
+    decision = _sqs.queue_policy_decision(str(spec), "events.amazonaws.com", rule.get("Arn", ""), account)
+    if decision == "Allow":
+        return
+    reason = ("with an explicit deny in a resource-based policy" if decision == "Deny"
+              else "because no resource-based policy allows the sqs:sendmessage action")
+    raise _TargetDeliveryError(
+        "NO_PERMISSIONS", "User: events.amazonaws.com is not authorized to perform: sqs:sendmessage on resource: "
+        f"{spec} {reason} (Service: AmazonSQS; Status Code: 403; "
+        f"Error Code: AccessDenied; Request ID: {new_uuid()}; Proxy: null)")
+
+
+def _raise_if_role_denies_start_execution(arn, target):
+    from ministack.app import AUTH
+    role_arn = target.get("RoleArn", "")
+    if not AUTH or not role_arn:
+        return
+    from ministack.core.iam_evaluator import EvalContext, _gather_role_policies, evaluate
+    from ministack.services import iam as _iam
+
+    account = get_account_id()
+    role_name = role_arn.rsplit("/", 1)[-1]
+    role = _iam._roles.get_scoped(account, None, role_name)
+    if role is None or role.get("Arn") != role_arn:
+        return
+    principal = f"arn:aws:sts::{account}:assumed-role/{role_name}/{new_uuid().replace('-', '')}"
+    ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
+                      action="states:StartExecution", resource_arn=arn, region=get_region())
+    decision = evaluate(ctx, _gather_role_policies(role_name, account)).decision
+    if decision != "Allow":
+        reason = ("with an explicit deny in an identity-based policy" if decision == "Deny"
+                  else "because no identity-based policy allows the states:StartExecution action")
+        raise _TargetDeliveryError(
+            "NO_PERMISSIONS", f"User: {principal} is not authorized to perform: states:StartExecution on resource: "
+            f"{arn} {reason} (Service: AWSStepFunctions; Status Code: 400; "
+            f"Error Code: AccessDeniedException; Request ID: {new_uuid()}; Proxy: null)")
 
 
 def _target_matches_request_scope(spec, target=None) -> bool:
@@ -2798,7 +2856,7 @@ def _event_bus_target_denial(spec, event, rule, target):
 
 
 def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None, from_rule=True):
-    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE."""
+    """Forward ``event`` to the bus ``spec`` names, in its owner's account and region; a refusal is logged with AWS's ERROR_CODE, and NO_PERMISSIONS goes to the target's DLQ."""
     if not spec.resource.startswith("event-bus/"):
         logger.warning("EventBridge -> Event bus: unsupported event target ARN %s", spec)
         return
@@ -2812,6 +2870,8 @@ def _dispatch_to_event_bus(spec, event, rule, target, target_input_payload=None,
             logger.warning("EventBridge -> Event bus %s: not delivered: the rule's own bus", target["Arn"])
             return
         code = _event_bus_hop_refusal(event, same_region) or _event_bus_target_denial(spec, event, rule, target)
+        if code == "NO_PERMISSIONS":
+            raise _TargetDeliveryError(code, "Lack of permissions to invoke cross account target.")
         if code:
             logger.warning("EventBridge -> Event bus %s: not delivered from rule %s: %s",
                            target["Arn"], rule.get("Arn"), code)

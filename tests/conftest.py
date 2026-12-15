@@ -92,6 +92,16 @@ def sqs_policy_allow_s3(queue_arn, bucket, account):
                 "StringEquals": {"aws:SourceAccount": account}}}]}
 
 
+def sqs_policy_allow_events(queue_arn):
+    """Queue policy document letting EventBridge rules deliver to the queue; without it a rule cannot, even in the same account."""
+    return {
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "events", "Effect": "Allow",
+            "Principal": {"Service": "events.amazonaws.com"},
+            "Action": "sqs:SendMessage", "Resource": queue_arn}]}
+
+
 def sqs_policy_allow_sns(queue_arn, topic_arn):
     """Queue policy document letting one SNS topic fan out to the queue.
 
@@ -976,6 +986,11 @@ def codebuild():
 
 
 @pytest.fixture(scope="session")
+def codedeploy():
+    return make_client("codedeploy")
+
+
+@pytest.fixture(scope="session")
 def autoscaling():
     return make_client("autoscaling")
 
@@ -1012,6 +1027,36 @@ def cur():
 @pytest.fixture(scope="session")
 def budgets():
     return make_client("budgets")
+
+
+@pytest.fixture(scope="session")
+def vpclattice():
+    return make_client("vpc-lattice")
+
+
+@pytest.fixture(scope="session")
+def sagemaker():
+    return make_client("sagemaker")
+
+
+@pytest.fixture(scope="session")
+def featurestore():
+    return make_client("sagemaker-featurestore-runtime")
+
+
+@pytest.fixture(scope="session")
+def schemas():
+    return make_client("schemas")
+
+
+@pytest.fixture(scope="session")
+def amplifygen3():
+    return make_client("amplifygen3")
+
+
+@pytest.fixture(scope="session")
+def appautoscaling():
+    return make_client("application-autoscaling", {"parameter_validation": False})
 
 
 @pytest.fixture(scope="session")

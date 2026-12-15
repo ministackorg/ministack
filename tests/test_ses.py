@@ -2225,3 +2225,460 @@ def test_ses_events_setup_is_cleared_by_a_reset():
         with pytest.raises(ClientError) as exc:
             call(**kwargs)
         assert exc.value.response["Error"]["Code"] == "NotFoundException"
+
+
+_CW_DEST = {"DimensionConfigurations": [
+    {"DimensionName": "campaign", "DimensionValueSource": "messageTag", "DefaultDimensionValue": "none"}]}
+
+
+def _ses_v1_err(call, code, message, **kwargs):
+    with pytest.raises(ClientError) as exc:
+        call(**kwargs)
+    err = exc.value.response["Error"]
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert (err["Code"], err["Message"], err["Type"]) == (code, message, "Sender")
+    return exc.value.response
+
+
+@pytest.fixture
+def ses_v1_set(ses):
+    name = f"cs-ed-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    yield name
+    try:
+        ses.delete_configuration_set(ConfigurationSetName=name)
+    except ClientError:
+        pass
+
+
+def test_ses_v1_event_destination_lifecycle(ses, sns, ses_v1_set):
+    cs = ses_v1_set
+    topic = sns.create_topic(Name=f"ses-ed-{cs}")["TopicArn"]
+    ses.create_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "Enabled": True, "MatchingEventTypes": ["send", "bounce"], "CloudWatchDestination": _CW_DEST})
+    ses.create_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "sns", "MatchingEventTypes": ["reject", "complaint"], "SNSDestination": {"TopicARN": topic}})
+    dests = ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"]
+    assert dests == [
+        {"Name": "cw", "Enabled": True, "MatchingEventTypes": ["bounce", "send"], "CloudWatchDestination": _CW_DEST},
+        {"Name": "sns", "Enabled": False, "MatchingEventTypes": ["complaint", "reject"],
+         "SNSDestination": {"TopicARN": topic}},
+    ]
+    ses.update_configuration_set_event_destination(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["open"], "SNSDestination": {"TopicARN": topic}})
+    dests = ses.describe_configuration_set(
+        ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"]
+    assert [d["Name"] for d in dests] == ["sns", "cw"]
+    assert dests[1] == {"Name": "cw", "Enabled": False, "MatchingEventTypes": ["open"],
+                        "SNSDestination": {"TopicARN": topic}}
+    ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="cw")
+    ses.delete_configuration_set_event_destination(ConfigurationSetName=cs, EventDestinationName="sns")
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["eventDestinations"])
+    assert "EventDestinations" not in out
+    sns.delete_topic(TopicArn=topic)
+
+
+def test_ses_v1_event_destination_wire_shape(ses, ses_v1_set):
+    import urllib.request
+    ses.create_configuration_set_event_destination(ConfigurationSetName=ses_v1_set, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+    form = urlencode({"Action": "DescribeConfigurationSet", "Version": "2010-12-01",
+                      "ConfigurationSetName": ses_v1_set,
+                      "ConfigurationSetAttributeNames.member.1": "eventDestinations",
+                      "ConfigurationSetAttributeNames.member.2": "reputationOptions"}).encode()
+    req = urllib.request.Request(endpoint, data=form, headers={
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Authorization": "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/ses/aws4_request"})
+    body = urllib.request.urlopen(req).read().decode()
+    assert ("<DescribeConfigurationSetResult><EventDestinations><member><CloudWatchDestination>"
+            "<DimensionConfigurations><member><DefaultDimensionValue>none</DefaultDimensionValue>"
+            "<DimensionValueSource>messageTag</DimensionValueSource><DimensionName>campaign"
+            "</DimensionName></member></DimensionConfigurations></CloudWatchDestination>"
+            "<Name>cw</Name><Enabled>false</Enabled><MatchingEventTypes><member>send</member>"
+            "</MatchingEventTypes></member></EventDestinations>"
+            f"<ConfigurationSet><Name>{ses_v1_set}</Name></ConfigurationSet>"
+            "<ReputationOptions><SendingEnabled>true</SendingEnabled>"
+            "<ReputationMetricsEnabled>false</ReputationMetricsEnabled></ReputationOptions>"
+            "</DescribeConfigurationSetResult>") in body
+    form = urlencode({"Action": "DeleteConfigurationSetEventDestination", "Version": "2010-12-01",
+                      "ConfigurationSetName": ses_v1_set, "EventDestinationName": "nope"}).encode()
+    req = urllib.request.Request(endpoint, data=form, headers=req.headers)
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        urllib.request.urlopen(req)
+    assert (f"An event destination with name &lt;nope&gt; does not exist for configuration set "
+            f"&lt;{ses_v1_set}&gt;.") in exc.value.read().decode()
+
+
+def test_ses_v1_event_destination_errors(ses, ses_v1_set):
+    cs = ses_v1_set
+    create = ses.create_configuration_set_event_destination
+    _ses_v1_err(create, "ConfigurationSetDoesNotExist", "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set",
+                EventDestination={"Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    create(ConfigurationSetName=cs, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "EventDestinationAlreadyExists",
+                f"An event destination with name <cw> already exists for configuration set <{cs}>.",
+                ConfigurationSetName=cs,
+                EventDestination={"Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    for call in (ses.update_configuration_set_event_destination,):
+        _ses_v1_err(call, "EventDestinationDoesNotExist",
+                    f"An event destination with name <nope> does not exist for configuration set <{cs}>.",
+                    ConfigurationSetName=cs, EventDestination={
+                        "Name": "nope", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+        _ses_v1_err(call, "ConfigurationSetDoesNotExist", "Configuration set <nope-set> does not exist.",
+                    ConfigurationSetName="nope-set", EventDestination={
+                        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(ses.delete_configuration_set_event_destination, "EventDestinationDoesNotExist",
+                f"An event destination with name <nope> does not exist for configuration set <{cs}>.",
+                ConfigurationSetName=cs, EventDestinationName="nope")
+    _ses_v1_err(ses.delete_configuration_set_event_destination, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set", EventDestinationName="cw")
+    bad = [
+        ({"Name": "none", "MatchingEventTypes": ["send"]},
+         "InvalidParameterValue", "Event destination is not provided."),
+        ({"Name": "two", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST,
+          "SNSDestination": {"TopicARN": "arn:aws:sns:us-east-1:000000000000:t"}},
+         "InvalidParameterValue", "Please provide only one destination with each request. Either a Firehose "
+                                  "Destination or a Cloudwatch Destination or an SNS Destination."),
+        ({"Name": "bad name", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST},
+         "InvalidParameterValue",
+         "Invalid event destination name <bad name>: only alphanumeric ASCII characters, '_', and '-' are allowed."),
+        ({"Name": "n" * 65, "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST},
+         "InvalidParameterValue", "Event destination name cannot exceed 64 characters."),
+        ({"Name": "dimbad", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": [
+            {"DimensionName": "bad name!", "DimensionValueSource": "messageTag", "DefaultDimensionValue": "none"}]}},
+         "InvalidParameterValue",
+         'Invalid dimension name <bad name!>: only alphanumeric ASCII characters, "_", and "-" are allowed.'),
+        ({"Name": "dimdef", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": [
+            {"DimensionName": "campaign", "DimensionValueSource": "messageTag",
+             "DefaultDimensionValue": "bad value!"}]}},
+         "InvalidParameterValue", 'Invalid default value <bad value!> for dimension <campaign>: only alphanumeric '
+                                  'ASCII characters, "_", "@", ".", and "-" are allowed.'),
+        ({"Name": "nodims", "MatchingEventTypes": ["send"], "CloudWatchDestination": {"DimensionConfigurations": []}},
+         "InvalidParameterValue", "CloudWatch dimension configuration list cannot be empty."),
+        ({"Name": "sns3", "MatchingEventTypes": ["send"], "SNSDestination": {"TopicARN": "nope"}},
+         "InvalidSNSDestination",
+         "Invalid SNS topic ARN <nope> should have the form <arn:aws:sns:region:[account-id]:[topic-name]>"),
+        ({"Name": "sns2", "MatchingEventTypes": ["send"],
+          "SNSDestination": {"TopicARN": "arn:aws:sns:us-east-1:000000000000:nope-topic-ed"}},
+         "InvalidSNSDestination", "SNS topic <arn:aws:sns:us-east-1:000000000000:nope-topic-ed> not found."),
+        ({"Name": "fh", "MatchingEventTypes": ["send"], "KinesisFirehoseDestination": {
+            "IAMRoleARN": "arn:aws:iam::000000000000:role/nope-role-ed",
+            "DeliveryStreamARN": "arn:aws:firehose:us-east-1:000000000000:deliverystream/nope"}},
+         "InvalidFirehoseDestination", "Could not assume IAM role <arn:aws:iam::000000000000:role/nope-role-ed>."),
+    ]
+    for dest, code, message in bad:
+        _ses_v1_err(create, code, message, ConfigurationSetName=cs, EventDestination=dest)
+
+
+def test_ses_v1_event_destination_validation_errors(ses_v1_set):
+    from conftest import make_client
+    raw = make_client("ses", {"parameter_validation": False})
+    create = raw.create_configuration_set_event_destination
+    _ses_v1_err(create, "InvalidParameterValue", "At least one event type must be specified.",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "empty", "MatchingEventTypes": [], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "ValidationError",
+                "1 validation error detected: Value at 'eventDestination.matchingEventTypes' failed to satisfy "
+                "constraint: Member must satisfy constraint: [Member must satisfy enum value set: "
+                "[click, bounce, send, open, complaint, delivery, renderingFailure, reject]]",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "badtype", "MatchingEventTypes": ["nope"], "CloudWatchDestination": _CW_DEST})
+    _ses_v1_err(create, "ValidationError",
+                "1 validation error detected: Value at "
+                "'eventDestination.cloudWatchDestination.dimensionConfigurations.2.member.dimensionValueSource' "
+                "failed to satisfy constraint: Member must satisfy enum value set: [linkTag, emailHeader, messageTag]",
+                ConfigurationSetName=ses_v1_set,
+                EventDestination={"Name": "dimsrc", "MatchingEventTypes": ["send"], "CloudWatchDestination": {
+                    "DimensionConfigurations": [
+                        _CW_DEST["DimensionConfigurations"][0],
+                        {"DimensionName": "c2", "DimensionValueSource": "nope", "DefaultDimensionValue": "none"}]}})
+    _ses_v1_err(raw.put_configuration_set_delivery_options, "ValidationError",
+                "1 validation error detected: Value at 'deliveryOptions.tlsPolicy' failed to satisfy constraint: "
+                "Member must satisfy enum value set: [Optional, Require]",
+                ConfigurationSetName=ses_v1_set, DeliveryOptions={"TlsPolicy": "nope"})
+    _ses_v1_err(raw.describe_configuration_set, "ValidationError",
+                "1 validation error detected: Value at 'configurationSetAttributeNames' failed to satisfy constraint: "
+                "Member must satisfy constraint: [Member must satisfy enum value set: "
+                "[reputationOptions, trackingOptions, deliveryOptions, eventDestinations]]",
+                ConfigurationSetName=ses_v1_set, ConfigurationSetAttributeNames=["nope"])
+
+
+def test_ses_v1_event_destination_firehose_and_all_types(ses, iam, ses_v1_set):
+    role = f"ses-fh-{ses_v1_set}"
+    role_arn = iam.create_role(RoleName=role, AssumeRolePolicyDocument=json.dumps({
+        "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ses.amazonaws.com"},
+                                                "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    fh = {"IAMRoleARN": role_arn, "DeliveryStreamARN": "arn:aws:firehose:us-east-1:000000000000:deliverystream/s"}
+    ses.create_configuration_set_event_destination(ConfigurationSetName=ses_v1_set, EventDestination={
+        "Name": "fh", "MatchingEventTypes": ["send", "reject", "bounce", "complaint", "delivery", "open", "click",
+                                             "renderingFailure"], "KinesisFirehoseDestination": fh})
+    dest = ses.describe_configuration_set(
+        ConfigurationSetName=ses_v1_set, ConfigurationSetAttributeNames=["eventDestinations"])["EventDestinations"][0]
+    assert dest == {"Name": "fh", "Enabled": False, "KinesisFirehoseDestination": fh, "MatchingEventTypes": [
+        "bounce", "click", "complaint", "delivery", "open", "reject", "renderingFailure", "send"]}
+    iam.delete_role(RoleName=role)
+
+
+def test_ses_v1_delivery_options_and_describe_attributes(ses, ses_v1_set):
+    cs = ses_v1_set
+    out = ses.describe_configuration_set(ConfigurationSetName=cs)
+    assert {k for k in out if k != "ResponseMetadata"} == {"ConfigurationSet"}
+    all_attrs = ["eventDestinations", "trackingOptions", "deliveryOptions", "reputationOptions"]
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=all_attrs)
+    out.pop("ResponseMetadata")
+    assert out == {"ConfigurationSet": {"Name": cs},
+                   "ReputationOptions": {"SendingEnabled": True, "ReputationMetricsEnabled": False}}
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Require"})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert out["DeliveryOptions"] == {"TlsPolicy": "Require"}
+    assert "ReputationOptions" not in out
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Optional"})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert out["DeliveryOptions"] == {"TlsPolicy": "Optional"}
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={})
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert "DeliveryOptions" not in out
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs, DeliveryOptions={"TlsPolicy": "Require"})
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=cs)
+    out = ses.describe_configuration_set(ConfigurationSetName=cs, ConfigurationSetAttributeNames=["deliveryOptions"])
+    assert "DeliveryOptions" not in out
+    _ses_v1_err(ses.put_configuration_set_delivery_options, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.",
+                ConfigurationSetName="nope-set", DeliveryOptions={"TlsPolicy": "Require"})
+    _ses_v1_err(ses.describe_configuration_set, "ConfigurationSetDoesNotExist",
+                "Configuration set <nope-set> does not exist.", ConfigurationSetName="nope-set")
+
+
+def test_ses_v1_delete_configuration_set_drops_destinations(ses):
+    name = f"cs-drop-{_uuid_mod.uuid4().hex[:8]}"
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    ses.create_configuration_set_event_destination(ConfigurationSetName=name, EventDestination={
+        "Name": "cw", "MatchingEventTypes": ["send"], "CloudWatchDestination": _CW_DEST})
+    ses.put_configuration_set_delivery_options(ConfigurationSetName=name, DeliveryOptions={"TlsPolicy": "Require"})
+    ses.delete_configuration_set(ConfigurationSetName=name)
+    ses.create_configuration_set(ConfigurationSet={"Name": name})
+    out = ses.describe_configuration_set(ConfigurationSetName=name,
+                                         ConfigurationSetAttributeNames=["eventDestinations", "deliveryOptions"])
+    assert "EventDestinations" not in out and "DeliveryOptions" not in out
+    ses.delete_configuration_set(ConfigurationSetName=name)
+
+
+def _ses_sends(auth_enabled, allowed, call):
+    """Under AUTH a refused send answers 403; an allowed one (and every send without AUTH) gets a MessageId."""
+    if allowed or not auth_enabled:
+        assert call()["MessageId"]
+        return None
+    with pytest.raises(ClientError) as exc:
+        call()
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    return exc.value.response["Error"]
+
+
+@pytest.mark.auth_contract
+def test_ses_v2_send_condition_keys_contract(auth_enabled, iam_user, sesv2):
+    """ses:FromAddress (address only, case kept), ses:FromDisplayName, ses:Recipients (To, Cc, Bcc),
+    ses:FeedbackAddress and ses:ApiVersion, as captured on AWS; a Raw send is ses:SendRawEmail."""
+    domain = f"keys-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    sender, other, bounce, sim = f"noreply@{domain}", f"other@{domain}", f"bounce@{domain}", "ok@simulator.example"
+    sesv2.create_email_identity(EmailIdentity=domain)
+
+    def client(condition, deny=None, actions="ses:SendEmail"):
+        statements = [{"Effect": "Allow", "Action": actions, "Resource": "*", "Condition": condition}]
+        if deny:
+            statements = [{"Effect": "Allow", "Action": actions, "Resource": "*"},
+                          {"Effect": "Deny", "Action": actions, "Resource": "*", "Condition": deny}]
+        return iam_user(policy={"Version": "2012-10-17", "Statement": statements}).client("sesv2")
+
+    def send(c, frm=sender, to=(sim,), cc=(), raw=False, **extra):
+        dest = {"ToAddresses": list(to), **({"CcAddresses": list(cc)} if cc else {})}
+        content = ({"Raw": {"Data": f"From: {frm}\r\nTo: {sim}\r\nSubject: t\r\n\r\nb\r\n".encode()}} if raw
+                   else {"Simple": {"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}}})
+        return lambda: c.send_email(FromEmailAddress=frm, Destination=dest, Content=content, **extra)
+
+    try:
+        c = client({"StringEquals": {"ses:FromAddress": sender}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, True, send(c, frm=f"Sender <{sender}>"))
+        _ses_sends(auth_enabled, False, send(c, frm=sender.replace("noreply", "NoReply")))
+        error = _ses_sends(auth_enabled, False, send(c, frm=other))
+        if error:
+            assert error["Message"].endswith(f"to perform 'ses:SendEmail' on resource "
+                                             f"'arn:aws:ses:us-east-1:000000000000:identity/{other}'")
+        c = client(None, deny={"StringNotEquals": {"ses:FromAddress": sender}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, False, send(c, frm=other))
+        c = client({"ForAllValues:StringLike": {"ses:Recipients": "*@simulator.example"}})
+        _ses_sends(auth_enabled, True, send(c))
+        _ses_sends(auth_enabled, False, send(c, to=(sim, other)))
+        _ses_sends(auth_enabled, False, send(c, cc=(other,)))
+        c = client({"StringEquals": {"ses:FromDisplayName": "Sender"}})
+        _ses_sends(auth_enabled, True, send(c, frm=f'"Sender" <{sender}>'))
+        _ses_sends(auth_enabled, False, send(c))
+        _ses_sends(auth_enabled, False, send(c, frm=f"Other <{sender}>"))
+        c = client({"StringEquals": {"ses:FeedbackAddress": bounce}})
+        _ses_sends(auth_enabled, True, send(c, FeedbackForwardingEmailAddress=bounce))
+        _ses_sends(auth_enabled, False, send(c))
+        c = client({"StringEquals": {"ses:ApiVersion": "2"}})
+        _ses_sends(auth_enabled, True, send(c))
+        c = client({"StringEquals": {"ses:FromAddress": sender}})
+        error = _ses_sends(auth_enabled, False, send(c, raw=True))
+        if error:
+            assert "'ses:SendRawEmail'" in error["Message"]
+        c = client({"StringEquals": {"ses:FromAddress": sender}}, actions="ses:SendRawEmail")
+        _ses_sends(auth_enabled, True, send(c, raw=True))
+    finally:
+        sesv2.delete_email_identity(EmailIdentity=domain)
+
+
+@pytest.mark.auth_contract
+def test_ses_v1_send_email_api_version_contract(auth_enabled, iam_user, ses):
+    """v1 SendEmail carries ses:ApiVersion "1" and is authorized on the Source address's identity; its denial is
+    AccessDenied naming both ARNs in quotes (AWS capture)."""
+    sender = f"noreply@v1-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    ses.verify_email_identity(EmailAddress=sender)
+
+    def client(version):
+        return iam_user(policy={"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Action": "ses:SendEmail", "Resource": "*",
+            "Condition": {"StringEquals": {"ses:ApiVersion": version, "ses:FromAddress": sender}}}]})
+
+    def send(c):
+        return lambda: c.client("ses").send_email(Source=sender, Destination={"ToAddresses": ["to@example.com"]},
+                                                  Message={"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}})
+    try:
+        _ses_sends(auth_enabled, True, send(client("1")))
+        denied = client("2")
+        error = _ses_sends(auth_enabled, False, send(denied))
+        if error:
+            assert error["Code"] == "AccessDenied"
+            assert error["Message"] == (f"User '{denied.arn}' is not authorized to perform 'ses:SendEmail' on resource "
+                                        f"'arn:aws:ses:us-east-1:000000000000:identity/{sender}'")
+    finally:
+        ses.delete_identity(Identity=sender)
+
+
+def test_ses_v2_email_identity_policies(sesv2):
+    """Create/Get/Update/DeleteEmailIdentityPolicy, with the answers captured on AWS."""
+    domain = f"pol-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    arn = f"arn:aws:ses:us-east-1:000000000000:identity/{domain}"
+    policy = {"Version": "2012-10-17", "Statement": [{
+        "Sid": "One", "Effect": "Allow", "Principal": {"Service": "cognito-idp.amazonaws.com"},
+        "Action": ["ses:SendEmail", "ses:SendRawEmail"], "Resource": arn}]}
+    sesv2.create_email_identity(EmailIdentity=domain)
+    try:
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {}
+        sesv2.create_email_identity_policy(EmailIdentity=domain, PolicyName="P1", Policy=json.dumps(policy, indent=2))
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P1",
+                            Policy=json.dumps(policy)) == ("AlreadyExistsException", "Policy <P1> already exists")
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {
+            "P1": json.dumps(policy, separators=(",", ":"))}
+        updated = {**policy, "Statement": [{**policy["Statement"][0], "Sid": "Two"}]}
+        sesv2.update_email_identity_policy(EmailIdentity=domain, PolicyName="P1", Policy=json.dumps(updated))
+        assert _sesv2_error(sesv2.update_email_identity_policy, EmailIdentity=domain, PolicyName="Missing",
+                            Policy=json.dumps(policy)) == ("NotFoundException", "Policy <Missing> does not exist")
+        assert sesv2.get_email_identity(EmailIdentity=domain)["Policies"] == {
+            "P1": json.dumps(updated, separators=(",", ":"))}
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P2",
+                            Policy="not json") == ("BadRequestException", "Unable to parse policy.")
+        other = {**policy, "Statement": [{**policy["Statement"][0],
+                                          "Resource": "arn:aws:ses:us-east-1:000000000000:identity/other.example.com"}]}
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="P2",
+                            Policy=json.dumps(other)) == ("BadRequestException", (
+                                f"Expected the resource to be '{arn}' but was "
+                                "'arn:aws:ses:us-east-1:000000000000:identity/other.example.com'."))
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=domain, PolicyName="a b",
+                            Policy=json.dumps(policy))[1].startswith("PolicyName is invalid.")
+        assert _sesv2_error(sesv2.create_email_identity_policy, EmailIdentity=f"none-{domain}", PolicyName="P1",
+                            Policy=json.dumps(policy)) == (
+                                "NotFoundException", f"Email identity <none-{domain}> does not exist.")
+        sesv2.delete_email_identity_policy(EmailIdentity=domain, PolicyName="P1")
+        assert _sesv2_error(sesv2.delete_email_identity_policy, EmailIdentity=domain, PolicyName="P1") == (
+            "NotFoundException", "Policy <P1> does not exist")
+        assert sesv2.get_email_identity_policies(EmailIdentity=domain)["Policies"] == {}
+    finally:
+        sesv2.delete_email_identity(EmailIdentity=domain)
+
+
+def test_ses_v2_send_email_refuses_a_missing_configuration_set_or_tenant(sesv2):
+    """A SendEmail naming a configuration set or tenant that does not exist is 404, the set checked first."""
+    sender = f"noreply@nf-{_uuid_mod.uuid4().hex[:8]}.example.com"
+    args = {"FromEmailAddress": sender, "Destination": {"ToAddresses": ["to@example.com"]},
+            "Content": {"Simple": {"Subject": {"Data": "t"}, "Body": {"Text": {"Data": "b"}}}}}
+    assert _sesv2_error(sesv2.send_email, ConfigurationSetName="nf-set-none", **args) == (
+        "NotFoundException", "Configuration set <nf-set-none> does not exist.")
+    assert _sesv2_error(sesv2.send_email, TenantName="nf-tenant-none", **args) == (
+        "NotFoundException", "Tenant nf-tenant-none for AwsAccountId 000000000000 not found.")
+    assert _sesv2_error(sesv2.send_email, ConfigurationSetName="nf-set-none", TenantName="nf-tenant-none",
+                        **args)[1] == "Configuration set <nf-set-none> does not exist."
+
+
+@pytest.mark.auth_contract
+def test_ses_v2_tenant_calls_are_authorized_on_the_tenant_contract(auth_enabled, iam_user, sesv2):
+    """A tenant call is authorized on the tenant's ARN (named bare in the denial, * when it does not exist); an
+    association also on the resource ARN; CreateTenant on tenant/<name>/* (AWS capture)."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    a, b, c = f"t-{uid}-a", f"t-{uid}-b", f"t-{uid}-c"
+    domain = f"tn-{uid}.example.com"
+    identity = f"arn:aws:ses:us-east-1:000000000000:identity/{domain}"
+    sesv2.create_email_identity(EmailIdentity=domain)
+    arn_a = sesv2.create_tenant(TenantName=a)["TenantArn"]
+    sesv2.create_tenant(TenantName=b)
+
+    def user(*statements):
+        return iam_user(policy={"Version": "2012-10-17", "Statement": list(statements)})
+
+    def denied(u, call, action, resource):
+        if not auth_enabled:
+            return
+        with pytest.raises(ClientError) as exc:
+            call()
+        assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+        assert exc.value.response["Error"]["Message"] == (
+            f"User: {u.arn} is not authorized to perform: ses:{action} on resource: {resource} "
+            f"because no identity-based policy allows the ses:{action} action")
+    try:
+        for resource in (arn_a, f"arn:aws:ses:us-east-1:000000000000:tenant/{a}/*"):
+            reader = user({"Effect": "Allow", "Action": ["ses:GetTenant", "ses:ListTenantResources"],
+                           "Resource": resource})
+            s = reader.client("sesv2")
+            s.get_tenant(TenantName=a)
+            s.list_tenant_resources(TenantName=a)
+            denied(reader, lambda: s.get_tenant(TenantName=b), "GetTenant", b)
+            denied(reader, lambda: s.list_tenant_resources(TenantName=b), "ListTenantResources", b)
+        half = user({"Effect": "Allow", "Action": "ses:CreateTenantResourceAssociation", "Resource": arn_a})
+        denied(half, lambda: half.client("sesv2").create_tenant_resource_association(TenantName=a, ResourceArn=identity),
+               "CreateTenantResourceAssociation", identity)
+        manager = user({"Effect": "Allow", "Action": ["ses:CreateTenantResourceAssociation",
+                                                      "ses:DeleteTenantResourceAssociation"],
+                        "Resource": [arn_a, identity]},
+                       {"Effect": "Allow", "Action": "ses:ListResourceTenants", "Resource": identity},
+                       {"Effect": "Allow", "Action": ["ses:CreateTenant", "ses:DeleteTenant"],
+                        "Resource": f"arn:aws:ses:us-east-1:000000000000:tenant/{c}*"})
+        m = manager.client("sesv2")
+        m.create_tenant_resource_association(TenantName=a, ResourceArn=identity)
+        assert [t["TenantName"] for t in m.list_resource_tenants(ResourceArn=identity)["ResourceTenants"]] == [a]
+        m.delete_tenant_resource_association(TenantName=a, ResourceArn=identity)
+        denied(manager, lambda: m.create_tenant_resource_association(TenantName=b, ResourceArn=identity),
+               "CreateTenantResourceAssociation", b)
+        m.create_tenant(TenantName=c)
+        m.delete_tenant(TenantName=c)
+        denied(manager, lambda: m.delete_tenant(TenantName=b), "DeleteTenant", b)
+        nobody = user({"Effect": "Allow", "Action": "sts:GetCallerIdentity", "Resource": "*"})
+        n = nobody.client("sesv2")
+        denied(nobody, lambda: n.get_tenant(TenantName=f"{a}-none"), "GetTenant", "*")
+        denied(nobody, lambda: n.create_tenant(TenantName=c), "CreateTenant",
+               f"arn:aws:ses:us-east-1:000000000000:tenant/{c}/*")
+        denied(nobody, lambda: n.list_resource_tenants(ResourceArn=identity), "ListResourceTenants", identity)
+        denied(nobody, lambda: n.list_tenants(), "ListTenants", "*")
+    finally:
+        for name in (a, b, c):
+            try:
+                sesv2.delete_tenant(TenantName=name)
+            except ClientError:
+                pass
+        sesv2.delete_email_identity(EmailIdentity=domain)

@@ -595,6 +595,11 @@ _pending_user_auth = {}   # token -> {pool_id, client_id, username, redirect_uri
                           #           code_challenge_method, available_challenges, expires_at}
 _USER_AUTH_SESSION_TTL = 300  # 5 minutes
 
+# Managed-login sign-in sessions behind the `cognito` cookie: a later /oauth2/authorize for any client of the same
+# pool skips the form for an hour (AWS capture). Plain dict for the same reason as above.
+_hosted_sessions = {}   # token -> {pool_id, username, expires_at}
+_HOSTED_SESSION_TTL = 3600
+
 # Hosted UI MFA sessions after a password: a TOTP or SMS challenge, or TOTP
 # enrolment where the pool requires MFA. Plain dict for the same reason as above.
 # They last the client's AuthSessionValidity, as AWS's `cognito` cookie does.
@@ -2711,8 +2716,10 @@ _UNSIGNED_IDP_ACTIONS = {
     "GetTokensFromRefreshToken",
     "GetUser",
     "GetUserAttributeVerificationCode",
+    "GetUserAuthFactors",
     "GlobalSignOut",
     "InitiateAuth",
+    "ListWebAuthnCredentials",
     "ResendConfirmationCode",
     "RespondToAuthChallenge",
     "RevokeToken",
@@ -2966,6 +2973,7 @@ async def _dispatch_idp(action: str, data: dict):
         "AdminCreateUser": _admin_create_user,
         "AdminDeleteUser": _admin_delete_user,
         "AdminGetUser": _admin_get_user,
+        "AdminGetUserAuthFactors": _admin_get_user_auth_factors,
         "ListUsers": _list_users,
         "AdminSetUserPassword": _admin_set_user_password,
         "AdminUpdateUserAttributes": _admin_update_user_attributes,
@@ -2996,6 +3004,8 @@ async def _dispatch_idp(action: str, data: dict):
         "ConfirmForgotPassword": _confirm_forgot_password,
         "ChangePassword": _change_password,
         "GetUser": _get_user,
+        "GetUserAuthFactors": _get_user_auth_factors,
+        "ListWebAuthnCredentials": _list_web_authn_credentials,
         "UpdateUserAttributes": _update_user_attributes,
         "GetUserAttributeVerificationCode": _get_user_attribute_verification_code,
         "VerifyUserAttribute": _verify_user_attribute,
@@ -5490,7 +5500,8 @@ def _mfa_challenge_for_user(pool: dict, user: dict, pid: str, username: str) -> 
         return None
     enabled_mfa = user.get("_mfa_enabled", [])
     # A TOTP enrolled on the hosted page signs in with a code too, though it sets no MFA preference.
-    has_totp = "SOFTWARE_TOKEN_MFA" in enabled_mfa or bool(user.get("_totp_hosted") and user.get("_totp_secret"))
+    has_totp = "SOFTWARE_TOKEN_MFA" in enabled_mfa or bool(
+        user.get("_totp_secret") and (user.get("_totp_hosted") or mfa_config == "ON"))
     # OPTIONAL: only challenge if user has TOTP set up
     if mfa_config == "OPTIONAL" and not has_totp:
         return None
@@ -6706,6 +6717,53 @@ def _get_user(data):
     return json_response(out)
 
 
+def _auth_factors_out(user):
+    # AWS lists EMAIL_OTP for any email attribute, verified or not, whatever the pool's sign-in policy.
+    factors = []
+    if user.get("_password"):
+        factors.append("PASSWORD")
+    if _attr_list_to_dict(user.get("Attributes", [])).get("email"):
+        factors.append("EMAIL_OTP")
+    if user.get("_totp_secret"):
+        factors.append("SOFTWARE_TOKEN")
+    out = {"Username": user["Username"], "ConfiguredUserAuthFactors": factors}
+    if user.get("_preferred_mfa"):
+        out["PreferredMfaSetting"] = user["_preferred_mfa"]
+    if user.get("_mfa_enabled"):
+        out["UserMFASettingList"] = user["_mfa_enabled"]
+    return out
+
+
+def _get_user_auth_factors(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    user, _pool = _user_pool_for_access_token(access_token)
+    if not user:
+        return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
+    return json_response(_auth_factors_out(user))
+
+
+def _admin_get_user_auth_factors(data):
+    pool, err = _resolve_pool(data.get("UserPoolId"))
+    if err:
+        return err
+    user, err = _resolve_user(pool, data.get("Username"))
+    if err:
+        return err
+    return json_response(_auth_factors_out(user))
+
+
+def _list_web_authn_credentials(data):
+    access_token = data.get("AccessToken", "")
+    if not access_token:
+        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
+    user, _pool = _user_pool_for_access_token(access_token)
+    if not user:
+        return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
+    return json_response({"Credentials": []})
+
+
 def _update_user_attributes(data):
     access_token = data.get("AccessToken", "")
     if not access_token:
@@ -7839,10 +7897,12 @@ def _verify_software_token(data):
         user["_totp_secret"] = secret
         user.pop("_totp_pending_secret", None)
         user.pop("_totp_device_name", None)
-        user.setdefault("_mfa_enabled", [])
-        if "SOFTWARE_TOKEN_MFA" not in user["_mfa_enabled"]:
-            user["_mfa_enabled"].append("SOFTWARE_TOKEN_MFA")
-        user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
+        # With an access token AWS only verifies: TOTP stays off until SetUserMFAPreference (capture, eu-north-1).
+        if owner:
+            user.setdefault("_mfa_enabled", [])
+            if "SOFTWARE_TOKEN_MFA" not in user["_mfa_enabled"]:
+                user["_mfa_enabled"].append("SOFTWARE_TOKEN_MFA")
+            user["_preferred_mfa"] = "SOFTWARE_TOKEN_MFA"
     if session:
         _totp_session_secrets.pop(session, None)
 
@@ -8394,6 +8454,12 @@ def handle_oauth2_authorize(method, path, headers, query_params):
         return pkce_error
 
     resource = _qp(query_params, "resource") if _binds_resource(pool, headers) else ""
+    # A live sign-in session of this pool skips the form, for any of its clients and any prompt (AWS capture).
+    session_user = _hosted_session_user(headers, pool_id)
+    if session_user:
+        return _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, session_user, nonce,
+                                         code_challenge, code_challenge_method, state, resource=resource,
+                                         from_session=True)
     if _use_choice_based_ui(client):
         html_body = _username_page_html(
             client_id, redirect_uri, scope, state, response_type,
@@ -8833,7 +8899,8 @@ def _hosted_mfa_kind(pool, user):
     if mfa == "OFF":
         return None
     enabled = user.get("_mfa_enabled") or []
-    totp = bool(user.get("_totp_secret")) and ("SOFTWARE_TOKEN_MFA" in enabled or user.get("_totp_hosted"))
+    totp = bool(user.get("_totp_secret")) and ("SOFTWARE_TOKEN_MFA" in enabled or user.get("_totp_hosted")
+                                               or mfa == "ON")
     sms = "SMS_MFA" in enabled
     if totp and sms:
         return "sms" if user.get("_preferred_mfa") == "SMS_MFA" else "verify"
@@ -9056,9 +9123,62 @@ def _handle_confirm_forgot_password_submit(form):
     return _sign_in_again(oauth)
 
 
+def _session_cookie(token=None):
+    """The `cognito` session cookie as AWS sets it on a managed-login sign-in, or as /logout clears it (AWS capture);
+    `_cookie_domain` adds the Domain."""
+    if not token:
+        return 'cognito=""; Expires=Thu, 01-Jan-1970 00:00:10 GMT; Path=/; Secure; HttpOnly; SameSite=Lax'
+    expires = time.strftime("%a, %d-%b-%Y %H:%M:%S GMT", time.gmtime(time.time() + _HOSTED_SESSION_TTL))
+    return (f"cognito={token}; Version=1; Max-Age={_HOSTED_SESSION_TTL}; Expires={expires}; Path=/; Secure; "
+            "HttpOnly; SameSite=Lax")
+
+
+def _cookie_domain(response, headers):
+    """Scope a `cognito` Set-Cookie to the host the browser used, as AWS scopes it to the domain's host."""
+    status, out, body = response
+    cookie = (out or {}).get("Set-Cookie", "")
+    host = ((headers or {}).get("host") or "").strip()
+    if cookie.startswith("cognito=") and re.fullmatch(r"[A-Za-z0-9.-]+(:\d+)?|\[[0-9A-Fa-f:.]+\](:\d+)?", host):
+        host = host.rsplit("]", 1)[0] + "]" if host.startswith("[") else host.split(":", 1)[0]
+        name_value, rest = cookie.split("; ", 1)
+        if rest.startswith("Version=1; "):
+            name_value, rest = f"{name_value}; Version=1", rest[len("Version=1; "):]
+        out = {**out, "Set-Cookie": f"{name_value}; Domain={host}; {rest}"}
+    return status, out, body
+
+
+def _session_token(headers):
+    from http.cookies import CookieError, SimpleCookie
+
+    jar = SimpleCookie()
+    try:
+        jar.load((headers or {}).get("cookie", ""))
+    except CookieError:
+        return ""
+    return jar["cognito"].value if "cognito" in jar else ""
+
+
+def _hosted_session_user(headers, pool_id):
+    """The username of a live sign-in session of ``pool_id`` the request's `cognito` cookie carries, or None."""
+    token = _session_token(headers)
+    session = _hosted_sessions.get(token) if token else None
+    if not session:
+        return None
+    if time.time() >= session["expires_at"]:
+        _hosted_sessions.pop(token, None)
+        return None
+    if session["pool_id"] != pool_id:
+        return None
+    user = (_user_pools.get(pool_id) or {}).get("_users", {}).get(session["username"])
+    if not user or not user.get("Enabled", True):
+        return None
+    return session["username"]
+
+
 def _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, username, nonce,
-                               code_challenge, code_challenge_method, state, resource=""):
-    """Mint an authorization code and build the 302 redirect response for the Hosted UI."""
+                               code_challenge, code_challenge_method, state, resource="", from_session=False):
+    """Mint an authorization code and build the 302 redirect response for the Hosted UI. A sign-in (not a session
+    reuse) also sets the `cognito` session cookie."""
     client = _find_pool_by_client_id(client_id)[2] or {}
     if redirect_uri not in client.get("CallbackURLs", []):
         return _oauth2_error("invalid_request", f"redirect_uri is not allowed: {redirect_uri}")
@@ -9067,7 +9187,7 @@ def _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, username,
         return pkce_error
     user = (_user_pools.get(pool_id) or {}).get("_users", {}).get(username)
     try:
-        if user:
+        if user and not from_session:
             _apply_postauth_trigger(pool_id, client_id, user, None)
     except (_PreTokenRejected, _PreTokenUnavailable, _PostAuthenticationInvalid) as e:
         # No code: AWS sends the browser back to /login, which answers 401 with the trigger's error (eu-north-1, 2026-11-20).
@@ -9093,7 +9213,15 @@ def _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, username,
     if state:
         location += f"&state={quote(state)}"
 
-    return 302, {"Location": location, "Cache-Control": "no-store"}, b""
+    headers = {"Location": location, "Cache-Control": "no-store"}
+    if not from_session:
+        now = time.time()
+        for stale in [t for t, rec in _hosted_sessions.items() if now >= rec["expires_at"]]:
+            _hosted_sessions.pop(stale, None)
+        token = secrets.token_urlsafe(32)
+        _hosted_sessions[token] = {"pool_id": pool_id, "username": username, "expires_at": now + _HOSTED_SESSION_TTL}
+        headers["Set-Cookie"] = _session_cookie(token)
+    return 302, headers, b""
 
 
 def _hosted_ui_user_status_error(user) -> str:
@@ -9169,6 +9297,10 @@ def _start_new_password_session(pool_id, client_id, username, redirect_uri, scop
 
 def handle_login_submit(method, path, headers, body, query_params):
     """POST /login — process the login form and redirect with auth code."""
+    return _cookie_domain(_handle_login_submit(headers, body), headers)
+
+
+def _handle_login_submit(headers, body):
     form: dict = {}
     if body:
         try:
@@ -9639,10 +9771,12 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
                 return _oauth2_refresh_token_reused()
             return _oauth2_error("invalid_grant", "Invalid refresh token.")
         resp = {
-            "access_token": _fake_token(sub, pool_id, client_id, "access", username=username,
+            "access_token": _fake_token(sub, pool_id, client_id, "access", username=username, user_attrs=attrs,
+                                         groups=user.get("_groups", []),
                                          trigger_source="TokenGeneration_RefreshTokens", origin_jti=origin_jti,
                                          scope=scope, audience=refresh_claims.get("aud", "")),
             "id_token": _fake_token(sub, pool_id, client_id, "id", username=username, user_attrs=attrs,
+                                     groups=user.get("_groups", []),
                                      trigger_source="TokenGeneration_RefreshTokens", origin_jti=origin_jti,
                                      scope=scope),
             "token_type": "Bearer",
@@ -9856,7 +9990,9 @@ def handle_logout(method, path, headers, query_params):
     if allowed and logout_uri not in allowed:
         return _oauth2_error("invalid_request", f"logout_uri is not allowed: {logout_uri}")
 
-    return 302, {"Location": logout_uri, "Cache-Control": "no-store"}, b""
+    _hosted_sessions.pop(_session_token(headers), None)
+    return _cookie_domain((302, {"Location": logout_uri, "Cache-Control": "no-store",
+                                 "Set-Cookie": _session_cookie()}, b""), headers)
 
 
 # ===========================================================================
@@ -10465,3 +10601,4 @@ def reset():
     _pending_hosted_mfa.clear()
     _mfa_setup_users.clear()
     _pending_user_auth.clear()
+    _hosted_sessions.clear()

@@ -4350,6 +4350,27 @@ def test_dynamodb_transact_write_empty_rejected():
     assert "ValidationException" in body.get("__type", "")
 
 
+def test_dynamodb_transact_write_member_empty_expression_maps_rejected(ddb):
+    """An empty ExpressionAttributeValues or ExpressionAttributeNames in an action fails the call, as in PutItem."""
+    name = f"tw-emptymap-{_uuid_mod.uuid4().hex[:8]}"
+    ddb.create_table(TableName=name, KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                     AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}], BillingMode="PAY_PER_REQUEST")
+    key, cond = {"pk": {"S": "a"}}, "attribute_not_exists(pk)"
+    for field, action in (
+        ("ExpressionAttributeValues", {"Put": {"TableName": name, "Item": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeNames", {"Put": {"TableName": name, "Item": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeValues", {"Update": {"TableName": name, "Key": key, "UpdateExpression": "SET a = :v"}}),
+        ("ExpressionAttributeValues", {"Delete": {"TableName": name, "Key": key, "ConditionExpression": cond}}),
+        ("ExpressionAttributeValues", {"ConditionCheck": {"TableName": name, "Key": key, "ConditionExpression": cond}}),
+    ):
+        next(iter(action.values()))[field] = {}
+        with pytest.raises(ClientError) as exc:
+            ddb.transact_write_items(TransactItems=[action])
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == f"{field} must not be empty"
+    assert ddb.scan(TableName=name)["Count"] == 0
+
+
 def test_dynamodb_transact_get_empty_rejected():
     code, body = _raw_ddb("TransactGetItems", {"TransactItems": []})
     assert code == 400
@@ -8002,8 +8023,12 @@ def test_dynamodb_vector_index_added_by_update_table(ddb):
         with pytest.raises(ClientError) as exc:
             ddb.search_vectors(TableName=name, IndexName="vix", SearchVector=[{"N": "1"}] * 3, TopK=1)
         assert exc.value.response["Error"]["Message"] == "The table does not have the specified index: vix"
+        # Standard retries back off on LimitExceededException and would outlast the allocation phase.
+        no_retry = boto3.client("dynamodb", endpoint_url=ddb.meta.endpoint_url, region_name=ddb.meta.region_name,
+                                aws_access_key_id="test", aws_secret_access_key="test",
+                                config=Config(retries={"total_max_attempts": 1}))
         with pytest.raises(ClientError) as exc:
-            ddb.update_table(TableName=name, VectorIndexUpdates=[{"Create": _vector_index("vix2")}])
+            no_retry.update_table(TableName=name, VectorIndexUpdates=[{"Create": _vector_index("vix2")}])
         assert exc.value.response["Error"]["Code"] == "LimitExceededException"
         with pytest.raises(ClientError) as exc:
             ddb.delete_table(TableName=name)

@@ -22,6 +22,8 @@ _TASKS: dict[str, dict] = {}
 _TOKEN_TO_TASK: dict[str, str] = {}
 # token -> container_payload (an entry inside _TASKS[arn]["Containers"])
 _TOKEN_TO_CONTAINER: dict[str, dict] = {}
+# task_arn -> Networks list every container of an awsvpc task reports
+_TASK_NETWORKS: dict[str, list] = {}
 _LOCK = threading.Lock()
 
 _PATH_RE = re.compile(r"^/v4/(?P<token>[A-Za-z0-9_-]{8,})(?P<rest>/.*)?$")
@@ -40,6 +42,8 @@ def register_container(
             task = dict(task_payload)
             task.setdefault("Containers", [])
             _TASKS[task_arn] = task
+        if task_arn in _TASK_NETWORKS:
+            container_payload["Networks"] = _TASK_NETWORKS[task_arn]
         task["Containers"].append(container_payload)
         _TOKEN_TO_TASK[token] = task_arn
         _TOKEN_TO_CONTAINER[token] = container_payload
@@ -64,7 +68,15 @@ def unregister_token(token: str) -> None:
                 pass
         if task is not None and not task.get("Containers"):
             _TASKS.pop(arn, None)
+            _TASK_NETWORKS.pop(arn, None)
     logger.debug("unregistered metadata token for task=%s", arn)
+
+
+def set_task_networks(task_arn: str, networks: list) -> None:
+    with _LOCK:
+        _TASK_NETWORKS[task_arn] = networks
+        for container in (_TASKS.get(task_arn) or {}).get("Containers", []):
+            container["Networks"] = networks
 
 
 def set_docker_id(token: str, docker_id: str) -> None:
@@ -115,6 +127,7 @@ def reset() -> None:
         _TASKS.clear()
         _TOKEN_TO_TASK.clear()
         _TOKEN_TO_CONTAINER.clear()
+        _TASK_NETWORKS.clear()
 
 
 async def handle_request(method, path, headers, body, query_params):

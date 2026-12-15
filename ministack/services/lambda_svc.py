@@ -50,7 +50,7 @@ import zlib
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
@@ -72,6 +72,7 @@ from ministack.core.lambda_runtime import (
     invalidate_worker,
     reap_idle_workers,
     release_worker,
+    runs_snapstart_in_container,
     runtime_exit_message,
     runtime_exit_reason,
 )
@@ -700,11 +701,18 @@ def get_state():
         # violating at-least-once delivery semantics.
         "kinesis_positions": copy.deepcopy(_kinesis_positions),
         "dynamodb_stream_positions": copy.deepcopy(_dynamodb_stream_positions),
+        "web": _lambda_web().get_state(),
     }
+
+
+def _lambda_web():
+    from ministack.services import lambda_web
+    return lambda_web
 
 
 def load_persisted_state(data) -> None:
     _restore_state(data)
+    _lambda_web().load_persisted_state((data or {}).get("web"))
     if _esms.has_any():
         _ensure_poller()
     _resume_pending_snapstart_versions()
@@ -1528,10 +1536,52 @@ def _durable_env_overlay() -> dict[str, str]:
     return {var: ctx.get(key, "") for var, key in DURABLE_ENV_VARS.items()}
 
 
-def invoke_durable_resume(function_name: str, durable_arn: str, original_event: dict) -> None:
+def _is_durable(config: dict) -> bool:
+    """AWS's DurableConfig has ExecutionTimeout and RetentionPeriodInDays and no
+    on/off switch: a function with a DurableConfig is durable. `Enabled` is
+    still honoured for configs written by older ministack versions.
+    https://docs.aws.amazon.com/lambda/latest/api/API_DurableConfig.html"""
+    dc = (config or {}).get("DurableConfig") or {}
+    return bool(dc.get("Enabled") or dc.get("ExecutionTimeout"))
+
+
+def _settle_durable_invocation(durable_arn: str, result: dict) -> None:
+    """Apply one invocation's outcome to its durable execution: PENDING queues
+    the next wakeup, SUCCEEDED/FAILED end the execution, and a failed
+    invocation (crash, out of memory, timeout) is retried with replay."""
+    from ministack.services import lambda_durable
+    if result.get("error"):
+        lambda_durable.schedule_invocation_retry(durable_arn)
+        return
+    lambda_durable.note_invocation_succeeded(durable_arn)
+    try:
+        payload = result.get("body")
+        if isinstance(payload, (bytes, bytearray)):
+            payload = payload.decode("utf-8", errors="replace")
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+    except (TypeError, ValueError):
+        return
+    if not isinstance(payload, dict):
+        return
+    status = payload.get("Status")
+    if status == "PENDING":
+        lambda_durable.schedule_resume(durable_arn)
+    elif status == "SUCCEEDED":
+        lambda_durable.mark_execution_completed(
+            durable_arn, result_payload=payload.get("Result"), error=None)
+    elif status == "FAILED":
+        lambda_durable.mark_execution_completed(
+            durable_arn, result_payload=None, error=payload.get("Error"))
+
+
+def invoke_durable_resume(function_name: str, durable_arn: str, original_event: dict,
+                          version: str | None = None) -> None:
     """Re-invoke a paused durable function with the existing execution ARN
     and the now-populated operations log. Called by the resume scheduler
-    when a WAIT expires."""
+    when a WAIT expires. Runs `version`, the version the execution started
+    on: Lambda pins an execution to it, so a deploy can't change a run midway
+    (https://docs.aws.amazon.com/lambda/latest/dg/durable-invoking.html)."""
     from ministack.services import lambda_durable
     rec = lambda_durable._executions.get(durable_arn)
     if not rec:
@@ -1540,6 +1590,10 @@ def invoke_durable_resume(function_name: str, durable_arn: str, original_event: 
     func = _functions.get(canonical)
     if not func:
         return
+    if version and version != "$LATEST":
+        func = func.get("versions", {}).get(version)
+        if not func:
+            return
     # Set the durable context to the SAME ARN/token so the SDK reads the
     # accumulated operations as InitialExecutionState (replay path).
     _durable_ctx.set({
@@ -1564,29 +1618,7 @@ def invoke_durable_resume(function_name: str, durable_arn: str, original_event: 
             request_id=new_uuid(),
             error=(result.get("body") if result.get("error") else None),
         )
-        # If the resume still returns PENDING, schedule the next wakeup.
-        try:
-            payload = result.get("body")
-            if isinstance(payload, (bytes, bytearray)):
-                payload = payload.decode("utf-8", errors="replace")
-            if isinstance(payload, str):
-                payload = json.loads(payload)
-            if isinstance(payload, dict) and payload.get("Status") == "PENDING":
-                lambda_durable.schedule_resume(durable_arn)
-            elif isinstance(payload, dict) and payload.get("Status") == "SUCCEEDED":
-                lambda_durable.mark_execution_completed(
-                    durable_arn,
-                    result_payload=payload.get("Result"),
-                    error=None,
-                )
-            elif isinstance(payload, dict) and payload.get("Status") == "FAILED":
-                lambda_durable.mark_execution_completed(
-                    durable_arn,
-                    result_payload=None,
-                    error=payload.get("Error"),
-                )
-        except (TypeError, ValueError, json.JSONDecodeError):
-            pass
+        _settle_durable_invocation(durable_arn, result)
     finally:
         _durable_ctx.set(None)
 
@@ -1686,7 +1718,35 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     ver_config["State"] = "Pending"
     ver_config["StateReason"] = "The function is being created."
     ver_config["StateReasonCode"] = "Creating"
+    for key in ("LastUpdateStatus", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+        ver_config.pop(key, None)
     return True
+
+
+def runtime_api_bind_host() -> str:
+    """Where a ContainerWorker's Runtime API listens: only the address its containers reach."""
+    if _running_in_container():
+        return "0.0.0.0"
+    try:
+        client = _get_docker_client()
+        if "Docker Desktop" in (client.info().get("OperatingSystem") or ""):
+            return "127.0.0.1"
+        return client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
+    except Exception:
+        return "0.0.0.0"
+
+
+def _snapstart_init_in_rie(container, tmpdir, config: dict) -> None:
+    """Run init in the pooled RIE container through one invoke the python shim answers itself."""
+    env = (container.attrs.get("Config") or {}).get("Env") or []
+    token = next((item.split("=", 1)[1] for item in env if item.startswith("_MS_INIT_PROBE=")), "")
+    if not token:
+        return
+    result = _invoke_rie(container, {"_ms_init_probe": token}, int(config.get("Timeout", 3)), new_uuid())
+    if result.get("error"):
+        _kill_pool_entry({"container": container, "tmpdir": tmpdir})
+        body = result.get("body")
+        raise RuntimeError(body.get("errorMessage") if isinstance(body, dict) else str(body))
 
 
 def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
@@ -1714,7 +1774,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
         try:
             runtime = ver_config.get("Runtime", "")
             package_type = ver_config.get("PackageType", "Zip")
-            use_docker = (
+            in_container = runs_snapstart_in_container(ver_config) and _docker_available and _get_docker_client() is not None
+            use_docker = not in_container and (
                 LAMBDA_STRICT
                 or package_type == "Image"
                 or LAMBDA_EXECUTOR == "docker"
@@ -1723,6 +1784,7 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             if use_docker:
                 if _docker_available and _get_docker_client() is not None:
                     container, tmpdir = _spawn_lambda_container(ver_config, code_zip)
+                    _snapstart_init_in_rie(container, tmpdir, ver_config)
                     key = _warm_pool_key(ver_config["FunctionName"], ver_config)
                     entry = _pool_register(key, container, tmpdir)
                     _pool_release(entry)
@@ -1743,12 +1805,12 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
             logger.warning("Lambda %s: SnapStart init failed at publish: %s",
                            name, exc)
             ver_config["State"] = "Failed"
-            ver_config["StateReason"] = str(exc)
+            ver_config["StateReason"] = "An error occurred during function initialization."
             ver_config["StateReasonCode"] = "FunctionError"
             return
         ver_config["State"] = "Active"
-        ver_config["StateReason"] = ""
-        ver_config["StateReasonCode"] = ""
+        ver_config.pop("StateReason", None)
+        ver_config.pop("StateReasonCode", None)
         ver_config["LastUpdateStatus"] = "Successful"
 
     ctx_snapshot = contextvars.copy_context()
@@ -2186,6 +2248,9 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
     """Route Lambda REST API requests."""
 
     path = unquote(path)
+    lambda_web = _lambda_web()
+    if lambda_web.handles(path):
+        return lambda_web.handle_request(method, path, body, query_params) or lambda_web.unknown(method, path)
     parts = path.rstrip("/").split("/")
     _request_access_key.set(extract_access_key_id(headers, query_params))
 
@@ -2470,6 +2535,30 @@ async def handle_request(method: str, path: str, headers: dict, body: bytes, que
 # ---------------------------------------------------------------------------
 
 
+_MAX_MEMORY_SIZE = 10240  # the documented function memory quota; botocore's shape allows up to 32768
+
+
+def _memory_size_error(data: dict):
+    """MemorySize as AWS refuses it (eu-north-1 capture): the model's 128..32768, then the function memory quota."""
+    if "MemorySize" not in data:
+        return None
+    value = data["MemorySize"]
+    if isinstance(value, bool) or not isinstance(value, int):
+        return error_response_json("SerializationException", "STRING_VALUE can not be converted to an Integer", 400)
+    if value < 128 or value > 32768:
+        bound = "greater than or equal to 128" if value < 128 else "less than or equal to 32768"
+        return error_response_json(
+            "ValidationException",
+            f"1 validation error detected: Value '{value}' at 'memorySize' failed to satisfy constraint: "
+            f"Member must have value {bound}", 400)
+    if value > _MAX_MEMORY_SIZE:
+        return error_response_json(
+            "ValidationException",
+            f"'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to "
+            f"{_MAX_MEMORY_SIZE}", 400)
+    return None
+
+
 def _create_function(data: dict):
     name = data.get("FunctionName")
     if not name:
@@ -2478,6 +2567,9 @@ def _create_function(data: dict):
             "FunctionName is required",
             400,
         )
+    err = _memory_size_error(data)
+    if err:
+        return err
     if name in _functions:
         return error_response_json(
             "ResourceConflictException",
@@ -3088,6 +3180,9 @@ def _update_code(name: str, data: dict):
 
 @_serialized_revision_update()
 def _update_config(name: str, data: dict):
+    err = _memory_size_error(data)
+    if err:
+        return err
     if name not in _functions:
         return error_response_json(
             "ResourceNotFoundException",
@@ -3280,7 +3375,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     # have a target. The ARN is surfaced back via the X-Amz-Durable-Execution-
     # Arn response header so callers can wire it to follow-up management ops.
     durable_arn = None
-    if (func.get("config", {}) or {}).get("DurableConfig", {}).get("Enabled"):
+    if _is_durable(func.get("config") or {}):
         from ministack.services import lambda_durable
         try:
             event_payload = json.dumps(event) if not isinstance(event, str) else event
@@ -3319,6 +3414,29 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
         }
 
     invocation_id = get_request_id() or new_uuid()
+    if invocation_type == "Event" and durable_arn:
+        # Durable async invoke: Lambda retries failed invocations with replay
+        # instead of the async MaximumRetryAttempts loop, which "does not apply
+        # to durable executions" (durable-execution-sdk-retries.html).
+        def _run_durable_async():
+            try:
+                started = time.time()
+                result = _execute_function(exec_record, event, invocation_id)
+                lambda_durable.record_invocation_completed(
+                    durable_arn, start_ts=started, request_id=invocation_id,
+                    error=(result.get("body") if result.get("error") else None))
+                _settle_durable_invocation(durable_arn, result)
+            except Exception:
+                logger.exception("Durable async invocation of %s failed", name)
+
+        ctx_snapshot = contextvars.copy_context()
+        threading.Thread(target=ctx_snapshot.run, args=(_run_durable_async,),
+                         daemon=True).start()
+        _durable_ctx.set(None)
+        _emit_lambda_metrics(name, duration_ms=0.0, error=False, throttle=False)
+        return 202, {"X-Amz-Executed-Version": executed_version,
+                     "X-Amz-Durable-Execution-Arn": durable_arn}, b""
+
     if invocation_type == "Event":
         # AWS async invocation: retry + DLQ routing handled by the shared
         # helper so event-source fan-out (S3, EventBridge, SNS → Lambda, etc.)
@@ -3361,32 +3479,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
             request_id=invocation_id,
             error=(result.get("body") if result.get("error") else None),
         )
-        # Inspect the SDK's return value: PENDING → schedule the next wakeup
-        # from the latest WAIT timestamp; SUCCEEDED/FAILED → mark terminal.
-        try:
-            payload_obj = result.get("body")
-            if isinstance(payload_obj, (bytes, bytearray)):
-                payload_obj = payload_obj.decode("utf-8", errors="replace")
-            if isinstance(payload_obj, str):
-                payload_obj = json.loads(payload_obj)
-            if isinstance(payload_obj, dict):
-                status = payload_obj.get("Status")
-                if status == "PENDING":
-                    lambda_durable.schedule_resume(durable_arn)
-                elif status == "SUCCEEDED":
-                    lambda_durable.mark_execution_completed(
-                        durable_arn,
-                        result_payload=payload_obj.get("Result"),
-                        error=None,
-                    )
-                elif status == "FAILED":
-                    lambda_durable.mark_execution_completed(
-                        durable_arn,
-                        result_payload=None,
-                        error=payload_obj.get("Error"),
-                    )
-        except (TypeError, ValueError, json.JSONDecodeError):
-            pass
+        _settle_durable_invocation(durable_arn, result)
 
     log_output = result.get("log", "")
     if log_output:
@@ -3831,11 +3924,9 @@ def _schedule_state_transition(func_name: str, delay: float) -> None:
             ):
                 continue
             cfg["State"] = "Active"
-            cfg["StateReason"] = ""
-            cfg["StateReasonCode"] = ""
             cfg["LastUpdateStatus"] = "Successful"
-            cfg["LastUpdateStatusReason"] = ""
-            cfg["LastUpdateStatusReasonCode"] = ""
+            for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+                cfg.pop(key, None)
 
     ctx_snapshot = contextvars.copy_context()
     threading.Thread(target=ctx_snapshot.run, args=(_flip,), daemon=True).start()
@@ -4389,11 +4480,30 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
                     result["timeout"] = True
             return result
         except (urllib.error.URLError, ConnectionRefusedError, OSError) as exc:
-            if not _rie_failure_is_retryable(exc):
+            delivered = f"START RequestId: {request_id}" in container.logs(
+                stdout=True, stderr=True, since=attempt_start).decode("utf-8", errors="replace")
+            if delivered or not _rie_failure_is_retryable(exc):
+                # Once RIE logged START the runtime has the event: it exited
+                # mid-invoke. Re-sending would run the handler a second time
+                # (for a durable function, with a stale CheckpointToken).
                 logs = container.logs(
                     stdout=True, stderr=True, since=attempt_start
                 ).decode("utf-8", errors="replace").strip()
-                result = _rie_terminal_result(exc, timeout, logs, request_id)
+                if delivered and _rie_failure_is_retryable(exc):
+                    # The connection dropped after delivery: report the exit
+                    # RIE logged, as AWS does ("Runtime exited with error").
+                    failures = {m.group(1): m.group(2) for m in _RIE_FAILED_RE.finditer(logs)}
+                    fatal = _RIE_FATAL_TYPE_RE.search(logs)
+                    result = {
+                        "body": {
+                            "errorMessage": runtime_exit_message(
+                                request_id, failures.get("Invoke") or "Runtime exited during the invocation"),
+                            "errorType": fatal.group(1) if fatal else "Runtime.ExitError",
+                        },
+                        "error": True, "function_error": "Unhandled", "log": logs,
+                    }
+                else:
+                    result = _rie_terminal_result(exc, timeout, logs, request_id)
                 result["log_source"] = "rie"
                 return result
             time.sleep(0.1)
@@ -4600,9 +4710,12 @@ _real = os.environ.get("_MS_REAL_HANDLER", "index.handler")
 _mod_name, _, _fn_name = _real.rpartition(".")
 _target = getattr(importlib.import_module(_mod_name.replace("/", ".")), _fn_name)
 _ARN = os.environ.get("_LAMBDA_FUNCTION_ARN", "")
+_INIT_PROBE = os.environ.get("_MS_INIT_PROBE", "")
 
 
 def handler(event, context):
+    if _INIT_PROBE and isinstance(event, dict) and event.get("_ms_init_probe") == _INIT_PROBE:
+        return None
     if _ARN:
         try:
             context.invoked_function_arn = _ARN
@@ -4993,6 +5106,11 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # Rewrite localhost/127.0.0.1 → host.docker.internal for container access
         endpoint = _rewrite_host_for_container(endpoint)
     container_env["AWS_ENDPOINT_URL"] = endpoint
+    if config.get("_ms_runtime_api"):
+        # ContainerWorker: the runtime talks to MiniStack's Runtime API, not RIE, and inits as SnapStart does.
+        api_host = urlparse(endpoint).hostname if _running_in_container() else "host.docker.internal"
+        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{config['_ms_runtime_api']}"
+        container_env["AWS_LAMBDA_INITIALIZATION_TYPE"] = "snap-start"
     # The host MiniStack advertises for itself (custom-resource ResponseURLs
     # carry it); the Node shim downgrades https to http for it.
     advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
@@ -5030,6 +5148,9 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "stdin_open": False,
         "labels": container_reaper.own_labels("lambda"),
     }
+    # The function's MemorySize is the container's memory, with no swap on top (AWS's sandbox has none).
+    memory = f"{int(config.get('MemorySize') or 128)}m"
+    run_kwargs["mem_limit"] = run_kwargs["memswap_limit"] = memory
     if package_type == "Image":
         # User image brings its own entrypoint. ImageConfig can override.
         if image_config.get("EntryPoint"):
@@ -5055,6 +5176,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         if shim_cmd:
             container_env["_MS_REAL_HANDLER"] = handler
             run_kwargs["command"] = [shim_cmd]
+            if runtime.startswith("python"):
+                container_env["_MS_INIT_PROBE"] = secrets.token_hex(16)
 
     trust_copies = [] if _running_in_container() else None
     _wire_cognito_issuer_host(run_kwargs, container_env, mounts, runtime, trust_copies)
@@ -5123,7 +5246,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # at that name, as the ECS and EKS container paths already do. After the
     # flags merge, and setdefault twice over, so an explicit
     # `--add-host host.docker.internal:...` in LAMBDA_DOCKER_FLAGS still wins.
-    if "host.docker.internal" in endpoint:
+    if "host.docker.internal" in endpoint or "host.docker.internal" in container_env.get("AWS_LAMBDA_RUNTIME_API", ""):
         run_kwargs.setdefault("extra_hosts", {}).setdefault(
             "host.docker.internal", "host-gateway"
         )
@@ -5176,7 +5299,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     create_kwargs = {k: v for k, v in run_kwargs.items()
                      if k not in ("detach", "stdin_open")}
     try:
-        container = client.containers.create(**create_kwargs)
+        try:
+            container = client.containers.create(**create_kwargs)
+        except Exception as exc:
+            if not (code_dir and not _use_docker_cp and "bind source path does not exist" in str(exc)):
+                raise
+            # Docker Desktop can refuse a just-extracted directory for a few seconds: copy the code in instead.
+            create_kwargs["mounts"] = [m for m in create_kwargs.get("mounts") or [] if m.get("Source") != code_dir]
+            _use_docker_cp = True
+            container = client.containers.create(**create_kwargs)
     except Exception as exc:
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container create failed: {exc}")
@@ -5634,6 +5765,8 @@ def _execute_function_dispatch(func: dict, config: dict, event: dict,
     proxy_url = _proxy_url_for(config)
     if proxy_url:
         result = _execute_function_proxy(func, event, proxy_url, request_id)
+    elif runs_snapstart_in_container(config) and _docker_available and _get_docker_client() is not None:
+        result = _execute_function_provided_warm(func, event, request_id)
     elif LAMBDA_STRICT:
         result = _execute_function_docker(func, event, request_id)
     elif config.get("PackageType") == "Image" and config.get("ImageUri"):
@@ -9268,6 +9401,7 @@ def reset():
     # A binfmt/qemu handler installed since takes effect from here.
     _unrunnable_docker_platforms.clear()
     lambda_runtime.reset()
+    _lambda_web().reset()
     with _provided_code_lock:
         _provided_code_dirs.clear()
     shutil.rmtree(_PROVIDED_CODE_CACHE, ignore_errors=True)

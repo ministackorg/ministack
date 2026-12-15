@@ -338,6 +338,23 @@ def _action_target_groups(action):
     return arns
 
 
+def _sync_target_group_load_balancers(lb_arn):
+    """List lb_arn on exactly the target groups one of its rules, default rules included, forwards to."""
+    if not lb_arn:
+        return
+    forwarded = set()
+    for rule in _rules.values():
+        if _listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn") == lb_arn:
+            for action in rule.get("Actions", []):
+                forwarded.update(_action_target_groups(action))
+    for tg_arn, tg in _tgs.items():
+        arns = tg["LoadBalancerArns"]
+        if tg_arn in forwarded and lb_arn not in arns:
+            arns.append(lb_arn)
+        elif tg_arn not in forwarded and lb_arn in arns:
+            arns.remove(lb_arn)
+
+
 def _forward_target_group(action):
     """The target group a forward action sends this request to: weighted across ForwardConfig."""
     if action.get("TargetGroupArn"):
@@ -1171,6 +1188,15 @@ def _delete_lb(params):
         ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
+    # Deleting a load balancer also deletes its listeners, and with them their rules.
+    for l_arn in [k for k, v in list(_listeners.items()) if v.get("LoadBalancerArn") == arn]:
+        _listeners.pop(l_arn, None)
+        _listener_attrs.pop(l_arn, None)
+        _tags.pop(l_arn, None)
+        for r_arn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == l_arn]:
+            _rules.pop(r_arn, None)
+            _tags.pop(r_arn, None)
+    _sync_target_group_load_balancers(arn)
     return _empty("DeleteLoadBalancer")
 
 
@@ -1456,11 +1482,6 @@ def _modify_listener(params):
     listener.update(_listener_members(params))
     if actions:
         listener["DefaultActions"] = actions
-        for action in actions:
-            for tg_arn in _action_target_groups(action):
-                lb_arn = listener["LoadBalancerArn"]
-                if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
-                    _tgs[tg_arn]["LoadBalancerArns"].append(lb_arn)
         # CreateListener snapshots the default actions into an auto-created
         # default rule, and the data plane reads the rule, not the listener.
         # Updating only the listener leaves the old actions serving traffic —
@@ -1468,6 +1489,7 @@ def _modify_listener(params):
         for rule in _rules.values():
             if rule.get("ListenerArn") == arn and rule.get("IsDefault"):
                 rule["Actions"] = actions
+        _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _xml(200, "ModifyListener", f"<Listeners>{_listener_xml(listener)}</Listeners>")
 
 
@@ -1475,11 +1497,12 @@ def _delete_listener(params):
     arn = _p(params, "ListenerArn")
     if arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{arn}' not found", 400)
-    _listeners.pop(arn, None)
+    listener = _listeners.pop(arn, None)
     _listener_attrs.pop(arn, None)
     _tags.pop(arn, None)
     for rarn in [k for k, v in list(_rules.items()) if v.get("ListenerArn") == arn]:
         _rules.pop(rarn, None)
+    _sync_target_group_load_balancers(listener["LoadBalancerArn"])
     return _empty("DeleteListener")
 
 
@@ -1580,6 +1603,14 @@ def _load_balancer_missing(arn):
     return bool(m) and f"{m.group(1)}loadbalancer/{m.group(2)}" not in _lbs
 
 
+def _priority_in_use(l_arn, priority, moved=None, own_arn=None):
+    """Whether a rule on the listener other than ``own_arn`` holds ``priority``,
+    once the rules in ``moved`` (rule ARN -> new priority) have theirs."""
+    moved = moved or {}
+    return any(arn != own_arn and r.get("ListenerArn") == l_arn and moved.get(arn, r["Priority"]) == priority
+               for arn, r in _rules.items())
+
+
 def _create_rule(params):
     l_arn = _p(params, "ListenerArn")
     transforms = _parse_transforms(params) or []
@@ -1598,6 +1629,9 @@ def _create_rule(params):
     err = _cognito_action_error(actions, listener.get("Protocol"))
     if err:
         return err
+    priority = _p(params, "Priority", "1")
+    if _priority_in_use(l_arn, priority):
+        return _error("PriorityInUse", f"Priority '{priority}' is currently in use")
     lb_arn = listener["LoadBalancerArn"]
     lb_name = _lbs[lb_arn]["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
@@ -1607,7 +1641,7 @@ def _create_rule(params):
                 f":listener-rule/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{l_id}/{rule_id}")
     rule = {
         "RuleArn": rule_arn, "ListenerArn": l_arn,
-        "Priority": _p(params, "Priority", "1"),
+        "Priority": priority,
         "Conditions": _parse_conditions(params),
         "Actions": actions,
         "IsDefault": False,
@@ -1615,6 +1649,7 @@ def _create_rule(params):
     }
     _rules[rule_arn] = rule
     _tags[rule_arn] = _parse_tags(params)
+    _sync_target_group_load_balancers(lb_arn)
     return _xml(200, "CreateRule", f"<Rules>{_rule_xml(rule)}</Rules>")
 
 
@@ -1661,6 +1696,7 @@ def _modify_rule(params):
         rule["Conditions"] = conds
     if acts:
         rule["Actions"] = acts
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     if transforms:
         rule["Transforms"] = transforms
     elif reset_transforms:
@@ -1672,22 +1708,34 @@ def _delete_rule(params):
     arn = _p(params, "RuleArn")
     if _rules.get(arn, {}).get("IsDefault"):
         return _error("OperationNotPermitted", "Cannot delete a default rule.")
-    _rules.pop(arn, None)
+    rule = _rules.pop(arn, None)
     _tags.pop(arn, None)
+    if rule:
+        _sync_target_group_load_balancers(_listeners.get(rule.get("ListenerArn"), {}).get("LoadBalancerArn"))
     return _empty("DeleteRule")
 
 
 def _set_rule_priorities(params):
-    updated, i = [], 1
+    moved, i = {}, 1
     while True:
         arn = _p(params, f"RulePriorities.member.{i}.RuleArn")
         if not arn:
             break
-        priority = _p(params, f"RulePriorities.member.{i}.Priority")
         if arn in _rules:
-            _rules[arn]["Priority"] = priority
-            updated.append(_rules[arn])
+            moved[arn] = _p(params, f"RulePriorities.member.{i}.Priority")
         i += 1
+    priorities = list(moved.values())
+    for priority in priorities:
+        if priorities.count(priority) > 1:
+            return _error("ValidationError", f"Priority '{priority}' was provided multiple times")
+    for arn, priority in moved.items():
+        if _priority_in_use(_rules[arn].get("ListenerArn"), priority, moved, arn):
+            # AWS's message for a priority in use, as captured.
+            return _error("PriorityInUse", "One or more priorities not found")
+    updated = []
+    for arn, priority in moved.items():
+        _rules[arn]["Priority"] = priority
+        updated.append(_rules[arn])
     return _xml(200, "SetRulePriorities",
                 f"<Rules>{''.join(_rule_xml(r, with_transforms=False) for r in updated)}</Rules>")
 
@@ -1726,6 +1774,9 @@ def _register_targets(params):
     new_tgts = _parse_targets_param(params)
     existing = _targets.setdefault(tg_arn, [])
     existing_ids = {t["Id"] for t in existing}
+    if (_tgs[tg_arn].get("TargetType") == "lambda" and existing_ids
+            and any(t["Id"] not in existing_ids for t in new_tgts)):
+        return _error("TooManyTargets", f"The maximum number of targets on target group '{tg_arn}' has been reached")
     for t in new_tgts:
         if t["Id"] not in existing_ids:
             existing.append(t)
@@ -1939,6 +1990,14 @@ def find_lb_for_host(host):
             return lb
         if hostname == f"{lb['LoadBalancerName'].lower()}.alb.localhost":
             return lb
+    if hostname.endswith(".on.aws"):
+        # An ECS gateway serviceUrl or Express endpoint: the load balancer holding its host-header rule.
+        for rule in _rules.values():
+            if any(c.get("Field") == "host-header" and hostname in [v.lower() for v in c.get("Values", [])]
+                   for c in rule.get("Conditions", [])):
+                listener = _listeners.get(rule.get("ListenerArn"))
+                if listener and listener["LoadBalancerArn"] in _lbs:
+                    return _lbs[listener["LoadBalancerArn"]]
     return _find_lb_for_alias_record(hostname)
 
 
@@ -2683,11 +2742,42 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
 
     if target_type in ("instance", "ip"):
         target = random.choice(registered)
+        if target_type == "ip":
+            target, tg = _network_load_balancer_target(target, tg) or (target, tg)
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
     return (502, {"Content-Type": "application/json"},
             json.dumps({"message": f"Target type '{target_type}' not supported."}).encode())
+
+
+def _network_load_balancer_target(target, tg):
+    """(target, target group) behind a Network Load Balancer whose address the ip target is, else None."""
+    from ministack.services import ec2
+
+    lb = ec2.network_load_balancer_at(target["Id"])
+    if not lb:
+        return None
+    port = target.get("Port") or tg["Port"]
+    for listener in _listeners.values():
+        if listener["LoadBalancerArn"].split(":loadbalancer/", 1)[1] != lb or listener.get("Port") != port:
+            continue
+        # The data plane reads the listener's default rule, which ModifyListener keeps in step.
+        rule = next((r for r in _rules.values() if r.get("ListenerArn") == listener["ListenerArn"]
+                     and r.get("IsDefault")), None)
+        actions = (rule or {}).get("Actions") or listener.get("DefaultActions") or []
+        forward = next((a for a in actions if (a.get("Type") or "").lower() == "forward"), None)
+        behind_arn = _forward_target_group(forward) if forward else ""
+        behind = _targets.get(behind_arn)
+        if not behind:
+            return None
+        chosen = random.choice(behind)
+        hop = {"Id": chosen["Id"], "Port": chosen.get("Port") or _tgs[behind_arn]["Port"]}
+        # A TLS listener ends the client's TLS; its target group's protocol then sets the hop.
+        if (listener.get("Protocol") or "").upper() == "TLS":
+            return hop, dict(tg, Protocol="HTTPS" if (_tgs[behind_arn].get("Protocol") or "").upper() == "TLS" else "HTTP")
+        return hop, tg
+    return None
 
 
 async def _invoke_lambda_target(function_ref, tg_arn, method, path, headers, body, query_params, raw_query_string=None):

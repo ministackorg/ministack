@@ -1380,7 +1380,9 @@ def _intrinsic_references(value):
 
 def _extract_deps(resource_def: dict, all_resource_names: set) -> set:
     """Walk a resource definition and extract dependency logical IDs."""
-    deps = {name for name, _ in _intrinsic_references(resource_def.get("Properties", {}))
+    # A CodeDeployLambdaAliasUpdate policy names its application and group: the alias waits for their updates.
+    deps = {name for name, _ in _intrinsic_references(
+                [resource_def.get("Properties", {}), resource_def.get("UpdatePolicy", {})])
             if name in all_resource_names}
     depends_on = resource_def.get("DependsOn", [])
     if isinstance(depends_on, str):

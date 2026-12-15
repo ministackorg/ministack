@@ -11504,6 +11504,332 @@ def test_lambda_durable_resume_captures_region_and_account():
         _request_region.reset(tok_r)
 
 
+# ---------------------------------------------------------------------------
+# Durable execution: parity with how AWS runs, retries and resumes a durable
+# function.
+#   https://docs.aws.amazon.com/lambda/latest/api/API_DurableConfig.html
+#   https://docs.aws.amazon.com/lambda/latest/dg/durable-execution-sdk-retries.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_Operation.html
+#   https://docs.aws.amazon.com/lambda/latest/api/API_StepDetails.html
+# ---------------------------------------------------------------------------
+
+_DURABLE_TEST_ARN_PREFIX = "arn:aws:lambda:us-east-1:000000000000:function:"
+
+
+def _durable_test_record(fn_name: str, version: str = "$LATEST",
+                         operations: list[dict] | None = None) -> dict:
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}:{version}/durable-execution/"
+           f"{_uuid_mod.uuid4().hex}/{_uuid_mod.uuid4().hex}")
+    return {
+        "DurableExecutionArn": arn,
+        "DurableExecutionName": "run",
+        "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+        "Version": version,
+        "Status": "RUNNING",
+        "StartTimestamp": time.time(),
+        "Operations": operations or [],
+        "History": [], "NextEventId": 1, "CheckpointToken": "tok-original",
+        "InputPayload": "{}",
+    }
+
+
+def _durable_test_function(fn_name: str) -> dict:
+    def _cfg(version):
+        return {"FunctionName": fn_name, "Version": version,
+                "FunctionArn": f"{_DURABLE_TEST_ARN_PREFIX}{fn_name}",
+                "Runtime": "python3.12", "Handler": "index.handler",
+                "DurableConfig": {"ExecutionTimeout": 3600}}
+    return {"config": _cfg("$LATEST"), "versions": {"1": {"config": _cfg("1")}}}
+
+
+def test_lambda_durable_config_execution_timeout_alone_enables_durable(lam):
+    """AWS's DurableConfig has ExecutionTimeout and RetentionPeriodInDays and
+    no Enabled field, so SDKs never send one. A function created with
+    ExecutionTimeout alone must start a durable execution on invoke."""
+    import base64 as _b64
+    fname = f"durable-to-{_uuid_mod.uuid4().hex[:8]}"
+    zip_b64 = _b64.b64encode(_make_zip("def handler(e,c): return e")).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60, "RetentionPeriodInDays": 1},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}", headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn and "/durable-execution/" in arn
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_async_invoke_settles_execution(lam):
+    """An Event (async) invoke of a durable function must settle the
+    execution from the handler's durable status, as the sync path does.
+    Before the fix the async path ignored it and the run stayed RUNNING."""
+    import base64 as _b64
+    fname = f"durable-async-{_uuid_mod.uuid4().hex[:8]}"
+    src = ("def handler(e,c):\n"
+           "    return {'Status': 'SUCCEEDED', 'Result': '\"done\"'}\n")
+    zip_b64 = _b64.b64encode(_make_zip(src)).decode()
+    code, _ = _raw_durable("POST", "/2015-03-31/functions", body={
+        "FunctionName": fname, "Runtime": "python3.12", "Role": _LAMBDA_ROLE,
+        "Handler": "index.handler", "Code": {"ZipFile": zip_b64},
+        "DurableConfig": {"ExecutionTimeout": 60},
+    })
+    assert code == 201
+    try:
+        req = urllib.request.Request(
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            method="POST", data=b"{}",
+            headers={"Content-Type": "application/json",
+                     "X-Amz-Invocation-Type": "Event"})
+        with urllib.request.urlopen(req) as r:
+            assert r.getcode() == 202
+            arn = r.headers.get("X-Amz-Durable-Execution-Arn")
+            r.read()
+        assert arn, "async invoke must return the durable execution ARN"
+        from urllib.parse import quote
+        status = None
+        for _ in range(100):
+            _, body = _raw_durable(
+                "GET", f"/2025-12-01/durable-executions/{quote(arn, safe='')}")
+            status = body.get("Status")
+            if status != "RUNNING":
+                break
+            time.sleep(0.1)
+        assert status == "SUCCEEDED"
+        assert body.get("Result") == '"done"'
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_durable_resume_runs_the_version_the_execution_started_on():
+    """AWS pins a durable execution to the function version it started on,
+    so a deploy cannot change a run halfway through. The resume scheduler
+    must re-invoke that version, not $LATEST."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"pin-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1", operations=[{
+        "Id": "w1", "Type": "WAIT", "Status": "STARTED",
+        "WaitDetails": {"ScheduledEndTimestamp": time.time() - 1}}])
+    ran = []
+
+    def _fake_execute(f, event):
+        ran.append((f.get("config") or f)["Version"])
+        return {"body": {"Status": "SUCCEEDED", "Result": "1"}}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _fake_execute):
+            _ld._executions[rec["DurableExecutionArn"]] = rec
+            _ld._resume_execution(rec["DurableExecutionArn"])
+        assert ran == ["1"]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_invoke_rie_does_not_resend_an_event_the_runtime_received():
+    """When the runtime exits mid-invoke the RIE drops the connection. The
+    event was delivered, so re-POSTing it runs the handler a second time with
+    a stale payload (for a durable function, a stale CheckpointToken that
+    fails the whole execution). Only undelivered requests may be retried."""
+    import http.client
+
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            # What RIE logs when the runtime exits mid-invoke.
+            return (b"START RequestId: r1 Version: $LATEST\n"
+                    b"[WARNING] (rapid) First fatal error stored in appctx: Runtime.ExitError\n"
+                    b"[ERROR] (rapid) Invoke failed error=Runtime exited with error: "
+                    b"exit status 1 InvokeID=r1\n")
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        raise http.client.RemoteDisconnected("Remote end closed connection")
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {"k": "v"}, timeout=1, request_id="r1")
+    assert len(calls) == 1
+    assert result["error"] is True
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+    assert result["body"]["errorMessage"] == \
+        "RequestId: r1 Error: Runtime exited with error: exit status 1"
+
+
+def test_invoke_rie_retries_until_the_runtime_is_listening():
+    """The startup case the retry loop exists for: a connection that fails
+    before the RIE received the event is retried."""
+    from ministack.services.lambda_svc import _invoke_rie
+
+    class _Container:
+        status = "running"
+        attrs = {"NetworkSettings": {"Networks": {}}}
+        ports = {"8080/tcp": [{"HostPort": "12345"}]}
+
+        def reload(self):
+            pass
+
+        def logs(self, **_kw):
+            return b""
+
+    class _Resp:
+        headers = {}
+
+        def read(self):
+            return b'{"ok": true}'
+
+    calls = []
+
+    def _urlopen(req, timeout=None):
+        calls.append(1)
+        if len(calls) < 3:
+            raise ConnectionRefusedError()
+        return _Resp()
+
+    with patch("urllib.request.urlopen", _urlopen):
+        result = _invoke_rie(_Container(), {}, timeout=1, request_id="r1")
+    assert len(calls) == 3
+    assert result["body"] == {"ok": True}
+
+
+def test_lambda_durable_failed_invocation_is_retried_with_replay():
+    """A runtime crash, out-of-memory or timeout fails the invocation, not
+    the execution: Lambda retries the invocation and the SDK replays from the
+    last checkpoint, until the execution timeout. The execution stays RUNNING,
+    a retry is queued, and the retry gets a fresh CheckpointToken."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    arn = rec["DurableExecutionArn"]
+    seen_tokens = []
+
+    def _crash(f, event):
+        seen_tokens.append(event["CheckpointToken"])
+        return {"body": {"errorType": "Runtime.ExitError",
+                         "errorMessage": "exit status 1"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec["Status"] == "RUNNING"
+            with _ld._resume_lock:
+                queued = [e for e in _ld._resume_queue if e[1] == arn]
+            assert queued, "a failed invocation must queue a retry"
+            # The retry fires: it must carry a new token, not the old one.
+            rec["InvocationRetryAt"] = time.time() - 1
+            _ld._resume_execution(arn)
+        assert len(seen_tokens) == 2
+        assert seen_tokens[0] != seen_tokens[1]
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_failed_invocation_past_execution_timeout_times_out():
+    """Invocation retries stop at the execution timeout, which ends the
+    execution as TIMED_OUT rather than retrying forever."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    fname = f"crash-to-{_uuid_mod.uuid4().hex[:8]}"
+    func = _durable_test_function(fname)
+    rec = _durable_test_record(fname, version="1")
+    rec["_TimeoutDeadline"] = time.time() - 1  # ExecutionTimeout already passed
+    arn = rec["DurableExecutionArn"]
+
+    def _crash(f, event):
+        return {"body": {"errorType": "Runtime.ExitError"}, "error": True}
+
+    _ls._functions[fname] = func
+    try:
+        with _preserved_lambda_durable_state(_ld), \
+                patch.object(_ls, "_execute_function", _crash):
+            _ld._executions[arn] = rec
+            _ls.invoke_durable_resume(fname, arn, {}, version="1")
+            assert rec.get("InvocationRetryAt") is not None
+            _ld._resume_execution(arn)  # the retry fires after the deadline
+            assert rec["Status"] == "TIMED_OUT"
+    finally:
+        _ls._functions.pop(fname, None)
+
+
+def test_lambda_durable_step_retry_counts_attempts_and_waits_pending():
+    """A RETRY checkpoint ends an attempt: the step goes PENDING until
+    NextAttemptTimestamp, then READY, and StepDetails.Attempt counts the
+    attempt so the SDK's retryStrategy(error, attempt) sees it grow. The
+    RETRY payload (waitForCondition's state) is kept for the next attempt."""
+    from ministack.services import lambda_durable as _ld
+    from ministack.services import lambda_svc as _ls
+    with _preserved_lambda_durable_state(_ld):
+        rec = _ld.create_execution_for_invoke(
+            f"{_DURABLE_TEST_ARN_PREFIX}retry-fn", "$LATEST", "{}")
+        arn = rec["DurableExecutionArn"]
+
+        def _checkpoint(update):
+            status, _, body = _ld.handle_checkpoint(arn, json.dumps({
+                "CheckpointToken": rec["CheckpointToken"], "Updates": [update],
+            }).encode())
+            assert status == 200, body
+
+        step = {"Id": "s1", "Type": "STEP", "Name": "flaky"}
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY", "Payload": '{"checks": 1}',
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        op = next(o for o in rec["Operations"] if o["Id"] == "s1")
+        assert op["Status"] == "PENDING"
+        assert op["StepDetails"]["Attempt"] == 1
+        assert op["StepDetails"]["Result"] == '{"checks": 1}'
+
+        op["StepDetails"]["NextAttemptTimestamp"] = time.time() - 1
+        with patch.object(_ls, "invoke_durable_resume", lambda *a, **k: None):
+            _ld._resume_execution(arn)
+        assert op["Status"] == "READY"
+
+        _checkpoint({**step, "Action": "START"})
+        _checkpoint({**step, "Action": "RETRY",
+                     "StepOptions": {"NextAttemptDelaySeconds": 1}})
+        assert op["StepDetails"]["Attempt"] == 2
+
+
+def test_lambda_durable_restore_replays_an_invocation_cut_off_by_shutdown():
+    """An execution whose invocation was still running when ministack stopped
+    has no timer to re-arm (its step is READY or STARTED). Lambda retries an
+    interrupted invocation, so restore must queue a replay for it."""
+    from ministack.services import lambda_durable as _ld
+    arn = (f"{_DURABLE_TEST_ARN_PREFIX}cut-fn:$LATEST/durable-execution/"
+           "abababababababababababababababab/cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+    rec = _durable_restore_record(arn, [{
+        "Id": "s1", "Type": "STEP", "Status": "READY",
+        "StepDetails": {"Attempt": 3}}])
+    with _preserved_lambda_durable_state(_ld):
+        _ld.load_persisted_state({"executions": {arn: rec}})
+        with _ld._resume_lock:
+            entries = [e for e in _ld._resume_queue if e[1] == arn]
+        assert entries, "an interrupted invocation must be replayed after restore"
+        assert min(t for t, *_ in entries) <= time.time() + 1
+
 def test_rewrite_host_for_container_rewrites_localhost():
     from ministack.services.lambda_svc import _rewrite_host_for_container as rw
     assert rw("http://localhost:4566/_ministack/cfn-response/tok") == \
@@ -13309,8 +13635,10 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:arch-x86-fn",
     }
     code = _make_zip("def handler(e, c): pass")
+    # A refused bind mount is retried once with the code copied in.
+    pinned = ["linux/amd64"] * (2 if "bind source path" in str(failure) else 1)
     lsvc._spawn_lambda_container(config, code)
-    assert runs == ["linux/amd64", None]
+    assert runs == pinned + [None]
     assert pulls == ["linux/amd64"]
 
     runs.clear(), pulls.clear()
@@ -13327,7 +13655,7 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         lsvc.reset()
         assert lsvc._unrunnable_docker_platforms == set()
     else:
-        assert runs == ["linux/amd64", None] and pulls == ["linux/amd64"]
+        assert runs == pinned + [None] and pulls == ["linux/amd64"]
 
 
 # ─────────────────────────────── SnapStart ───────────────────────────────
@@ -14059,7 +14387,76 @@ def test_snapstart_publish_fails_version_on_broken_init(lam):
         ver = lam.publish_version(FunctionName=fname)
         cfg = _snap_wait_state(lam, fname, ver["Version"], "Failed")
         assert cfg["StateReasonCode"] == "FunctionError"
-        assert "boom-init" in cfg["StateReason"]
+        assert cfg["StateReason"] == "An error occurred during function initialization."
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+def test_snapstart_docker_publish_runs_init_once_and_fails_a_broken_init(lam):
+    fname = f"snap-docker-{_uuid_mod.uuid4().hex[:8]}"
+    good = ("import os\n_path = '/tmp/inits'\nopen(_path, 'a').write('x')\n"
+            "def handler(event, context):\n    return len(open(_path).read())\n")
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(good)}, SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        ver = lam.publish_version(FunctionName=fname)["Version"]
+        _snap_wait_state(lam, fname, ver, "Active", attempts=240)
+        out = lam.invoke(FunctionName=fname, Qualifier=ver)
+        assert json.loads(out["Payload"].read()) == 1
+        lam.update_function_code(FunctionName=fname, ZipFile=_zip_lambda("raise RuntimeError('boom-init')\n"))
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)["Version"]
+        cfg = _snap_wait_state(lam, fname, bad, "Failed", attempts=240)
+        assert cfg["StateReasonCode"] == "FunctionError"
+        assert "LastUpdateStatus" not in cfg
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_snapstart_version_reports_last_update_status_only_when_active(lam):
+    fname = f"snap-lus-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(
+        FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _zip_lambda(
+            "import time\ntime.sleep(2)\ndef handler(event, context):\n    return 1\n")},
+        SnapStart={"ApplyOn": "PublishedVersions"},
+    )
+    try:
+        _snap_wait_active(lam, fname)
+        good = lam.publish_version(FunctionName=fname)
+        assert good["State"] == "Pending"
+        assert "LastUpdateStatus" not in good
+        pending = lam.get_function_configuration(FunctionName=fname, Qualifier=good["Version"])
+        assert pending["State"] == "Pending"
+        assert "LastUpdateStatus" not in pending
+        active = _snap_wait_state(lam, fname, good["Version"], "Active")
+        assert active["LastUpdateStatus"] == "Successful"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in active
+        latest = lam.get_function_configuration(FunctionName=fname)
+        assert latest["State"] == "Active"
+        for key in ("StateReason", "StateReasonCode", "LastUpdateStatusReason", "LastUpdateStatusReasonCode"):
+            assert key not in latest
+
+        lam.update_function_code(
+            FunctionName=fname,
+            ZipFile=_zip_lambda("raise RuntimeError('init fails')\n"),
+        )
+        lam.get_waiter("function_updated_v2").wait(FunctionName=fname)
+        bad = lam.publish_version(FunctionName=fname)
+        assert "LastUpdateStatus" not in bad
+        failed = _snap_wait_state(lam, fname, bad["Version"], "Failed")
+        assert "LastUpdateStatus" not in failed
+        assert "LastUpdateStatusReason" not in failed
+        assert "LastUpdateStatusReasonCode" not in failed
     finally:
         lam.delete_function(FunctionName=fname)
 
@@ -16892,3 +17289,54 @@ def test_invoke_event_retry_reuses_request_id(lam, logs):
         assert seen_attempts == [expected_id, expected_id]
     finally:
         lam.delete_function(FunctionName=name)
+
+
+@pytest.mark.parametrize("memory", [128, 1024, 10240])
+@pytest.mark.parametrize("package_type", ["Zip", "Image"])
+def test_lambda_container_memory_is_the_function_memory_size(monkeypatch, memory, package_type):
+    """The container gets the function's MemorySize as its memory and no swap on top (#2890)."""
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    captured = _spawn_capture_run_kwargs(monkeypatch, endpoint="http://localhost:4566", config_overrides={
+        "MemorySize": memory, "PackageType": package_type, "ImageUri": "public.ecr.aws/lambda/python:3.12"})
+    assert captured["mem_limit"] == captured["memswap_limit"] == f"{memory}m"
+
+
+def test_lambda_memory_size_is_validated_as_on_aws(lam):
+    """MemorySize below 128 or above 32768 fails the model constraint; 10241..32768 the 10240 quota; a string is a
+    SerializationException (#2890, AWS capture)."""
+    raw = boto3.client("lambda", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id="test",
+                       aws_secret_access_key="test", config=Config(parameter_validation=False))
+    name = f"mem-{_uuid_mod.uuid4().hex[:8]}"
+    zip_bytes = _make_zip("def handler(e, c):\n    return 1\n")
+
+    def create(memory):
+        return raw.create_function(FunctionName=name, Runtime="python3.12", Handler="index.handler",
+                                   Role="arn:aws:iam::000000000000:role/r", Code={"ZipFile": zip_bytes},
+                                   MemorySize=memory)
+
+    def refusal(call):
+        with pytest.raises(ClientError) as exc:
+            call()
+        return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+    low = "1 validation error detected: Value '{}' at 'memorySize' failed to satisfy constraint: " \
+          "Member must have value greater than or equal to 128"
+    quota = "'MemorySize' value failed to satisfy constraint: Member must have value less than or equal to 10240"
+    for memory in (-1, 0, 64, 127):
+        assert refusal(lambda: create(memory)) == ("ValidationException", low.format(memory))
+    for memory in (10241, 32768):
+        assert refusal(lambda: create(memory)) == ("ValidationException", quota)
+    assert refusal(lambda: create(32769)) == ("ValidationException", (
+        "1 validation error detected: Value '32769' at 'memorySize' failed to satisfy constraint: "
+        "Member must have value less than or equal to 32768"))
+    assert refusal(lambda: create("abc")) == ("SerializationException", "STRING_VALUE can not be converted to an Integer")
+    try:
+        assert create(129)["MemorySize"] == 129
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=64)) == (
+            "ValidationException", low.format(64))
+        assert refusal(lambda: raw.update_function_configuration(FunctionName=name, MemorySize=10241)) == (
+            "ValidationException", quota)
+        assert raw.get_function_configuration(FunctionName=name)["MemorySize"] == 129
+        assert raw.update_function_configuration(FunctionName=name, MemorySize=10240)["MemorySize"] == 10240
+    finally:
+        raw.delete_function(FunctionName=name)

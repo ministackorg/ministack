@@ -20,6 +20,8 @@ _HEADERS = {"host": "localhost:4566"}
     "CreateReceiptRuleSet", "ListReceiptRuleSets", "DescribeReceiptRuleSet",
     "DeleteReceiptRuleSet", "SetActiveReceiptRuleSet", "DescribeActiveReceiptRuleSet",
     "CreateReceiptRule", "DescribeReceiptRule", "DeleteReceiptRule",
+    "CreateConfigurationSetEventDestination", "UpdateConfigurationSetEventDestination",
+    "DeleteConfigurationSetEventDestination", "PutConfigurationSetDeliveryOptions",
 ])
 @pytest.mark.parametrize("method", ["GET", "POST"])
 def test_ses_receipt_actions_route_without_signature(action, method):

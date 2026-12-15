@@ -3204,3 +3204,36 @@ def test_list_tags_for_an_arn_without_this_account(appconfig_client):
             f"of account {caller}.")
     finally:
         _delete_application(ac, app)
+
+
+def test_hosted_configuration_with_a_disabled_customer_managed_key(secret_target, kms_client):
+    """#2980, captured on AWS: while the deployment's customer managed key is disabled,
+    GetLatestConfiguration answers 400 and serves the configuration again once the key is enabled."""
+    t = secret_target
+    key = kms_client.create_key(Description=t.name)["KeyMetadata"]
+    try:
+        profile = t.ac.create_configuration_profile(
+            ApplicationId=t.app, Name="hosted-cmk", LocationUri="hosted", Type="AWS.Freeform",
+            KmsKeyIdentifier=key["Arn"])["Id"]
+        t.ac.create_hosted_configuration_version(
+            ApplicationId=t.app, ConfigurationProfileId=profile, Content=b'{"probe": 1}',
+            ContentType="application/json")
+        env = t.env()
+        t.deploy(env, profile, "1", KmsKeyIdentifier=key["Arn"])
+        assert t.poll(t.session(env, profile))[0] == b'{"probe": 1}'
+        kms_client.disable_key(KeyId=key["KeyId"])
+        token = t.session(env, profile)
+        with pytest.raises(ClientError) as exc:
+            t.poll(token)
+        err = exc.value.response
+        assert (err["ResponseMetadata"]["HTTPStatusCode"], err["Error"]["Code"], err["Error"]["Message"]) == (
+            400, "BadRequestException", "Misconfigured resources required to decrypt configuration")
+        kms_client.enable_key(KeyId=key["KeyId"])
+        assert t.poll(t.session(env, profile))[0] == b'{"probe": 1}'
+        kms_client.schedule_key_deletion(KeyId=key["KeyId"], PendingWindowInDays=7)
+        with pytest.raises(ClientError) as exc:
+            t.poll(t.session(env, profile))
+        assert exc.value.response["Error"]["Message"] == "Misconfigured resources required to decrypt configuration"
+    finally:
+        if kms_client.describe_key(KeyId=key["KeyId"])["KeyMetadata"]["KeyState"] != "PendingDeletion":
+            kms_client.schedule_key_deletion(KeyId=key["KeyId"], PendingWindowInDays=7)

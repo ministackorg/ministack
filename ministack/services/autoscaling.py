@@ -248,7 +248,9 @@ def _reconcile_instances(asg):
     desired = asg["DesiredCapacity"]
     instances = asg["Instances"]
     if len(instances) > desired:
-        del instances[desired:]
+        unprotected = [inst for inst in reversed(instances) if not inst["ProtectedFromScaleIn"]]
+        for inst in unprotected[:len(instances) - desired]:
+            instances.remove(inst)
         return
     azs = asg["AvailabilityZones"] or [f"{get_region()}a"]
     launch_template = (asg.get("LaunchTemplate")
@@ -919,6 +921,20 @@ def _set_desired_capacity(p):
     return _xml(200, "SetDesiredCapacityResponse", "")
 
 
+def _set_instance_protection(p):
+    name = _p(p, "AutoScalingGroupName")
+    asg = _asgs.get(name)
+    if not asg:
+        return _error("ValidationError", f"AutoScalingGroup name not found - AutoScalingGroup {name} not found")
+    ids = set(_parse_member_list(p, "InstanceIds"))
+    protected = _p(p, "ProtectedFromScaleIn") == "true"
+    for inst in asg["Instances"]:
+        if inst["InstanceId"] in ids:
+            inst["ProtectedFromScaleIn"] = protected
+    _reconcile_instances(asg)
+    return _xml(200, "SetInstanceProtectionResponse", "<SetInstanceProtectionResult/>")
+
+
 def _delete_asg(p):
     name = _p(p, "AutoScalingGroupName")
     asg = _asgs.get(name)
@@ -1534,6 +1550,7 @@ _ACTION_MAP = {
     "UpdateAutoScalingGroup": _update_asg,
     "DeleteAutoScalingGroup": _delete_asg,
     "SetDesiredCapacity": _set_desired_capacity,
+    "SetInstanceProtection": _set_instance_protection,
     "DescribeAutoScalingInstances": _describe_asg_instances,
     "DescribeScalingActivities": _describe_scaling_activities,
     "StartInstanceRefresh": _start_instance_refresh,

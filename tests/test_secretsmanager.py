@@ -1828,7 +1828,7 @@ def test_secretsmanager_rotation_schedule_and_cancel(sm, lam):
                 start = hour + dt.timedelta(hours=1)
                 while (start.weekday(), start.hour) != (0, 8):
                     start += dt.timedelta(hours=1)
-                days, end = max(1, (start.date() - now.date()).days), _window_end(start)
+                days, end = (start.date() - now.date()).days, _window_end(start)
             assert d["RotationEnabled"] is True and d["RotationRules"] == {"AutomaticallyAfterDays": days, **rules}
             assert d["NextRotationDate"] == end, rules
             assert "LastRotatedDate" not in d

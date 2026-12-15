@@ -451,6 +451,27 @@ def test_scheduler_at_expression(scheduler):
     scheduler.delete_schedule(Name=name)
 
 
+@pytest.mark.parametrize("expression", [
+    "at(2030-01-01T00:00:00Z)", "at(2030-01-01T00:00:00.123)", "at(2030-01-01T00:00:00+00:00)",
+    "at(2030-01-01)", "at(tomorrow)",
+], ids=["zulu", "millis", "offset", "date-only", "word"])
+def test_scheduler_at_expression_invalid(scheduler, expression):
+    """Real AWS (us-east-2, 2026-12-07): an at() value outside at(yyyy-mm-ddThh:mm:ss) is
+    refused before anything is stored."""
+    name = f"at-bad-{_uid()}"
+    with pytest.raises(ClientError) as exc:
+        scheduler.create_schedule(
+            Name=name, ScheduleExpression=expression, FlexibleTimeWindow={"Mode": "OFF"},
+            Target={"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop",
+                    "RoleArn": "arn:aws:iam::000000000000:role/test"})
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+    assert exc.value.response["Error"]["Message"] == f"Invalid Schedule Expression {expression}."
+    with pytest.raises(ClientError) as missing:
+        scheduler.get_schedule(Name=name)
+    assert missing.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
 # ---------------------------------------------------------------------------
 # Tags
 # ---------------------------------------------------------------------------

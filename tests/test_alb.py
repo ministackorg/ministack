@@ -295,6 +295,113 @@ def test_elbv2_rule_crud(elbv2):
     elbv2.delete_target_group(TargetGroupArn=tg_arn)
     elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
 
+
+def _tg_lb_arns(elbv2, tg_arn):
+    return elbv2.describe_target_groups(TargetGroupArns=[tg_arn])["TargetGroups"][0]["LoadBalancerArns"]
+
+
+def test_elbv2_rule_forward_lists_load_balancer_on_target_group(elbv2):
+    # A target group reached only through a listener rule is routed to by that rule's load balancer.
+    lb_arn = elbv2.create_load_balancer(Name="qa-alb-rule-tg-lb")["LoadBalancers"][0]["LoadBalancerArn"]
+    tgs = [elbv2.create_target_group(Name=f"qa-tg-rlb-{n}", Protocol="HTTP", Port=80, VpcId="vpc-00000001")
+           ["TargetGroups"][0]["TargetGroupArn"] for n in ("default", "rule", "weighted", "modified")]
+    tg_default, tg_rule, tg_weighted, tg_mod = tgs
+    l_arn = elbv2.create_listener(
+        LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80,
+        DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_default}],
+    )["Listeners"][0]["ListenerArn"]
+    elbv2.create_rule(
+        ListenerArn=l_arn, Priority=10,
+        Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": ["/api/*"]}}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_rule}],
+    )
+    elbv2.create_rule(
+        ListenerArn=l_arn, Priority=20,
+        Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": ["/w/*"]}}],
+        Actions=[{"Type": "forward", "ForwardConfig": {"TargetGroups": [
+            {"TargetGroupArn": tg_rule, "Weight": 1}, {"TargetGroupArn": tg_weighted, "Weight": 1}]}}],
+    )
+    r_arn = elbv2.create_rule(
+        ListenerArn=l_arn, Priority=30,
+        Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": ["/x/*"]}}],
+        Actions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "404"}}],
+    )["Rules"][0]["RuleArn"]
+    assert _tg_lb_arns(elbv2, tg_mod) == []
+    elbv2.modify_rule(RuleArn=r_arn, Actions=[{"Type": "forward", "TargetGroupArn": tg_mod}])
+
+    for tg_arn in tgs:
+        assert _tg_lb_arns(elbv2, tg_arn) == [lb_arn]
+    listed = elbv2.describe_target_groups(LoadBalancerArn=lb_arn)["TargetGroups"]
+    assert sorted(t["TargetGroupArn"] for t in listed) == sorted(tgs)
+
+    elbv2.delete_listener(ListenerArn=l_arn)
+    for tg_arn in tgs:
+        elbv2.delete_target_group(TargetGroupArn=tg_arn)
+    elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+
+
+def test_elbv2_target_group_load_balancer_dropped_when_no_rule_forwards(elbv2):
+    lb_arn = elbv2.create_load_balancer(Name="qa-alb-rule-tg-drop")["LoadBalancers"][0]["LoadBalancerArn"]
+    tg_default = elbv2.create_target_group(Name="qa-tg-rdrop-default", Protocol="HTTP", Port=80,
+                                           VpcId="vpc-00000001")["TargetGroups"][0]["TargetGroupArn"]
+    tg_shared = elbv2.create_target_group(Name="qa-tg-rdrop-shared", Protocol="HTTP", Port=80,
+                                          VpcId="vpc-00000001")["TargetGroups"][0]["TargetGroupArn"]
+    l_arn = elbv2.create_listener(
+        LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80,
+        DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_default}],
+    )["Listeners"][0]["ListenerArn"]
+    r1, r2 = (elbv2.create_rule(
+        ListenerArn=l_arn, Priority=priority,
+        Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": [path]}}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_shared}],
+    )["Rules"][0]["RuleArn"] for priority, path in ((10, "/a/*"), (20, "/b/*")))
+
+    # Another rule still forwards to the group, so the load balancer stays.
+    elbv2.delete_rule(RuleArn=r1)
+    assert _tg_lb_arns(elbv2, tg_shared) == [lb_arn]
+    elbv2.modify_rule(RuleArn=r2, Actions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "404"}}])
+    assert _tg_lb_arns(elbv2, tg_shared) == []
+
+    elbv2.modify_rule(RuleArn=r2, Actions=[{"Type": "forward", "TargetGroupArn": tg_shared}])
+    assert _tg_lb_arns(elbv2, tg_shared) == [lb_arn]
+    elbv2.delete_rule(RuleArn=r2)
+    assert _tg_lb_arns(elbv2, tg_shared) == []
+    assert _tg_lb_arns(elbv2, tg_default) == [lb_arn]
+
+    # ModifyListener moves the default action: the old default group loses the load balancer.
+    elbv2.modify_listener(ListenerArn=l_arn, DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_shared}])
+    assert _tg_lb_arns(elbv2, tg_default) == []
+    assert _tg_lb_arns(elbv2, tg_shared) == [lb_arn]
+
+    # DeleteListener takes its rules with it.
+    elbv2.create_rule(
+        ListenerArn=l_arn, Priority=30,
+        Conditions=[{"Field": "path-pattern", "PathPatternConfig": {"Values": ["/c/*"]}}],
+        Actions=[{"Type": "forward", "TargetGroupArn": tg_shared}],
+    )
+    elbv2.delete_listener(ListenerArn=l_arn)
+    assert _tg_lb_arns(elbv2, tg_shared) == []
+    assert _tg_lb_arns(elbv2, tg_default) == []
+    assert elbv2.describe_target_groups(LoadBalancerArn=lb_arn)["TargetGroups"] == []
+
+    elbv2.delete_target_group(TargetGroupArn=tg_default)
+    elbv2.delete_target_group(TargetGroupArn=tg_shared)
+    elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+
+
+def test_elbv2_delete_load_balancer_takes_its_listeners_and_target_group_links(elbv2):
+    lb_arn = elbv2.create_load_balancer(Name="qa-alb-del-children")["LoadBalancers"][0]["LoadBalancerArn"]
+    tg_arn = elbv2.create_target_group(Name="qa-tg-del-children", Protocol="HTTP", Port=80,
+                                       VpcId="vpc-00000001")["TargetGroups"][0]["TargetGroupArn"]
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80,
+                                  DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}])["Listeners"][0]["ListenerArn"]
+    assert _tg_lb_arns(elbv2, tg_arn) == [lb_arn]
+    elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+    assert _tg_lb_arns(elbv2, tg_arn) == []
+    assert l_arn not in [l["ListenerArn"] for l in elbv2.describe_listeners(LoadBalancerArn=lb_arn)["Listeners"]]
+    elbv2.delete_target_group(TargetGroupArn=tg_arn)
+
+
 def test_elbv2_register_deregister_targets(elbv2):
     tg_arn = elbv2.create_target_group(
         Name="qa-tg-targets",
@@ -3290,6 +3397,35 @@ def test_elbv2_set_rule_priorities_returns_rules_without_transforms(elbv2, trans
         [_url_rewrite(), _host_rewrite()])
 
 
+def test_elbv2_rule_priority_in_use_is_refused(elbv2, transform_listener):
+    """AWS: captured 2026-12-08 (fork-39 create-rule-10-again, set-priorities-20-to-10,
+    set-priorities-two-to-same, set-priorities-swap). A priority is unique per listener;
+    a refused call changes nothing, and a swap in one call is accepted."""
+    def rule(priority, path):
+        return elbv2.create_rule(
+            ListenerArn=transform_listener, Priority=priority,
+            Conditions=[{"Field": "path-pattern", "Values": [path]}],
+            Actions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}])["Rules"][0]
+
+    first = rule(10, "/a")
+    with pytest.raises(ClientError) as exc:
+        rule(10, "/b")
+    _refused(exc, "Priority '10' is currently in use", "PriorityInUse")
+    third = rule(20, "/c")
+    with pytest.raises(ClientError) as exc:
+        elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": third["RuleArn"], "Priority": 10}])
+    _refused(exc, "One or more priorities not found", "PriorityInUse")
+    with pytest.raises(ClientError) as exc:
+        elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": first["RuleArn"], "Priority": 60},
+                                                  {"RuleArn": third["RuleArn"], "Priority": 60}])
+    _refused(exc, "Priority '60' was provided multiple times")
+    assert sorted(r["Priority"] for r in _non_default_rules(elbv2, transform_listener)) == ["10", "20"]
+    elbv2.set_rule_priorities(RulePriorities=[{"RuleArn": first["RuleArn"], "Priority": 20},
+                                              {"RuleArn": third["RuleArn"], "Priority": 10}])
+    assert {r["RuleArn"]: r["Priority"] for r in _non_default_rules(elbv2, transform_listener)} == {
+        first["RuleArn"]: "20", third["RuleArn"]: "10"}
+
+
 def test_elbv2_rule_transforms_survive_a_state_round_trip(monkeypatch, tmp_path):
     """Rules persist as dicts, so their Transforms come back after a save and restore."""
     from ministack.core import persistence
@@ -3941,3 +4077,87 @@ def test_elbv2_load_balancer_network_interfaces(elbv2, ec2):
             ec2.delete_subnet(SubnetId=subnet)
         ec2.delete_vpc(VpcId=vpc)
     assert left == []
+
+
+@pytest.mark.serial
+def test_elbv2_dataplane_forward_through_network_load_balancer_address(elbv2, ec2):
+    """An ip target that is a Network Load Balancer's own address is reached through that load balancer's
+    listener and target group (us-east-2 capture). The emulator's health endpoint is the backend."""
+    import urllib.request as _req
+
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    nlb_arn = elbv2.create_load_balancer(
+        Name="dp-nlb-hop", Type="network", Scheme="internal", Subnets=[subnet])["LoadBalancers"][0]["LoadBalancerArn"]
+    nlb_tg_arn = nlb_l_arn = alb = None
+    try:
+        nlb_tg_arn = elbv2.create_target_group(
+            Name="dp-nlb-hop-tg", Protocol="TCP", Port=8000, VpcId="vpc-00000001",
+            TargetType="ip")["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.register_targets(TargetGroupArn=nlb_tg_arn, Targets=[{"Id": "127.0.0.1", "Port": _SERVER_GATEWAY_PORT}])
+        nlb_l_arn = elbv2.create_listener(
+            LoadBalancerArn=nlb_arn, Protocol="TCP", Port=8000,
+            DefaultActions=[{"Type": "forward", "TargetGroupArn": nlb_tg_arn}])["Listeners"][0]["ListenerArn"]
+        (eni,) = ec2.describe_network_interfaces(Filters=[
+            {"Name": "description", "Values": ["ELB " + nlb_arn.split(":loadbalancer/")[1]]}])["NetworkInterfaces"]
+        alb = _alb_http_target_setup(elbv2, "dp-alb-hop", eni["PrivateIpAddress"], 8000)
+        resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/dp-alb-hop/_ministack/health", method="GET"))
+        assert resp.status == 200
+        assert "services" in json.loads(resp.read())
+    finally:
+        if alb:
+            _alb_http_target_teardown(elbv2, *alb)
+        _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
+
+
+def test_elbv2_dataplane_through_network_load_balancer_tls_listener(elbv2, ec2):
+    """A TLS listener ends the TLS of an HTTPS target group, and its TCP target group is reached in plain HTTP."""
+    import urllib.request as _req
+
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    nlb_arn = elbv2.create_load_balancer(
+        Name="dp-nlb-tls", Type="network", Scheme="internal", Subnets=[subnet])["LoadBalancers"][0]["LoadBalancerArn"]
+    nlb_tg_arn = nlb_l_arn = alb = None
+    try:
+        nlb_tg_arn = elbv2.create_target_group(
+            Name="dp-nlb-tls-tg", Protocol="TCP", Port=8443, VpcId="vpc-00000001",
+            TargetType="ip")["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.register_targets(TargetGroupArn=nlb_tg_arn, Targets=[{"Id": "127.0.0.1", "Port": _SERVER_GATEWAY_PORT}])
+        nlb_l_arn = elbv2.create_listener(
+            LoadBalancerArn=nlb_arn, Protocol="TLS", Port=8443, Certificates=[{"CertificateArn": _TLS_CERT}],
+            DefaultActions=[{"Type": "forward", "TargetGroupArn": nlb_tg_arn}])["Listeners"][0]["ListenerArn"]
+        (eni,) = ec2.describe_network_interfaces(Filters=[
+            {"Name": "description", "Values": ["ELB " + nlb_arn.split(":loadbalancer/")[1]]}])["NetworkInterfaces"]
+        alb = _alb_http_target_setup(elbv2, "dp-alb-tls", eni["PrivateIpAddress"], 8443, protocol="HTTPS")
+        resp = _req.urlopen(_req.Request(f"{_endpoint}/_alb/dp-alb-tls/_ministack/health", method="GET"))
+        assert resp.status == 200
+    finally:
+        if alb:
+            _alb_http_target_teardown(elbv2, *alb)
+        _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
+
+
+def test_elbv2_lambda_target_group_refuses_a_second_target(elbv2, lam):
+    """AWS: captured 2026-12-11 (fork-86 register-a, register-b, health). A lambda target group
+    holds one target; registering another function's alias is refused and the first one stays."""
+    tg_arn = elbv2.create_target_group(Name="lambda-one-target-tg", TargetType="lambda")["TargetGroups"][0]["TargetGroupArn"]
+    aliases = []
+    try:
+        for tag in ("a", "b"):
+            fn = f"lambda-one-target-{tag}"
+            lam.create_function(FunctionName=fn, Runtime="python3.12", Role="arn:aws:iam::000000000000:role/test-role",
+                                Handler="index.handler", Code={"ZipFile": _alb_zip("def handler(e, c):\n    return {}\n")})
+            version = lam.publish_version(FunctionName=fn)["Version"]
+            aliases.append(lam.create_alias(FunctionName=fn, Name="live", FunctionVersion=version)["AliasArn"])
+        elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": aliases[0]}])
+        with pytest.raises(ClientError) as exc:
+            elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": aliases[1]}])
+        _refused(exc, f"The maximum number of targets on target group '{tg_arn}' has been reached", "TooManyTargets")
+        health = elbv2.describe_target_health(TargetGroupArn=tg_arn)["TargetHealthDescriptions"]
+        assert [d["Target"]["Id"] for d in health] == [aliases[0]]
+    finally:
+        elbv2.delete_target_group(TargetGroupArn=tg_arn)
+        for tag in ("a", "b"):
+            try:
+                lam.delete_function(FunctionName=f"lambda-one-target-{tag}")
+            except ClientError:
+                pass

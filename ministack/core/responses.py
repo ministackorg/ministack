@@ -703,7 +703,9 @@ _BOTOCORE_NAME = {
 #           so this override does not apply to success envelopes.
 #   s3    — rest-xml, but S3 answers application/xml where the other
 #           rest-xml services (route53) answer text/xml.
+#   athena — answers in the request's protocol whatever botocore declares; JSON 1.1 here, REST-JSON in athena.wire_response.
 _WIRE_CT_OVERRIDE = {
+    "athena": "application/x-amz-json-1.1",
     "sesv2": "application/x-amz-json-1.1",
     "s3": "application/xml",
 }
