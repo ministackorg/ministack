@@ -6565,7 +6565,7 @@ def test_rule_to_queue_whose_policy_does_not_allow_events_goes_to_target_dlq(eb,
 
 
 @pytest.mark.auth_contract
-@pytest.mark.parametrize("kind", ["event-bus", "event-bus-no-policy", "state-machine"])
+@pytest.mark.parametrize("kind", ["event-bus", "event-bus-no-policy", "state-machine", "state-machine-no-policy"])
 def test_rule_target_whose_role_denies_the_call_goes_to_target_dlq(eb, sqs, iam, sfn, auth_enabled, kind):
     slug = _uuid_mod.uuid4().hex[:8]
     bus, rule, role_name, sm_role_name = f"rd-bus-{slug}", f"rd-rule-{slug}", f"rd-role-{slug}", f"rd-sm-role-{slug}"
@@ -6577,7 +6577,7 @@ def test_rule_target_whose_role_denies_the_call_goes_to_target_dlq(eb, sqs, iam,
     role = iam.create_role(RoleName=role_name, AssumeRolePolicyDocument=trust("events.amazonaws.com"))["Role"]["Arn"]
     eb.create_event_bus(Name=bus)
     sm_arn = None
-    if kind != "state-machine":
+    if not kind.startswith("state-machine"):
         arn, action = eb.create_event_bus(Name=f"rd-dst-{slug}")["EventBusArn"], "events:PutEvents"
     else:
         sm_role = iam.create_role(RoleName=sm_role_name, AssumeRolePolicyDocument=trust("states.amazonaws.com"))["Role"]["Arn"]
@@ -6588,7 +6588,7 @@ def test_rule_target_whose_role_denies_the_call_goes_to_target_dlq(eb, sqs, iam,
         action = "states:StartExecution"
     dlq = sqs.create_queue(QueueName=f"rd-dlq-{slug}")["QueueUrl"]
     dlq_arn = sqs.get_queue_attributes(QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
-    policies = () if kind == "event-bus-no-policy" else (("allow", "Allow", arn), ("deny", "Deny", "*"))
+    policies = () if kind.endswith("no-policy") else (("allow", "Allow", arn), ("deny", "Deny", "*"))
     for name, effect, resource in policies:
         iam.put_role_policy(RoleName=role_name, PolicyName=name, PolicyDocument=json.dumps({
             "Version": "2012-10-17", "Statement": [{"Effect": effect, "Action": action, "Resource": resource}]}))
@@ -6615,14 +6615,15 @@ def test_rule_target_whose_role_denies_the_call_goes_to_target_dlq(eb, sqs, iam,
         attrs = {k: v["StringValue"] for k, v in msg["MessageAttributes"].items()}
         assert attrs["ERROR_CODE"] == "NO_PERMISSIONS"
         assert (attrs["RULE_ARN"], attrs["TARGET_ARN"]) == (rule_arn, arn)
-        if kind != "state-machine":
+        if not kind.startswith("state-machine"):
             assert attrs["ERROR_MESSAGE"] == "Lack of permissions to invoke cross account target."
         else:
+            reason = ("because no identity-based policy allows the states:StartExecution action" if policies == ()
+                      else "with an explicit deny in an identity-based policy")
             assert attrs["ERROR_MESSAGE"].startswith(f"User: arn:aws:sts::000000000000:assumed-role/{role_name}/")
             assert attrs["ERROR_MESSAGE"].split(" ", 2)[2].startswith(
-                f"is not authorized to perform: states:StartExecution on resource: {arn} with an explicit deny in an "
-                "identity-based policy (Service: AWSStepFunctions; Status Code: 400; Error Code: AccessDeniedException; "
-                "Request ID: ")
+                f"is not authorized to perform: states:StartExecution on resource: {arn} {reason} "
+                "(Service: AWSStepFunctions; Status Code: 400; Error Code: AccessDeniedException; Request ID: ")
             assert sfn.list_executions(stateMachineArn=sm_arn)["executions"] == []
     finally:
         eb.remove_targets(Rule=rule, EventBusName=bus, Ids=["t"])

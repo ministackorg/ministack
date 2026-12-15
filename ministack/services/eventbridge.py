@@ -2728,10 +2728,13 @@ def _raise_if_role_denies_start_execution(arn, target):
     principal = f"arn:aws:sts::{account}:assumed-role/{role_name}/{new_uuid().replace('-', '')}"
     ctx = EvalContext(principal_arn=principal, principal_type="AssumedRole", principal_account=account,
                       action="states:StartExecution", resource_arn=arn, region=get_region())
-    if evaluate(ctx, _gather_role_policies(role_name, account)).decision == "Deny":
+    decision = evaluate(ctx, _gather_role_policies(role_name, account)).decision
+    if decision != "Allow":
+        reason = ("with an explicit deny in an identity-based policy" if decision == "Deny"
+                  else "because no identity-based policy allows the states:StartExecution action")
         raise _TargetDeliveryError(
             "NO_PERMISSIONS", f"User: {principal} is not authorized to perform: states:StartExecution on resource: "
-            f"{arn} with an explicit deny in an identity-based policy (Service: AWSStepFunctions; Status Code: 400; "
+            f"{arn} {reason} (Service: AWSStepFunctions; Status Code: 400; "
             f"Error Code: AccessDeniedException; Request ID: {new_uuid()}; Proxy: null)")
 
 

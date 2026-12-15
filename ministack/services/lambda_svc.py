@@ -50,7 +50,7 @@ import zlib
 from datetime import datetime, timezone
 from functools import wraps
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
@@ -72,6 +72,7 @@ from ministack.core.lambda_runtime import (
     invalidate_worker,
     reap_idle_workers,
     release_worker,
+    runs_snapstart_in_container,
     runtime_exit_message,
     runtime_exit_reason,
 )
@@ -1722,6 +1723,19 @@ def _stamp_snapstart_published_version(ver_config: dict) -> bool:
     return True
 
 
+def runtime_api_bind_host() -> str:
+    """Where a ContainerWorker's Runtime API listens: only the address its containers reach."""
+    if _running_in_container():
+        return "0.0.0.0"
+    try:
+        client = _get_docker_client()
+        if "Docker Desktop" in (client.info().get("OperatingSystem") or ""):
+            return "127.0.0.1"
+        return client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
+    except Exception:
+        return "0.0.0.0"
+
+
 def _snapstart_init_in_rie(container, tmpdir, config: dict) -> None:
     """Run init in the pooled RIE container through one invoke the python shim answers itself."""
     env = (container.attrs.get("Config") or {}).get("Env") or []
@@ -1760,7 +1774,8 @@ def _snapstart_provision_version_async(name: str, ver_record: dict) -> None:
         try:
             runtime = ver_config.get("Runtime", "")
             package_type = ver_config.get("PackageType", "Zip")
-            use_docker = (
+            in_container = runs_snapstart_in_container(ver_config) and _docker_available and _get_docker_client() is not None
+            use_docker = not in_container and (
                 LAMBDA_STRICT
                 or package_type == "Image"
                 or LAMBDA_EXECUTOR == "docker"
@@ -5091,6 +5106,11 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         # Rewrite localhost/127.0.0.1 → host.docker.internal for container access
         endpoint = _rewrite_host_for_container(endpoint)
     container_env["AWS_ENDPOINT_URL"] = endpoint
+    if config.get("_ms_runtime_api"):
+        # ContainerWorker: the runtime talks to MiniStack's Runtime API, not RIE, and inits as SnapStart does.
+        api_host = urlparse(endpoint).hostname if _running_in_container() else "host.docker.internal"
+        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{config['_ms_runtime_api']}"
+        container_env["AWS_LAMBDA_INITIALIZATION_TYPE"] = "snap-start"
     # The host MiniStack advertises for itself (custom-resource ResponseURLs
     # carry it); the Node shim downgrades https to http for it.
     advertised_host = os.environ.get("MINISTACK_HOST", "").split(":")[0]
@@ -5226,7 +5246,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # at that name, as the ECS and EKS container paths already do. After the
     # flags merge, and setdefault twice over, so an explicit
     # `--add-host host.docker.internal:...` in LAMBDA_DOCKER_FLAGS still wins.
-    if "host.docker.internal" in endpoint:
+    if "host.docker.internal" in endpoint or "host.docker.internal" in container_env.get("AWS_LAMBDA_RUNTIME_API", ""):
         run_kwargs.setdefault("extra_hosts", {}).setdefault(
             "host.docker.internal", "host-gateway"
         )
@@ -5279,7 +5299,15 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     create_kwargs = {k: v for k, v in run_kwargs.items()
                      if k not in ("detach", "stdin_open")}
     try:
-        container = client.containers.create(**create_kwargs)
+        try:
+            container = client.containers.create(**create_kwargs)
+        except Exception as exc:
+            if not (code_dir and not _use_docker_cp and "bind source path does not exist" in str(exc)):
+                raise
+            # Docker Desktop can refuse a just-extracted directory for a few seconds: copy the code in instead.
+            create_kwargs["mounts"] = [m for m in create_kwargs.get("mounts") or [] if m.get("Source") != code_dir]
+            _use_docker_cp = True
+            container = client.containers.create(**create_kwargs)
     except Exception as exc:
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container create failed: {exc}")
@@ -5737,6 +5765,8 @@ def _execute_function_dispatch(func: dict, config: dict, event: dict,
     proxy_url = _proxy_url_for(config)
     if proxy_url:
         result = _execute_function_proxy(func, event, proxy_url, request_id)
+    elif runs_snapstart_in_container(config) and _docker_available and _get_docker_client() is not None:
+        result = _execute_function_provided_warm(func, event, request_id)
     elif LAMBDA_STRICT:
         result = _execute_function_docker(func, event, request_id)
     elif config.get("PackageType") == "Image" and config.get("ImageUri"):

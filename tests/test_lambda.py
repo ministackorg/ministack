@@ -13635,8 +13635,10 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:arch-x86-fn",
     }
     code = _make_zip("def handler(e, c): pass")
+    # A refused bind mount is retried once with the code copied in.
+    pinned = ["linux/amd64"] * (2 if "bind source path" in str(failure) else 1)
     lsvc._spawn_lambda_container(config, code)
-    assert runs == ["linux/amd64", None]
+    assert runs == pinned + [None]
     assert pulls == ["linux/amd64"]
 
     runs.clear(), pulls.clear()
@@ -13653,7 +13655,7 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         lsvc.reset()
         assert lsvc._unrunnable_docker_platforms == set()
     else:
-        assert runs == ["linux/amd64", None] and pulls == ["linux/amd64"]
+        assert runs == pinned + [None] and pulls == ["linux/amd64"]
 
 
 # ─────────────────────────────── SnapStart ───────────────────────────────
