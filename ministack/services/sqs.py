@@ -462,7 +462,7 @@ async def _dispatch(action: str, data: dict, qurl: str) -> dict:
 #  CORE ACTIONS
 # ────────────────────────────────────────────────────────────
 
-def _validate_redrive_policy(rp_str: str) -> None:
+def _validate_redrive_policy(rp_str: str, source_arn: str | None = None) -> None:
     """Real-AWS-parity validation for the RedrivePolicy queue attribute.
 
     AWS rejects malformed values at CreateQueue/SetQueueAttributes time with
@@ -500,8 +500,23 @@ def _validate_redrive_policy(rp_str: str) -> None:
         or dlq_spec.region != get_region()
     ):
         raise _Err("InvalidAttributeValue", err_msg, 400)
-    if _queue_by_arn(dlta) is None:
+    dlq = _queue_by_arn(dlta)
+    if dlq is None:
         raise _Err("InvalidAttributeValue", err_msg, 400)
+    try:
+        allow = json.loads(dlq["attributes"].get("RedriveAllowPolicy") or "{}")
+    except (TypeError, ValueError):
+        allow = {}
+    if (
+        source_arn is not None
+        and isinstance(allow, dict)
+        and allow.get("redrivePermission") == "byQueue"
+        and source_arn not in (allow.get("sourceQueueArns") or [])
+    ):
+        raise _Err("InvalidParameterValue",
+                   f"Value RedrivePolicy(maxReceiveCount={mrc_int}, deadLetterTargetArn={dlta}) for parameter "
+                   "RedrivePolicy is invalid. Reason: The value for the dead-letter queue's RedriveAllowPolicy "
+                   "attribute prevents you from completing this request.", 400)
 
 
 # Numeric attribute ranges per the SQS botocore service-2.json
@@ -541,7 +556,7 @@ def _act_create_queue(data: dict, _u: str) -> dict:
 
     attrs = data.get("Attributes") or {}
     if "RedrivePolicy" in attrs:
-        _validate_redrive_policy(str(attrs["RedrivePolicy"]))
+        _validate_redrive_policy(str(attrs["RedrivePolicy"]), f"arn:aws:sqs:{get_region()}:{get_account_id()}:{name}")
     _validate_numeric_attrs(attrs)
     is_fifo = name.endswith(".fifo") or attrs.get("FifoQueue") == "true"
 
@@ -1045,7 +1060,7 @@ def _act_set_queue_attributes(data: dict, qurl: str) -> dict:
     q = _get_q(url, "sqs:SetQueueAttributes")
     incoming = data.get("Attributes") or {}
     if "RedrivePolicy" in incoming and incoming["RedrivePolicy"] != "":
-        _validate_redrive_policy(str(incoming["RedrivePolicy"]))
+        _validate_redrive_policy(str(incoming["RedrivePolicy"]), q["attributes"].get("QueueArn", ""))
     _validate_numeric_attrs(incoming)
     for k, v in incoming.items():
         if k in {"Policy", "RedrivePolicy", "RedriveAllowPolicy"} and v == "":
