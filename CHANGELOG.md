@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **Step Functions — `aws-sdk:opensearch` tasks** — a Task with `arn:aws:states:::aws-sdk:opensearch:<action>` failed with `States.Runtime` ("Service 'opensearch' is not supported in MiniStack aws-sdk integrations"). All 20 implemented OpenSearch operations (domain lifecycle, configuration, change progress, versions, tags, and packages) now dispatch to OpenSearch in the execution's account and region with AWS Step Functions' Java-SDK-v2 acronym casing (`Arn`, `EbsOptions`, `EbsEnabled`, `VpcOptions`, `IpAddressType`, `TlsSecurityPolicy`, `AimlOptions`, while keeping `PackageID`, `EnforceHTTPS`, and `MultiAZWithStandbyEnabled`), ISO-8601 UTC timestamps, and `OpenSearch.<ErrorCode>` errors with `(Service: OpenSearch, Status Code: <status>, Request ID: <id>) (SDK Attempt Count: 1)` cause suffixes; `DescribeDomain`, `DescribeDomainConfig`, `UpdateDomainConfig`, and `DeleteDomain` now answer HTTP 404 for `ResourceNotFoundException`, as on AWS (us-east-1).
 - **EventBridge — `PutEvents` with the `EndpointId` of a deleted global endpoint** — after `DeleteEndpoint`, `PutEvents` with the old endpoint's id answered 200 and delivered the events to the bus in the caller's region, as if no `EndpointId` had been given. An `EndpointId` that names no endpoint of the caller now answers 500 `InternalFailure` and delivers nothing, as on AWS (us-east-2). Contributed by @kharabasz.
 
 ## [1.6.2] — 2026-12-15
