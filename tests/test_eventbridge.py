@@ -1172,6 +1172,63 @@ def test_eventbridge_create_archive_refusals(eb):
         eb.delete_archive(ArchiveName=archive_name)
 
 
+def _put_events_raw(body):
+    import urllib.error
+    import urllib.request
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    data = json.dumps(body)
+    request = AWSRequest(method="POST", url=f"{_ENDPOINT}/", data=data, headers={
+        "Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": "AWSEvents.PutEvents"})
+    SigV4Auth(Credentials("test", "test"), "events", "us-east-1").add_auth(request)
+    raw = urllib.request.Request(request.url, data=data.encode(), headers=dict(request.headers), method="POST")
+    try:
+        with urllib.request.urlopen(raw, timeout=10) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+
+
+def test_eventbridge_put_events_through_deleted_endpoint_fails(eb):
+    from conftest import make_client
+
+    route53 = make_client("route53")
+    health_check = route53.create_health_check(
+        CallerReference=_uuid_mod.uuid4().hex,
+        HealthCheckConfig={"Type": "CALCULATED", "ChildHealthChecks": [], "HealthThreshold": 0},
+    )["HealthCheck"]["Id"]
+    name = f"gep-deleted-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_endpoint(
+        Name=name,
+        RoutingConfig={
+            "FailoverConfig": {
+                "Primary": {"HealthCheck": f"arn:aws:route53:::healthcheck/{health_check}"},
+                "Secondary": {"Route": "us-west-2"},
+            }
+        },
+        ReplicationConfig={"State": "DISABLED"},
+        EventBuses=[
+            {"EventBusArn": "arn:aws:events:us-east-1:000000000000:event-bus/default"},
+            {"EventBusArn": "arn:aws:events:us-west-2:000000000000:event-bus/default"},
+        ],
+    )
+    try:
+        time.sleep(1.2)
+        endpoint_id = eb.describe_endpoint(Name=name)["EndpointId"]
+        entries = [{"EventBusName": "default", "Source": "test.gep", "DetailType": "x", "Detail": "{}"}]
+        status, body = _put_events_raw({"EndpointId": endpoint_id, "Entries": entries})
+        assert status == 200 and body["FailedEntryCount"] == 0
+        eb.delete_endpoint(Name=name)
+        status, body = _put_events_raw({"EndpointId": endpoint_id, "Entries": entries})
+        assert (status, body) == (500, {"__type": "InternalFailure"})
+    finally:
+        eb.delete_endpoint(Name=name)
+        route53.delete_health_check(HealthCheckId=health_check)
+
+
 def test_eventbridge_endpoints_and_partner_stubs(eb):
     from conftest import make_client
 
