@@ -4381,3 +4381,204 @@ def test_elbv2_reset_clears_trust_stores(elbv2, s3):
                              CaCertificatesBundleS3Key="ca.pem")
     _req.urlopen(_req.Request(f"{_endpoint}/_ministack/reset", data=b"", method="POST"))
     assert elbv2.describe_trust_stores()["TrustStores"] == []
+
+
+def _mtls_expected_headers(cert):
+    """The five verify headers for a certificate, in the encoding AWS sent."""
+    from urllib.parse import quote
+
+    return {
+        "x-amzn-mtls-clientcert-serial-number": [format(cert.serial_number, "X")],
+        "x-amzn-mtls-clientcert-issuer": [cert.issuer.rfc4514_string()],
+        "x-amzn-mtls-clientcert-subject": [cert.subject.rfc4514_string()],
+        "x-amzn-mtls-clientcert-validity": [
+            f"NotBefore={cert.not_valid_before_utc:%Y-%m-%dT%H:%M:%SZ};"
+            f"NotAfter={cert.not_valid_after_utc:%Y-%m-%dT%H:%M:%SZ}"],
+        "x-amzn-mtls-clientcert-leaf": [quote(_mtls_pem(cert), safe="+=/")],
+    }
+
+
+def _mtls_headers_received(received):
+    return {k: v for k, v in received.items() if k.startswith("x-amzn-mtls-")}
+
+
+def _mtls_call(port, pair=None, chain=(), headers=None, server_name="localhost"):
+    """One HTTPS request to a verify listener. Returns (status line, headers the target got), ("closed", None) when
+    the handshake finished and the server closed with no answer, or ("refused", reason) when the certificate was
+    refused. With TLS 1.3 the client finishes its side first and learns of the refusal on its first read."""
+    import socket
+    import ssl
+    import tempfile
+
+    from cryptography.hazmat.primitives import serialization
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if pair:
+        cert, key = pair
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as fh:
+            fh.write(_mtls_pem(cert, *chain) + key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()).decode())
+        ctx.load_cert_chain(fh.name)
+        os.unlink(fh.name)
+    raw = socket.create_connection((urlparse(_endpoint).hostname, port), timeout=10)
+    try:
+        tls = ctx.wrap_socket(raw, server_hostname=server_name)
+    except (ssl.SSLError, ConnectionError) as e:
+        raw.close()
+        return "refused", repr(e)
+    try:
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        tls.sendall(f"GET /mtls HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n{extra}\r\n".encode())
+        data = b""
+        while True:
+            chunk = tls.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except (ssl.SSLError, ConnectionError) as e:
+        return "refused", repr(e)
+    finally:
+        tls.close()
+    if not data:
+        return "closed", None
+    head, _, body = data.partition(b"\r\n\r\n")
+    return head.split(b"\r\n")[0].decode(), json.loads(body)["headers"]
+
+
+@pytest.fixture
+def mtls_listener(elbv2, s3):
+    """A load balancer whose HTTPS listener in verify mode forwards to an echo target. Call it with the bundle."""
+    made = []
+
+    def make(bundle_pem, ignore_expiry=False):
+        server = _start_echo_server()
+        bucket = _mtls_bucket(s3, {"ca.pem": bundle_pem})
+        store = elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                                         CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+        lb_name = f"mtls-{_uuid_mod.uuid4().hex[:6]}"
+        lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+        port = _free_port()
+        verify_arn = elbv2.create_listener(
+            LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=port,
+            DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+            MutualAuthentication={"Mode": "verify", "TrustStoreArn": store,
+                                  "IgnoreClientCertificateExpiry": ignore_expiry})["Listeners"][0]["ListenerArn"]
+        made.append((server, store, lb_arn, tg_arn, l_arn, verify_arn))
+        return {"port": port, "listener": verify_arn, "store": store, "lb_name": lb_name}
+
+    yield make
+    for server, store, lb_arn, tg_arn, l_arn, verify_arn in made:
+        elbv2.delete_listener(ListenerArn=verify_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        elbv2.delete_trust_store(TrustStoreArn=store)
+        _stop_server(server)
+
+
+def test_elbv2_mtls_verify_forwards_a_trusted_certificate_in_the_five_headers(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    client = _mtls_cert("client-a", issuer=ca)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    status, received = _mtls_call(listener["port"], client)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(client[0])
+
+
+def test_elbv2_mtls_verify_refuses_another_authoritys_certificate(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    stranger = _mtls_cert("client-b", issuer=_mtls_cert("ca-other", ca=True))
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"], stranger)[0] == "refused"
+
+
+def test_elbv2_mtls_verify_closes_a_caller_with_no_certificate_without_answering(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"]) == ("closed", None)
+
+
+def test_elbv2_mtls_verify_refuses_an_expired_certificate_unless_expiry_is_ignored(elbv2, mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    expired = _mtls_cert("client-old", issuer=ca, expired=True)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"], expired)[0] == "refused"
+    elbv2.modify_listener(ListenerArn=listener["listener"], MutualAuthentication={
+        "Mode": "verify", "TrustStoreArn": listener["store"], "IgnoreClientCertificateExpiry": True})
+    status, received = _mtls_call(listener["port"], expired)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(expired[0])
+
+
+def test_elbv2_mtls_mode_off_opens_no_socket_and_adds_no_header(elbv2):
+    import socket
+
+    server = _start_echo_server()
+    lb_name = f"mtls-off-{_uuid_mod.uuid4().hex[:6]}"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    port = _free_port()
+    off_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=port,
+                                    DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+                                    MutualAuthentication={"Mode": "off"})["Listeners"][0]["ListenerArn"]
+    try:
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((urlparse(_endpoint).hostname, port), timeout=5).close()
+        received = json.loads(_req.urlopen(f"{_endpoint}/_alb/{lb_name}/").read())["headers"]
+        assert _mtls_headers_received(received) == {}
+    finally:
+        elbv2.delete_listener(ListenerArn=off_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
+def test_elbv2_mtls_verify_replaces_forged_headers_with_the_real_ones(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    client = _mtls_cert("client-a", issuer=ca)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    status, received = _mtls_call(listener["port"], client, headers={
+        "X-Amzn-Mtls-Clientcert-Leaf": "forged-leaf", "X-Amzn-Mtls-Clientcert": "forged-chain",
+        "X-Amzn-Mtls-Clientcert-Subject": "CN=forged", "X-Amzn-Mtls-Clientcert-Serial-Number": "00FORGED"})
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(client[0])
+
+
+def _step_shaped_chain():
+    """root -> intermediate -> 24-hour ECDSA P-256 client certificate with a spiffe:// name: what step-ca issues."""
+    root = _mtls_cert("Capture Root CA", ca=True, ec=True, days=3650)
+    intermediate = _mtls_cert("Capture Intermediate CA", issuer=root, ca=True, ec=True, days=3650)
+    leaf = _mtls_cert("client-a", issuer=intermediate, ec=True, days=1, san_uri="spiffe://capture.test/client-a")
+    return root, intermediate, leaf
+
+
+def test_elbv2_mtls_verify_step_chain_carries_identity_and_hash_in_the_leaf(mtls_listener):
+    import hashlib
+    from urllib.parse import unquote
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    root, intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0]))
+    status, received = _mtls_call(listener["port"], leaf, chain=(intermediate[0],))
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(leaf[0])
+    forwarded = x509.load_pem_x509_certificate(unquote(received["x-amzn-mtls-clientcert-leaf"][0]).encode())
+    names = forwarded.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert names.get_values_for_type(x509.UniformResourceIdentifier) == ["spiffe://capture.test/client-a"]
+    assert (hashlib.sha256(forwarded.public_bytes(Encoding.DER)).hexdigest()
+            == hashlib.sha256(leaf[0].public_bytes(Encoding.DER)).hexdigest())
+
+
+def test_elbv2_mtls_verify_refuses_a_leaf_without_its_intermediate(mtls_listener):
+    root, _intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0]))
+    assert _mtls_call(listener["port"], leaf)[0] == "refused"
+
+
+def test_elbv2_mtls_verify_accepts_a_lone_leaf_when_the_store_holds_its_intermediate(mtls_listener):
+    root, intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0], intermediate[0]))
+    status, received = _mtls_call(listener["port"], leaf)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(leaf[0])

@@ -1000,6 +1000,8 @@ def _handle_health_request(path: str, request_id: str):
                 "edition": os.environ.get("MINISTACK_EDITION", "light"),
                 "version": _version(),
                 "iot_mtls": _iot_mtls_state,
+                "alb_mtls_ports": (sys.modules["ministack.services.alb"].mtls_ports()
+                                   if "ministack.services.alb" in sys.modules else []),
                 "ready_scripts": dict(_ready_scripts_state),
             }
         ).encode(),
@@ -4049,6 +4051,13 @@ async def _handle_lifespan(scope, receive, send):
                 # shutdown joins the task before stopping the listener.
                 _iot_mtls_state = "starting"
                 _iot_mtls_task = asyncio.create_task(_start_iot_mtls())
+            # Open the TLS sockets of ELBv2 verify listeners restored from persistence.
+            _alb_mod = _loaded_modules.get("alb")
+            if _alb_mod is not None:
+                try:
+                    await _alb_mod.mtls_sync()
+                except Exception as e:
+                    logger.warning("ELBv2 mutual TLS startup failed: %s", e)
             # Start DSQL wire proxies for clusters restored from persistence.
             # Guarded on the module already being loaded (i.e. it had state
             # or was used this boot) so we never import dsql just for this.
@@ -4103,6 +4112,12 @@ async def _handle_lifespan(scope, receive, send):
                     await _iot_mod.mtls_stop()
                 except Exception as e:
                     logger.debug("IoT mTLS shutdown error: %s", e)
+            _alb_mod = sys.modules.get("ministack.services.alb")
+            if _alb_mod is not None:
+                try:
+                    await _alb_mod.mtls_stop()
+                except Exception as e:
+                    logger.debug("ELBv2 mutual TLS shutdown error: %s", e)
             _stop_docker_containers()
             await send({"type": "lifespan.shutdown.complete"})
             return
