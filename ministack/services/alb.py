@@ -31,6 +31,7 @@ import re
 import socket
 import ssl
 import string
+import struct
 import tempfile
 import time
 import warnings
@@ -3610,13 +3611,18 @@ async def _mtls_connection(conn, addr, port):
         return
     reader = asyncio.StreamReader(limit=2 ** 20)
     protocol = asyncio.StreamReaderProtocol(reader)
+    # A second handle keeps the socket open after a failed handshake, so it can be reset rather than closed.
+    spare = conn.dup()
     try:
         transport, _ = await loop.connect_accepted_socket(lambda: protocol, sock=conn, ssl=ctx,
                                                           ssl_handshake_timeout=10)
     except (ssl.SSLError, OSError, asyncio.TimeoutError):
-        # A certificate the trust store doesn't vouch for, or an expired one, fails the handshake.
+        # AWS resets the connection when it refuses a certificate, untrusted or expired (us-west-2, 2026-12-17).
+        spare.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        spare.close()
         conn.close()
         return
+    spare.close()
     writer = asyncio.StreamWriter(transport, protocol, reader, loop)
     _mtls_sessions.setdefault(port, set()).add(transport)
     try:
