@@ -1306,6 +1306,7 @@ def _opensearch_domain_create(logical_id, props, stack_name):
     rec = None
     try:
         rec = _opensearch.create_domain_record(payload, compatibility)
+        _opensearch.wait_until_processed(rec)
         return name, _opensearch_attributes(rec)
     except Exception:
         # Only delete if this call actually allocated the record. In

@@ -745,6 +745,38 @@ def test_opensearch_cold_image_publishes_the_real_endpoint(fake_docker, monkeypa
     assert rec["Endpoint"] == "localhost:19200"
 
 
+@pytest.mark.serial
+def test_cfn_opensearch_domain_endpoint_waits_for_a_cold_image_start(fake_docker, monkeypatch):
+    """CloudFormation must not read DomainEndpoint before the deferred start lands.
+
+    With a cold image cache CreateDomain returns the `localhost:BASE_PORT`
+    placeholder and starts the engine in the background. A stack that passed
+    that placeholder to a Lambda had it connect to MiniStack itself.
+    """
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+    from ministack.services.cloudformation import provisioners
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker, raising=False)
+    monkeypatch.setattr(os_, "_image_is_local", lambda *_a: False, raising=False)
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True, raising=False)
+
+    def slow_spawn(name, ver):
+        time.sleep(0.5)
+        return "172.18.0.9", 9200, "cid-os", None, None
+    monkeypatch.setattr(os_, "_spawn_dataplane", slow_spawn)
+
+    name, attrs = provisioners._opensearch_domain_create(
+        "Domain", {"DomainName": "cfn-cold-dom"}, "cold-stack")
+    try:
+        assert attrs["DomainEndpoint"] == "172.18.0.9:9200"
+        assert os_._domains[name]["Processing"] is False
+    finally:
+        os_.delete_domain_record(name, missing_ok=True)
+
+
 def test_opensearch_engine_container_has_a_512m_heap(fake_docker, monkeypatch):
     """Every engine container runs with a 512 MB heap rather than the image's 1 GB."""
     from ministack.services import opensearch as os_

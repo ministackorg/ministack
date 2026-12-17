@@ -62,6 +62,8 @@ DASHBOARDS_IMAGE = os.environ.get(
     "OPENSEARCH_DASHBOARDS_IMAGE", "opensearchproject/opensearch-dashboards:2.15.0"
 )
 ENDPOINT_OVERRIDE = os.environ.get("MINISTACK_OPENSEARCH_ENDPOINT", "")
+# Covers a cold pull of the ~1 GB engine image before CloudFormation gives up.
+_PROCESSING_WAIT_SECONDS = 900
 
 # Versions returned by ListVersions / used by GetCompatibleVersions. Mirrors the
 # versions AWS OpenSearch Service currently supports for new domains
@@ -942,6 +944,23 @@ def create_domain_record(payload, compatibility_properties=None):
         _tags.pop(_arn(name), None)
         _change_progress.pop(name, None)
         raise
+
+
+def wait_until_processed(rec, timeout=_PROCESSING_WAIT_SECONDS, interval=1.0):
+    """Block until a domain's deferred engine start has landed.
+
+    CloudFormation reports a domain CREATE_COMPLETE only once it stops
+    processing, as AWS does; returning earlier hands Fn::GetAtt DomainEndpoint
+    the ``localhost:BASE_PORT`` placeholder a cold image pull leaves.
+    """
+    deadline = time.monotonic() + timeout
+    while rec.get("Processing"):
+        if time.monotonic() >= deadline:
+            raise OpenSearchServiceError(
+                500, "InternalException",
+                f"Domain {rec.get('DomainName', '')} still processing after {timeout:.0f}s",
+            )
+        time.sleep(interval)
 
 
 def update_domain_from_cloudformation(name, payload, compatibility_properties):
