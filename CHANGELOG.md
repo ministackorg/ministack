@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.6.3] — 2026-12-17
+
 ### Added
 - **KMS — ML-DSA keys** — `CreateKey` with `ML_DSA_44`, `ML_DSA_65` or `ML_DSA_87` answered `UnsupportedOperationException`. They now sign and verify with `ML_DSA_SHAKE_256`, over a `RAW` message or a 64-byte `EXTERNAL_MU`, and `GetPublicKey` returns the key. They need `cryptography` 48 or later, which the Docker image has. Reported by @aldex32.
 - **EventBridge Pipes — event bus targets** — a pipe with an event bus `Target` held its DynamoDB stream records with a warning. Each record is now the `detail` of one event, one `PutEvents` per batch (`BatchSize` up to 10), with `Source`, `DetailType`, `Resources`, `Time` and `EndpointId` from `EventBridgeEventBusParameters`, fixed or as JSON paths into the record. `CreatePipe` and `UpdatePipe` refuse invalid parameters, a Custom Event Bus ("Invalid pipe target ARN") and another account's bus ("Creating cross-account pipe is not permitted."). Contributed by @kbcralphs.
