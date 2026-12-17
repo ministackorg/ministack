@@ -4342,6 +4342,18 @@ def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
         assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=store) == (
             "TrustStoreInUse", f"Trust store with ARN '{store}' is currently associated")
 
+        create = elbv2.create_listener
+        listener_args = {"LoadBalancerArn": lb_arn, "Protocol": "HTTPS", "Port": _free_port(),
+                         "DefaultActions": [{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}]}
+        assert _mtls_error(create, **listener_args, MutualAuthentication={"Mode": "verify"}) == (
+            "ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "passthrough", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "verify", "TrustStoreArn": unknown}) == (
+            "TrustStoreNotFound", f"Trust store '{unknown}' not found")
+
         moved = modify(ListenerArn=l_arn, MutualAuthentication={"Mode": "passthrough"})["Listeners"][0]
         assert moved["MutualAuthentication"] == {"Mode": "passthrough"}
         elbv2.delete_trust_store(TrustStoreArn=store)
