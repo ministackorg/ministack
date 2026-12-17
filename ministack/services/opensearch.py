@@ -1028,7 +1028,7 @@ def delete_domain_record(name, missing_ok=False):
             rec["_deleting"] = True
     if not rec and not missing_ok:
         raise OpenSearchServiceError(
-            409, "ResourceNotFoundException", f"Domain not found: {name}"
+            404, "ResourceNotFoundException", f"Domain not found: {name}"
         )
     if rec:
         _teardown_dataplane(rec)
@@ -1092,7 +1092,7 @@ def _create_domain(payload):
 def _describe_domain(name):
     rec = _domains.get(name)
     if not rec:
-        return _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
     return _json(200, {"DomainStatus": _public(rec)})
 
 
@@ -1130,7 +1130,7 @@ def _describe_domains(payload):
 def _update_domain_config(name, payload):
     rec = _domains.get(name)
     if not rec:
-        return _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
     updatable = {
         "ClusterConfig", "EBSOptions", "AccessPolicies", "SnapshotOptions",
         "VPCOptions", "CognitoOptions", "AdvancedOptions",
@@ -1159,7 +1159,7 @@ def _update_domain_config(name, payload):
 def _describe_domain_config(name):
     rec = _domains.get(name)
     if not rec:
-        return _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
     return _json(200, {"DomainConfig": _domain_config(rec)})
 
 
