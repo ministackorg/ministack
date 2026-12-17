@@ -1250,7 +1250,10 @@ def _put_events_size(entries):
 
 def _put_events(data, allow_aws_source=False):
     """PutEvents; only built-in emitters pass ``allow_aws_source`` to publish ``aws.*`` sources."""
-    if data.get("EndpointId") and (endpoint := _endpoint_by_id(data["EndpointId"])):
+    if data.get("EndpointId"):
+        endpoint = _endpoint_by_id(data["EndpointId"])
+        if endpoint is None:
+            return 500, {"Content-Type": "application/x-amz-json-1.1"}, json.dumps({"__type": "InternalFailure"}).encode()
         return _put_events_through_endpoint(data, endpoint)
     entries = data.get("Entries", [])
     # AWS spec: PutEvents.Entries list min=1 max=10. Real AWS rejects with

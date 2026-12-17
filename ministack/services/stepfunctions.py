@@ -4567,6 +4567,7 @@ _AWS_SDK_SERVICE_MAP = {
     "route53": {"protocol": "rest-xml", "service_key": "route53"},
     "lambda": {"protocol": "rest"},
     "scheduler": {"protocol": "rest"},
+    "opensearch": {"protocol": "rest"},
 }
 
 # Map lowercase service names used in aws-sdk ARNs to the PascalCase prefix
@@ -4598,6 +4599,7 @@ _AWS_SDK_ERROR_PREFIX = {
     "s3": "S3",
     "lambda": "Lambda",
     "scheduler": "Scheduler",
+    "opensearch": "OpenSearch",
 }
 
 _AWS_SDK_ERROR_CODE_OVERRIDES = {
@@ -5757,6 +5759,210 @@ def _dispatch_aws_sdk_scheduler_rest(service_info, service_name, action, input_d
     return result
 
 
+# Amazon OpenSearch Service REST-JSON routes:
+# action -> (method, path_template, {input_member: wire_querystring}).
+# Path parameters in {Braces} and querystring members are popped from input_data;
+# remaining members are serialized as the JSON body on POST/PUT requests.
+_OPENSEARCH_ROUTES = {
+    "CreateDomain": ("POST", "/2021-01-01/opensearch/domain", {}),
+    "DescribeDomain": ("GET", "/2021-01-01/opensearch/domain/{DomainName}", {}),
+    "DescribeDomains": ("POST", "/2021-01-01/opensearch/domain-info", {}),
+    "DeleteDomain": ("DELETE", "/2021-01-01/opensearch/domain/{DomainName}", {}),
+    "ListDomainNames": ("GET", "/2021-01-01/domain", {"EngineType": "engineType"}),
+    "UpdateDomainConfig": ("POST", "/2021-01-01/opensearch/domain/{DomainName}/config", {}),
+    "DescribeDomainConfig": ("GET", "/2021-01-01/opensearch/domain/{DomainName}/config", {}),
+    "DescribeDomainChangeProgress": (
+        "GET",
+        "/2021-01-01/opensearch/domain/{DomainName}/progress",
+        {"ChangeId": "changeid"},
+    ),
+    "ListVersions": (
+        "GET",
+        "/2021-01-01/opensearch/versions",
+        {"MaxResults": "maxResults", "NextToken": "nextToken"},
+    ),
+    "GetCompatibleVersions": (
+        "GET",
+        "/2021-01-01/opensearch/compatibleVersions",
+        {"DomainName": "domainName"},
+    ),
+    "AddTags": ("POST", "/2021-01-01/tags", {}),
+    "ListTags": ("GET", "/2021-01-01/tags/", {"ARN": "arn"}),
+    "RemoveTags": ("POST", "/2021-01-01/tags-removal", {}),
+    "CreatePackage": ("POST", "/2021-01-01/packages", {}),
+    "UpdatePackage": ("POST", "/2021-01-01/packages/update", {}),
+    "DescribePackages": ("POST", "/2021-01-01/packages/describe", {}),
+    "DeletePackage": ("DELETE", "/2021-01-01/packages/{PackageID}", {}),
+    "AssociatePackage": ("POST", "/2021-01-01/packages/associate/{PackageID}/{DomainName}", {}),
+    "DissociatePackage": ("POST", "/2021-01-01/packages/dissociate/{PackageID}/{DomainName}", {}),
+    "ListPackagesForDomain": (
+        "GET",
+        "/2021-01-01/domain/{DomainName}/packages",
+        {"MaxResults": "maxResults", "NextToken": "nextToken"},
+    ),
+}
+
+_OPENSEARCH_TIMESTAMPS = frozenset({
+    "AutomatedUpdateDate",
+    "AnonymousAuthDisableDate",
+    "StartTime",
+    "LastUpdatedTime",
+    "EndTime",
+    "CreationDate",
+    "UpdateDate",
+    "StartAt",
+    "LastUpdated",
+    "CreatedAt",
+    "LastUpdatedAt",
+})
+
+_OPENSEARCH_PATH_PARAM_RE = re.compile(r"\{([^}]+)\}")
+
+# Real AWS Step Functions (Java SDK v2) normalizes these ALL-CAPS acronyms on
+# aws-sdk:opensearch:* inputs and outputs, while keeping PackageID, EnforceHTTPS,
+# and MultiAZWithStandbyEnabled unchanged (captured on real AWS, us-east-1).
+_OPENSEARCH_WIRE_TO_SFN = {
+    "ARN": "Arn",
+    "EBSOptions": "EbsOptions",
+    "EBSEnabled": "EbsEnabled",
+    "VPCOptions": "VpcOptions",
+    "VPCId": "VpcId",
+    "IPAddressType": "IpAddressType",
+    "TLSSecurityPolicy": "TlsSecurityPolicy",
+    "AIMLOptions": "AimlOptions",
+    "SAMLOptions": "SamlOptions",
+    "JWTOptions": "JwtOptions",
+    "IAMFederationOptions": "IamFederationOptions",
+    "MasterUserARN": "MasterUserArn",
+    "IdentityCenterInstanceARN": "IdentityCenterInstanceArn",
+    "IdentityCenterApplicationARN": "IdentityCenterApplicationArn",
+}
+_OPENSEARCH_SFN_TO_WIRE = {v: k for k, v in _OPENSEARCH_WIRE_TO_SFN.items()}
+
+
+def _opensearch_input_to_wire(value):
+    """Map SFN Java-SDK-v2 acronym keys to OpenSearch REST-JSON wire member names."""
+    if isinstance(value, list):
+        return [_opensearch_input_to_wire(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        _OPENSEARCH_SFN_TO_WIRE.get(k, k): _opensearch_input_to_wire(v)
+        for k, v in value.items()
+    }
+
+
+def _render_opensearch_path(path_template, members, action):
+    """Fill URI path placeholders from members, raising States.Runtime if missing."""
+    from urllib.parse import quote
+
+    def replace(match):
+        param = match.group(1)
+        val = members.pop(param, None)
+        if val is None or val == "":
+            raise _ExecutionError(
+                "States.Runtime",
+                f"Missing required parameter '{param}' for aws-sdk:opensearch:{action}",
+            )
+        return quote(str(val), safe="")
+
+    return _OPENSEARCH_PATH_PARAM_RE.sub(replace, path_template)
+
+
+def _format_opensearch_output(value):
+    """Normalize wire keys to SFN names and convert numeric epoch timestamps to ISO-8601 UTC."""
+    if isinstance(value, list):
+        return [_format_opensearch_output(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        _OPENSEARCH_WIRE_TO_SFN.get(k, k): (
+            _scheduler_timestamp_out(v) if k in _OPENSEARCH_TIMESTAMPS else _format_opensearch_output(v)
+        )
+        for k, v in value.items()
+    }
+
+
+def _parse_opensearch_error(resp_headers, decoded):
+    """Extract (code, message) from an OpenSearch REST error response."""
+    lower_headers = {k.lower(): v for k, v in (resp_headers or {}).items()}
+    fallback_code = lower_headers.get("x-amzn-errortype", "OpenSearchException")
+    try:
+        err_data = json.loads(decoded)
+    except Exception:
+        return fallback_code, decoded
+    code = err_data.get("__type", fallback_code)
+    msg = err_data.get("Message", err_data.get("message", decoded))
+    return code, msg
+
+
+def _raise_opensearch_sdk_error(service_name, status, resp_headers, decoded):
+    """Translate an OpenSearch REST error response into a Step Functions _ExecutionError."""
+    code, msg = _parse_opensearch_error(resp_headers, decoded)
+    raise _ExecutionError(
+        _prefix_sdk_error(service_name, code),
+        f"{msg} (Service: OpenSearch, Status Code: {status}, Request ID: {new_uuid()}) "
+        "(SDK Attempt Count: 1)",
+    )
+
+
+def _build_opensearch_request(route, action, input_data):
+    """Build wire (method, path, query_params, body, headers) for an OpenSearch REST call."""
+    method, path_template, query_members = route
+    members = _opensearch_input_to_wire(input_data or {})
+    path = _render_opensearch_path(path_template, members, action)
+    query_params = {
+        wire: str(members.pop(member))
+        for member, wire in query_members.items()
+        if members.get(member) is not None
+    }
+    body = json.dumps(members).encode("utf-8") if method in ("POST", "PUT") else b""
+    caller_account = get_account_id()
+    region = get_region()
+    headers = {
+        "content-type": "application/json",
+        "host": f"es.{region}.amazonaws.com",
+        "authorization": (
+            f"AWS4-HMAC-SHA256 Credential={caller_account}/20260101/"
+            f"{region}/es/aws4_request"
+        ),
+    }
+    return method, path, query_params, body, headers
+
+
+def _dispatch_aws_sdk_opensearch_rest(service_info, service_name, action, input_data):
+    """Dispatch Amazon OpenSearch Service REST-JSON aws-sdk calls."""
+    from ministack import app
+
+    service_key = service_info.get("service_key", service_name)
+    handler = app.SERVICE_HANDLERS.get(service_key)
+    if not handler:
+        raise _ExecutionError(
+            "States.Runtime",
+            f"Service '{service_key}' is not available in MiniStack",
+        )
+
+    pascal_action = action[:1].upper() + action[1:]
+    route = _OPENSEARCH_ROUTES.get(pascal_action)
+    if route is None:
+        raise _ExecutionError(
+            "States.Runtime",
+            f"aws-sdk:{service_name}:{action} is not yet implemented in MiniStack",
+        )
+
+    method, path, query_params, body, headers = _build_opensearch_request(route, action, input_data)
+    status, resp_headers, resp_body = app.call_service_handler_sync(
+        handler, method, path, headers, body, query_params
+    )
+
+    decoded = resp_body.decode("utf-8") if isinstance(resp_body, bytes) else resp_body
+    if status >= 400:
+        _raise_opensearch_sdk_error(service_name, status, resp_headers, decoded)
+
+    result = json.loads(decoded) if decoded else {}
+    return _format_opensearch_output(result)
+
+
 # ---------------------------------------------------------------------------
 # REST-XML aws-sdk dispatch (S3)
 # ---------------------------------------------------------------------------
@@ -6174,6 +6380,8 @@ def _invoke_aws_sdk_integration(resource, input_data):
         return _dispatch_aws_sdk_lambda_rest(service_info, service_name, action, input_data)
     elif protocol == "rest" and service_name == "scheduler":
         return _dispatch_aws_sdk_scheduler_rest(service_info, service_name, action, input_data)
+    elif protocol == "rest" and service_name == "opensearch":
+        return _dispatch_aws_sdk_opensearch_rest(service_info, service_name, action, input_data)
     else:
         raise _ExecutionError(
             "States.Runtime",
