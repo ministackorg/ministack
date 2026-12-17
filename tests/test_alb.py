@@ -1109,6 +1109,27 @@ def test_elbv2_dataplane_forwards_the_client_host_header(elbv2):
         _stop_server(server)
 
 
+def test_elbv2_dataplane_strips_caller_sent_mtls_headers(elbv2):
+    """A caller can't forge the mutual TLS headers: AWS removes every caller-sent X-Amzn-Mtls-* header on a plain
+    HTTP listener and keeps the rest. Observed on AWS (us-west-2, 2026-12-17)."""
+    server = _start_echo_server()
+    lb_name = "dp-alb-mtls-strip"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    try:
+        req = _req.Request(f"{_endpoint}/_alb/{lb_name}/", headers={
+            "X-Amzn-Mtls-Clientcert-Leaf": "forged-leaf",
+            "X-Amzn-Mtls-Clientcert": "forged-chain",
+            "X-Amzn-Mtls-Clientcert-Subject": "CN=forged",
+            "X-Some-Other": "kept",
+        })
+        received = json.loads(_req.urlopen(req).read())["headers"]
+        assert not [name for name in received if name.startswith("x-amzn-mtls-")]
+        assert received["x-some-other"] == ["kept"]
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
 def test_elbv2_dataplane_https_target_group_speaks_tls_without_validating(elbv2):
     """An HTTPS target group reaches its target over TLS and accepts a certificate it cannot validate."""
     server = _start_echo_server(tls=True)

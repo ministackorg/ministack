@@ -3040,7 +3040,8 @@ def _target_headers(lb_arn, listener, headers, client_ip):
     https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html
     https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-request-tracing.html
     """
-    out = {k.lower(): v for k, v in (headers or {}).items()}
+    # AWS drops every caller-sent X-Amzn-Mtls-* header on every listener, so a target can trust the ones it gets.
+    out = {k.lower(): v for k, v in (headers or {}).items() if not k.lower().startswith("x-amzn-mtls-")}
     mode = _lb_attr(lb_arn, "routing.http.xff_header_processing.mode", "append")
     xff = out.pop("x-forwarded-for", None)
     if mode == "preserve" and xff:
