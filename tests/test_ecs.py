@@ -5453,3 +5453,26 @@ def test_express_gateway_service(ecs, elbv2, subnets):
         assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
     assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
     assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]
+
+
+def test_ecs_task_credentials_plain_http_listener():
+    """Under USE_SSL the task's relay forwards to a plain-HTTP listener that serves only /v2/credentials/<id>."""
+    import urllib.error
+    import urllib.request
+
+    from ministack.services import imds
+
+    cred_id = f"plain-{uuid.uuid4().hex}"
+    imds.register_task_credentials(cred_id, "arn:aws:ecs:us-east-1:000000000000:task/c/t", "arn:aws:iam::000000000000:role/r")
+    try:
+        port = imds.plain_credentials_port("127.0.0.1")
+        assert imds.plain_credentials_port("127.0.0.1") == port
+        doc = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/credentials/{cred_id}", timeout=5))
+        assert doc["RoleArn"] == "arn:aws:iam::000000000000:role/r"
+        assert {"AccessKeyId", "SecretAccessKey", "Token", "Expiration"} <= set(doc)
+        for path in ("/v2/credentials/missing", "/latest/meta-data/"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5)
+            assert exc.value.code == 404
+    finally:
+        imds.unregister_task_credentials(cred_id)

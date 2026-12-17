@@ -17,7 +17,7 @@ from urllib.parse import urlparse
 import pytest
 from botocore.exceptions import ClientError
 
-from ministack.core import pgproxy
+from ministack.services import dsql as dsql_mod
 
 # Raw HTTP calls here must hit the same server the boto3 fixtures use. Hardcoding
 # 4566 silently fails everywhere except a default-port run (CI), which is exactly
@@ -735,7 +735,7 @@ class TestClassifyStatement:
         ],
     )
     def test_classify(self, sql, expected):
-        assert pgproxy.classify_statement(sql) == expected
+        assert dsql_mod.classify_statement(sql) == expected
 
 
 class TestAwsIamParsing:
@@ -743,7 +743,7 @@ class TestAwsIamParsing:
     before touching a role (measured on Aurora DSQL, eu-west-1 2026-10-26)."""
 
     def test_grant_with_several_arns(self):
-        trust = pgproxy.match_aws_iam(
+        trust = dsql_mod.match_aws_iam(
             "AWS IAM GRANT Probe_Role TO 'arn:aws:iam::123456789012:role/a', "
             "'arn:aws:iam::123456789012:user/b'"
         )
@@ -754,17 +754,17 @@ class TestAwsIamParsing:
         assert trust.tag == "AWS IAM GRANT"
 
     def test_revoke_keeps_a_quoted_role_verbatim(self):
-        trust = pgproxy.match_aws_iam(
+        trust = dsql_mod.match_aws_iam(
             "aws iam revoke \"Mixed\" from 'arn:aws:iam::123456789012:role/a';"
         )
         assert (trust.action, trust.role, trust.tag) == ("REVOKE", "Mixed", "AWS IAM REVOKE")
 
     def test_other_statements_are_not_matched(self):
-        assert pgproxy.match_aws_iam("GRANT r TO s") is None
-        assert pgproxy.match_aws_iam("SELECT 'AWS IAM GRANT'") is None
+        assert dsql_mod.match_aws_iam("GRANT r TO s") is None
+        assert dsql_mod.match_aws_iam("SELECT 'AWS IAM GRANT'") is None
 
     def test_an_arn_must_be_a_string_literal(self):
-        err = pgproxy.match_aws_iam(
+        err = dsql_mod.match_aws_iam(
             'AWS IAM GRANT probe_role TO "arn:aws:iam::123456789012:role/Quoted"'
         )
         assert err.sqlstate == "42601"
@@ -773,24 +773,24 @@ class TestAwsIamParsing:
         )
 
     def test_a_value_that_is_not_an_arn_is_refused(self):
-        err = pgproxy.match_aws_iam("AWS IAM GRANT probe_role TO 'not-an-arn'")
+        err = dsql_mod.match_aws_iam("AWS IAM GRANT probe_role TO 'not-an-arn'")
         assert (err.sqlstate, err.message) == ("0P000", "IAM role must look like an IAM ARN")
 
     def test_comments_inside_the_statement_are_ignored(self):
-        trust = pgproxy.match_aws_iam(
+        trust = dsql_mod.match_aws_iam(
             "AWS IAM GRANT r /* trust */ TO -- the API\n"
             "'arn:aws:iam::123456789012:role/a' -- done"
         )
         assert trust.arns == ["arn:aws:iam::123456789012:role/a"]
 
     def test_grant_needs_to_and_revoke_needs_from(self):
-        assert pgproxy.match_aws_iam(
+        assert dsql_mod.match_aws_iam(
             "AWS IAM GRANT r FROM 'arn:aws:iam::123456789012:role/a'"
         ).message == 'syntax error at or near "FROM"'
-        assert pgproxy.match_aws_iam(
+        assert dsql_mod.match_aws_iam(
             "AWS IAM REVOKE r TO 'arn:aws:iam::123456789012:role/a'"
         ).message == 'syntax error at or near "TO"'
-        assert pgproxy.match_aws_iam("AWS IAM GRANT r TO").message == (
+        assert dsql_mod.match_aws_iam("AWS IAM GRANT r TO").message == (
             "syntax error at end of input"
         )
 
@@ -817,7 +817,7 @@ class TestSqlLexing:
         ],
     )
     def test_split_statements(self, sql, expected):
-        assert pgproxy.split_statements(sql) == expected
+        assert dsql_mod.split_statements(sql) == expected
 
     @pytest.mark.parametrize(
         "sql,expected",
@@ -831,20 +831,20 @@ class TestSqlLexing:
         ],
     )
     def test_strip_leading_comments(self, sql, expected):
-        assert pgproxy.strip_leading_comments(sql) == expected
+        assert dsql_mod.strip_leading_comments(sql) == expected
 
     def test_semicolon_in_literal_does_not_hide_a_bad_column(self):
         # The fragment left by a naive ';' split had unbalanced parens, so the
         # column-type rule silently passed and `serial` got through.
-        err = pgproxy.validate(
+        err = dsql_mod.validate(
             "CREATE TABLE t (a text DEFAULT 'x;y', b serial)"
         )
-        assert isinstance(err, pgproxy.DsqlError)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert "serial" in err.message
 
     def test_paren_in_literal_does_not_hide_a_bad_column(self):
-        err = pgproxy.validate("CREATE TABLE t (a text DEFAULT ')(', b serial)")
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("CREATE TABLE t (a text DEFAULT ')(', b serial)")
+        assert isinstance(err, dsql_mod.DsqlError)
         assert "serial" in err.message
 
     @pytest.mark.parametrize(
@@ -856,7 +856,7 @@ class TestSqlLexing:
         ],
     )
     def test_leading_comment_does_not_bypass_the_denylist(self, sql):
-        assert isinstance(pgproxy.validate(sql), pgproxy.DsqlError)
+        assert isinstance(dsql_mod.validate(sql), dsql_mod.DsqlError)
 
 
 class TestDenylist:
@@ -906,8 +906,8 @@ class TestDenylist:
         ],
     )
     def test_denied(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
         assert "is not supported" in err.message
 
@@ -934,14 +934,14 @@ class TestDenylist:
         ],
     )
     def test_add_column_takes_no_constraint(self, sql, message):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
         assert err.message == message, sql
 
     def test_create_function_language_sql_allowed(self):
         sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$"
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
 
 class TestColumnTypes:
@@ -957,18 +957,18 @@ class TestColumnTypes:
         ],
     )
     def test_unsupported_types_denied(self, typ):
-        err = pgproxy.validate(
-            f"CREATE TABLE t (id int, c {typ})", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            f"CREATE TABLE t (id int, c {typ})", dsql_mod.TxnState()
         )
-        assert isinstance(err, pgproxy.DsqlError), typ
+        assert isinstance(err, dsql_mod.DsqlError), typ
         assert err.sqlstate == "0A000"
         assert 'type "' in err.message and "is not supported" in err.message
 
     def test_unsupported_type_in_alter_add_column(self):
-        err = pgproxy.validate(
-            "ALTER TABLE t ADD COLUMN c serial", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            "ALTER TABLE t ADD COLUMN c serial", dsql_mod.TxnState()
         )
-        assert isinstance(err, pgproxy.DsqlError)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "0A000"
         assert '"serial"' in err.message
 
@@ -987,30 +987,30 @@ class TestColumnTypes:
         ],
     )
     def test_supported_types_allowed(self, typ):
-        assert pgproxy.validate(
-            f"CREATE TABLE t (id int, c {typ})", pgproxy.TxnState()
+        assert dsql_mod.validate(
+            f"CREATE TABLE t (id int, c {typ})", dsql_mod.TxnState()
         ) is None
 
     def test_table_constraints_skipped(self):
         sql = "CREATE TABLE t (id int PRIMARY KEY, c text UNIQUE, CHECK (id > 0))"
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
     def test_storage_modifier_allowed(self):
-        assert pgproxy.validate(
-            "CREATE TABLE t (id int, j jsonb STORAGE PLAIN)", pgproxy.TxnState()
+        assert dsql_mod.validate(
+            "CREATE TABLE t (id int, j jsonb STORAGE PLAIN)", dsql_mod.TxnState()
         ) is None
-        assert pgproxy.validate(
-            "ALTER TABLE t ADD COLUMN j jsonb STORAGE EXTERNAL", pgproxy.TxnState()
+        assert dsql_mod.validate(
+            "ALTER TABLE t ADD COLUMN j jsonb STORAGE EXTERNAL", dsql_mod.TxnState()
         ) is None
-        assert pgproxy.validate(
-            "ALTER TABLE t ADD COLUMN j jsonb STORAGE DEFAULT", pgproxy.TxnState()
+        assert dsql_mod.validate(
+            "ALTER TABLE t ADD COLUMN j jsonb STORAGE DEFAULT", dsql_mod.TxnState()
         ) is None
 
     def test_bogus_interval_fields_rejected(self):
-        err = pgproxy.validate(
-            "CREATE TABLE t (id int, c interval foo)", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            "CREATE TABLE t (id int, c interval foo)", dsql_mod.TxnState()
         )
-        assert isinstance(err, pgproxy.DsqlError)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "0A000"
 
 
@@ -1031,8 +1031,8 @@ class TestAlterTableSubset:
         ],
     )
     def test_unsupported_actions_denied(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
 
     @pytest.mark.parametrize(
@@ -1059,7 +1059,7 @@ class TestAlterTableSubset:
         ],
     )
     def test_supported_actions_allowed(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
     @pytest.mark.parametrize(
         "sql,expected",
@@ -1081,18 +1081,18 @@ class TestAlterTableSubset:
         ],
     )
     def test_dropped_columns(self, sql, expected):
-        assert pgproxy.dropped_columns(sql) == expected
+        assert dsql_mod.dropped_columns(sql) == expected
 
     def test_drop_column_still_passes_text_only_validation(self):
         # The primary-key restriction needs a catalog probe, so validate()
         # stays clean and the rule lives in the proxy's statement planner.
-        assert pgproxy.validate("ALTER TABLE t DROP COLUMN c") is None
+        assert dsql_mod.validate("ALTER TABLE t DROP COLUMN c") is None
 
     def test_validate_constraint_async_rewrite(self):
-        result = pgproxy.validate(
-            "ALTER TABLE ASYNC t VALIDATE CONSTRAINT c", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "ALTER TABLE ASYNC t VALIDATE CONSTRAINT c", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.sql == "ALTER TABLE t VALIDATE CONSTRAINT c"
         assert result.job_type == "VALIDATE_CONSTRAINT"
         assert result.object_name == "public.t"
@@ -1144,7 +1144,7 @@ class TestForeignKeys:
         ],
     )
     def test_allowed(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
     @pytest.mark.parametrize(
         "sql",
@@ -1154,8 +1154,8 @@ class TestForeignKeys:
         ],
     )
     def test_alter_table_requires_not_valid(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
         assert err.message == "unsupported ALTER TABLE ADD CONSTRAINT statement"
 
@@ -1186,8 +1186,8 @@ class TestForeignKeys:
         ],
     )
     def test_deferrable_on_a_non_foreign_key_denied(self, sql, message):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
         assert err.message == message
 
@@ -1214,7 +1214,7 @@ class TestForeignKeys:
         ],
     )
     def test_deferrable_accepted(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
 class TestIdentityAndSequences:
     @pytest.mark.parametrize(
@@ -1230,7 +1230,7 @@ class TestIdentityAndSequences:
         ],
     )
     def test_allowed(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
     @pytest.mark.parametrize(
         "sql",
@@ -1245,8 +1245,8 @@ class TestIdentityAndSequences:
         ],
     )
     def test_denied(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000"
 
 
@@ -1323,8 +1323,8 @@ class TestIndexLimits:
         ],
     )
     def test_unsupported_index_forms_denied(self, sql, sqlstate, message):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == sqlstate, sql
         assert message in err.message, sql
 
@@ -1349,29 +1349,29 @@ class TestIndexLimits:
         ],
     )
     def test_supported_index_forms_allowed(self, sql):
-        result = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(result, pgproxy.Rewrite), sql
+        result = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(result, dsql_mod.Rewrite), sql
 
     def test_partial_index_predicate_reaches_the_backend(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC i ON t (a) WHERE a > 0", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC i ON t (a) WHERE a > 0", dsql_mod.TxnState()
         )
         assert result.sql == "CREATE INDEX i ON t (a) WHERE a > 0"
         assert result.job_type == "INDEX_BUILD"
 
     def test_more_than_8_columns_denied(self):
-        err = pgproxy.validate(
-            "CREATE INDEX ASYNC i ON t (a,b,c,d,e,f,g,h,i)", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            "CREATE INDEX ASYNC i ON t (a,b,c,d,e,f,g,h,i)", dsql_mod.TxnState()
         )
-        assert isinstance(err, pgproxy.DsqlError)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "54011"
         assert err.message == "more than 8 column keys in an index are not supported"
 
     def test_exactly_8_columns_allowed(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC i ON t (a,b,c,d,e,f,g,h)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC i ON t (a,b,c,d,e,f,g,h)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
 
 
 class TestDsqlSettings:
@@ -1402,20 +1402,20 @@ class TestDsqlSettings:
         ],
     )
     def test_accepted(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
     def test_value_list_rejected(self):
-        err = pgproxy.validate(
-            "SET dsql.enable_batched_nestloop = on, off", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            "SET dsql.enable_batched_nestloop = on, off", dsql_mod.TxnState()
         )
         assert (err.sqlstate, err.message) == (
             "22023", "SET dsql.enable_batched_nestloop takes only one argument",
         )
 
     def test_set_config_validates_the_value(self):
-        err = pgproxy.validate(
+        err = dsql_mod.validate(
             "SELECT set_config('dsql.enable_batched_nestloop', 'banana', false)",
-            pgproxy.TxnState(),
+            dsql_mod.TxnState(),
         )
         assert err.sqlstate == "22023"
         assert "requires a Boolean value" in err.message
@@ -1433,7 +1433,7 @@ class TestDsqlSettings:
     )
     def test_dsql_prefix_is_reserved(self, sql):
         # Exact message and detail from real DSQL (eu-central-1, 2026-10-04).
-        err = pgproxy.validate(sql, pgproxy.TxnState())
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert err.sqlstate == "42602", sql
         assert err.message == 'invalid configuration parameter name "dsql.bogus"'
         assert err.detail == '"dsql" is a reserved prefix.'
@@ -1450,7 +1450,7 @@ class TestDsqlSettings:
         ],
     )
     def test_unsettable_parameters_rejected(self, sql, param):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert err.sqlstate == "0A000", sql
         assert err.message == f'setting configuration parameter "{param}" not supported'
 
@@ -1458,10 +1458,10 @@ class TestDsqlSettings:
         "value", ["banana", "'maybe'", "2", "o", "''", "onn"],
     )
     def test_non_boolean_rejected(self, value):
-        err = pgproxy.validate(
-            f"SET dsql.enable_batched_nestloop = {value}", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            f"SET dsql.enable_batched_nestloop = {value}", dsql_mod.TxnState()
         )
-        assert isinstance(err, pgproxy.DsqlError), value
+        assert isinstance(err, dsql_mod.DsqlError), value
         assert err.sqlstate == "22023"
         assert err.message == (
             'parameter "dsql.enable_batched_nestloop" requires a Boolean value'
@@ -1499,13 +1499,13 @@ class TestDsqlSettings:
     )
     def test_isolation_level_other_than_repeatable_read_refused(self, sql, message):
         # Measured live (eu-north-1, 2026-11-19).
-        err = pgproxy.validate(sql, pgproxy.TxnState())
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert err.sqlstate == "0A000", sql
         assert err.message == message
 
     @pytest.mark.parametrize("sql", ["BEGIN", "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"])
     def test_repeatable_read_begin_allowed(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
 
 class TestStatisticsRules:
@@ -1514,11 +1514,11 @@ class TestStatisticsRules:
     @pytest.mark.parametrize("target", ["100", "-1", "0"])
     def test_statistics_target_up_to_100_allowed(self, target):
         sql = f"ALTER STATISTICS s SET STATISTICS {target}"
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
     def test_statistics_target_over_100_rejected(self):
-        err = pgproxy.validate(
-            "ALTER STATISTICS s SET STATISTICS 101", pgproxy.TxnState()
+        err = dsql_mod.validate(
+            "ALTER STATISTICS s SET STATISTICS 101", dsql_mod.TxnState()
         )
         assert (err.sqlstate, err.message) == (
             "22023", "statistics target 101 exceeds maximum allowed value of 100",
@@ -1532,7 +1532,7 @@ class TestStatisticsRules:
         ],
     )
     def test_column_statistics_target_rejected(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert (err.sqlstate, err.message) == (
             "0A000",
             "unsupported ALTER TABLE ALTER COLUMN ... SET STATISTICS statement",
@@ -1548,24 +1548,24 @@ class TestStatisticsRules:
         ],
     )
     def test_statements_pass_text_validation(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
 
 class TestWaitForJob:
     def test_documented_form(self):
         sql = "SELECT sys.wait_for_job(job_id) 'abc123'"
-        assert pgproxy.match_wait_for_job(sql) == "abc123"
+        assert dsql_mod.match_wait_for_job(sql) == "abc123"
 
     def test_conventional_form(self):
         sql = "SELECT sys.wait_for_job('abc123')"
-        assert pgproxy.match_wait_for_job(sql) == "abc123"
+        assert dsql_mod.match_wait_for_job(sql) == "abc123"
 
     def test_call_form(self):
-        assert pgproxy.match_wait_for_job("CALL sys.wait_for_job('abc123')") == "abc123"
+        assert dsql_mod.match_wait_for_job("CALL sys.wait_for_job('abc123')") == "abc123"
 
     def test_no_match(self):
-        assert pgproxy.match_wait_for_job("SELECT 1") is None
-        assert pgproxy.match_wait_for_job("SELECT sys.wait_for_job(job_id)") is None
+        assert dsql_mod.match_wait_for_job("SELECT 1") is None
+        assert dsql_mod.match_wait_for_job("SELECT sys.wait_for_job(job_id)") is None
 
     @pytest.mark.parametrize(
         "sql",
@@ -1578,21 +1578,21 @@ class TestWaitForJob:
     def test_bound_parameter_form(self, sql):
         # A client that binds the job id over the extended protocol sends
         # the statement text as ...($1).
-        assert pgproxy.match_wait_for_job(sql) == pgproxy.BindParam(1)
+        assert dsql_mod.match_wait_for_job(sql) == dsql_mod.BindParam(1)
 
     def test_literal_with_cast(self):
         sql = "CALL sys.wait_for_job('abc123'::text)"
-        assert pgproxy.match_wait_for_job(sql) == "abc123"
+        assert dsql_mod.match_wait_for_job(sql) == "abc123"
 
     def test_sys_jobs_bound_filter(self):
-        assert pgproxy.match_sys_jobs(
+        assert dsql_mod.match_sys_jobs(
             "SELECT job_id, status FROM sys.jobs WHERE job_id = $2"
-        ) == (["job_id", "status"], pgproxy.BindParam(2))
+        ) == (["job_id", "status"], dsql_mod.BindParam(2))
 
     def test_job_ids_are_base32(self):
-        job = pgproxy._register_job("idtest", "public.i")
+        job = dsql_mod._register_job("idtest", "public.i")
         assert re.fullmatch(r"[a-z2-7]{26}", job["job_id"])
-        pgproxy._jobs.pop("idtest", None)
+        dsql_mod._jobs.pop("idtest", None)
 
 
 class TestReset:
@@ -1609,18 +1609,18 @@ class TestReset:
         try:
             port = _free_port()
             asyncio.run_coroutine_threadsafe(
-                pgproxy.start_proxy("resettest", port, "127.0.0.1", 1), loop
+                dsql_mod.start_proxy("resettest", port, "127.0.0.1", 1), loop
             ).result(timeout=5)
-            pgproxy._jobs["resettest"] = [{"job_id": "x"}]
-            assert "resettest" in pgproxy._proxies
+            dsql_mod._jobs["resettest"] = [{"job_id": "x"}]
+            assert "resettest" in dsql_mod._proxies
 
             dsql_mod.reset()  # called from this thread: no running loop here
 
             deadline = time.time() + 5
-            while time.time() < deadline and "resettest" in pgproxy._proxies:
+            while time.time() < deadline and "resettest" in dsql_mod._proxies:
                 time.sleep(0.05)
-            assert "resettest" not in pgproxy._proxies
-            assert pgproxy.get_jobs("resettest") == []
+            assert "resettest" not in dsql_mod._proxies
+            assert dsql_mod.get_jobs("resettest") == []
         finally:
             dsql_mod._main_loop = old_loop
             loop.call_soon_threadsafe(loop.stop)
@@ -1692,144 +1692,144 @@ class TestContainerCap:
 
 class TestIndexAsync:
     def test_rewrite_strips_async(self):
-        assert pgproxy.rewrite_index_async(
+        assert dsql_mod.rewrite_index_async(
             "CREATE UNIQUE INDEX ASYNC IF NOT EXISTS idx ON t (a)"
         ) == "CREATE UNIQUE INDEX IF NOT EXISTS idx ON t (a)"
 
     def test_validate_returns_rewrite(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC idx ON t (a)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC idx ON t (a)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.kind == "index_async"
         assert result.sql == "CREATE INDEX idx ON t (a)"
         assert result.object_name == "public.idx"
         assert result.table == "t"
 
     def test_named_index_takes_table_schema(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC idx ON app.t (a)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC idx ON app.t (a)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.object_name == "app.idx"
 
     def test_schema_qualified_index_name_kept(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC app.idx ON app.t (a)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC app.idx ON app.t (a)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.object_name == "app.idx"
 
     def test_unnamed_index_auto_named(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC ON public.t (a, b)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC ON public.t (a, b)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.object_name == "public.t_a_b_idx"
 
     def test_unnamed_index_default_schema(self):
-        result = pgproxy.validate(
-            "CREATE INDEX ASYNC ON t (email)", pgproxy.TxnState()
+        result = dsql_mod.validate(
+            "CREATE INDEX ASYNC ON t (email)", dsql_mod.TxnState()
         )
-        assert isinstance(result, pgproxy.Rewrite)
+        assert isinstance(result, dsql_mod.Rewrite)
         assert result.object_name == "public.t_email_idx"
 
     def test_plain_create_index_rejected(self):
         # Real DSQL: index creation is always asynchronous; plain CREATE
         # INDEX fails regardless of table contents.
-        err = pgproxy.validate("CREATE INDEX idx ON t (a)", pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("CREATE INDEX idx ON t (a)", dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "0A000"
         assert "unsupported mode" in err.message
 
 
 class TestTxnDiscipline:
     def test_second_ddl_in_txn_rejected(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         txn.apply("CREATE TABLE a (x int)")
-        err = pgproxy.validate("CREATE TABLE b (x int)", txn)
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("CREATE TABLE b (x int)", txn)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "25006"
         assert "only one DDL" in err.message
 
     def test_ddl_after_dml_rejected(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         txn.apply("INSERT INTO t VALUES (1)")
-        err = pgproxy.validate("CREATE TABLE b (x int)", txn)
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("CREATE TABLE b (x int)", txn)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "25006"
         assert "cannot be mixed" in err.message
 
     def test_dml_after_ddl_rejected(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         txn.apply("CREATE TABLE a (x int)")
-        err = pgproxy.validate("INSERT INTO a VALUES (1)", txn)
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("INSERT INTO a VALUES (1)", txn)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "25006"
         assert "cannot be mixed" in err.message
 
     def test_commit_resets_state(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         txn.apply("CREATE TABLE a (x int)")
         txn.apply("COMMIT")
-        assert pgproxy.validate("CREATE TABLE b (x int)", txn) is None
+        assert dsql_mod.validate("CREATE TABLE b (x int)", txn) is None
 
     def test_autocommit_sequential_ddl_fine(self):
-        txn = pgproxy.TxnState()
-        assert pgproxy.validate("CREATE TABLE a (x int)", txn) is None
+        txn = dsql_mod.TxnState()
+        assert dsql_mod.validate("CREATE TABLE a (x int)", txn) is None
         txn.apply("CREATE TABLE a (x int)")
-        assert pgproxy.validate("CREATE TABLE b (x int)", txn) is None
+        assert dsql_mod.validate("CREATE TABLE b (x int)", txn) is None
 
     def test_select_insert_outside_txn_fine(self):
-        txn = pgproxy.TxnState()
-        assert pgproxy.validate("SELECT 1", txn) is None
-        assert pgproxy.validate("INSERT INTO t VALUES (1)", txn) is None
+        txn = dsql_mod.TxnState()
+        assert dsql_mod.validate("SELECT 1", txn) is None
+        assert dsql_mod.validate("INSERT INTO t VALUES (1)", txn) is None
 
 
 class TestTxnLimits:
     def test_single_insert_over_3000_rows_rejected(self):
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3001))
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError)
         assert err.sqlstate == "25006"
         assert "3,000" in err.message
 
     def test_exactly_3000_rows_allowed(self):
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3000))
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
     def test_cumulative_rows_across_txn(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         batch = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(2000))
-        assert pgproxy.validate(batch, txn) is None
+        assert dsql_mod.validate(batch, txn) is None
         txn.apply(batch)
-        err = pgproxy.validate(batch, txn)  # 2000 + 2000 > 3000
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate(batch, txn)  # 2000 + 2000 > 3000
+        assert isinstance(err, dsql_mod.DsqlError)
         assert "3,000" in err.message
 
     def test_oversized_statement_rejected(self):
         sql = "INSERT INTO t VALUES ('" + "x" * (10 * 1024 * 1024 + 1) + "')"
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError)
         assert "10 MiB" in err.message
 
     def test_duration_limit(self):
-        txn = pgproxy.TxnState()
+        txn = dsql_mod.TxnState()
         txn.apply("BEGIN")
         txn.started_at -= 301  # simulate a 5+ minute old transaction
-        err = pgproxy.validate("INSERT INTO t VALUES (1)", txn)
-        assert isinstance(err, pgproxy.DsqlError)
+        err = dsql_mod.validate("INSERT INTO t VALUES (1)", txn)
+        assert isinstance(err, dsql_mod.DsqlError)
         assert "5 minute" in err.message
 
     def test_values_tuple_count(self):
-        assert pgproxy._values_tuple_count("INSERT INTO t VALUES (1, '(a'), (2)") == 2
-        assert pgproxy._values_tuple_count("INSERT INTO t SELECT * FROM s") == 0
-        assert pgproxy._values_tuple_count("UPDATE t SET a = 1") == 0
+        assert dsql_mod._values_tuple_count("INSERT INTO t VALUES (1, '(a'), (2)") == 2
+        assert dsql_mod._values_tuple_count("INSERT INTO t SELECT * FROM s") == 0
+        assert dsql_mod._values_tuple_count("UPDATE t SET a = 1") == 0
 
 
 class TestIdentifierNormalization:
@@ -1850,7 +1850,7 @@ class TestIdentifierNormalization:
         ],
     )
     def test_fold_identifier(self, raw, expected):
-        assert pgproxy.fold_identifier(raw) == expected
+        assert dsql_mod.fold_identifier(raw) == expected
 
     @pytest.mark.parametrize(
         "raw,expected",
@@ -1864,7 +1864,7 @@ class TestIdentifierNormalization:
         ],
     )
     def test_identifier_path(self, raw, expected):
-        assert pgproxy.identifier_path(raw) == expected
+        assert dsql_mod.identifier_path(raw) == expected
 
 
 class TestLockingClauses:
@@ -1908,7 +1908,7 @@ class TestLockingClauses:
         ],
     )
     def test_supported_locking_reads_pass(self, sql):
-        assert pgproxy.validate(sql, pgproxy.TxnState()) is None, sql
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None, sql
 
     @pytest.mark.parametrize(
         "sql",
@@ -1928,8 +1928,8 @@ class TestLockingClauses:
         ],
     )
     def test_unsupported_lock_strength_rejected(self, sql):
-        err = pgproxy.validate(sql, pgproxy.TxnState())
-        assert isinstance(err, pgproxy.DsqlError), sql
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert isinstance(err, dsql_mod.DsqlError), sql
         assert err.sqlstate == "0A000", sql
         assert err.message == self.MESSAGE, sql
 
@@ -2052,11 +2052,11 @@ def dsql_proxy(pg_backend):
     thread.start()
     proxy_port = _free_port()
     asyncio.run_coroutine_threadsafe(
-        pgproxy.start_proxy("livetest", proxy_port, pg_backend[0], pg_backend[1]),
+        dsql_mod.start_proxy("livetest", proxy_port, pg_backend[0], pg_backend[1]),
         loop,
     ).result(timeout=10)
     yield proxy_port
-    asyncio.run_coroutine_threadsafe(pgproxy.stop_all_proxies(), loop).result(timeout=10)
+    asyncio.run_coroutine_threadsafe(dsql_mod.stop_all_proxies(), loop).result(timeout=10)
     loop.call_soon_threadsafe(loop.stop)
     thread.join(timeout=5)
 

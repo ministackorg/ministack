@@ -228,9 +228,12 @@ _NON_S3_VHOST_NAMES = frozenset(
     }
 )
 
+# AWS endpoints never answer with Hypercorn's Server header; a service that sends one sets its own.
+# Set on the class so every start path (ministack, ministack -d, python -m hypercorn) gets it.
+from hypercorn.config import Config as _HypercornConfig
+
 from ministack.core import container_reaper
 from ministack.core.concurrency import run_reentrant, spawn_background
-from ministack.core.hypercorn_compat import install as _install_hypercorn_compat
 from ministack.core.iam_evaluator import (
     AmbiguousAccessKeyError,
     find_iam_access_key_account,
@@ -254,23 +257,44 @@ from ministack.core.responses import (
 from ministack.core.router import detect_service, extract_access_key_id, extract_region
 from ministack.core.sigv4 import decode_header_value
 
-# Must run before hypercorn emits its first Expect: 100-continue reply.
-# See ministack/core/hypercorn_compat.py for the rationale (issue #389).
-_install_hypercorn_compat()
-
-# AWS endpoints never answer with Hypercorn's Server header; a service that sends one sets its own.
-# Set on the class so every start path (ministack, ministack -d, python -m hypercorn) gets it.
-from hypercorn.config import Config as _HypercornConfig
-
 _HypercornConfig.include_server_header = False
 # Hypercorn appends its own Date even when the response has one; the app adds one when it is missing.
 _HypercornConfig.include_date_header = False
+
+from http import HTTPStatus
 
 import h11 as _h11
 from hypercorn.protocol.events import EndBody as _EndBody
 from hypercorn.protocol.events import Response as _StreamResponse
 from hypercorn.protocol.h11 import H11Protocol as _H11Protocol
 from hypercorn.protocol.ws_stream import WSStream as _WSStream
+
+
+def _with_default_reason(original_post_init):
+    def _patched_post_init(self) -> None:
+        original_post_init(self)
+        if not self.reason:
+            try:
+                default = HTTPStatus(self.status_code).phrase.encode()
+            except ValueError:
+                return
+            # Frozen dataclass — bypass normal attribute protection.
+            object.__setattr__(self, "reason", default)
+
+    _patched_post_init._ministack_patched = True  # type: ignore[attr-defined]
+    return _patched_post_init
+
+
+def _install_hypercorn_compat() -> None:
+    """h11 sends an empty reason phrase (``HTTP/1.1 100 \\r\\n``), which boto3 < 1.40 rejects; AWS sends
+    the standard one, which a CloudFront Function also reads as ``statusDescription`` (issue #389). Idempotent."""
+    for event in (_h11.InformationalResponse, _h11.Response):
+        if not getattr(event.__post_init__, "_ministack_patched", False):
+            event.__post_init__ = _with_default_reason(event.__post_init__)
+
+
+# Must run before hypercorn emits its first Expect: 100-continue reply.
+_install_hypercorn_compat()
 
 
 async def _send_error_response(self, status_code: int) -> None:

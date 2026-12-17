@@ -59,6 +59,7 @@ from ministack.core.responses import (
     now_iso,
     request_scope,
 )
+from ministack.core.tls import use_ssl_enabled
 from ministack.services import ecr, ecs_metadata, imds, secretsmanager
 
 logger = logging.getLogger("ecs")
@@ -2013,6 +2014,10 @@ def _start_task_credentials(task, td, docker_client, ecs_network, ministack_net_
     task_arn = task["taskArn"]
     _ensure_image(docker_client, _CREDS_IMAGE)
     port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+    if use_ssl_enabled():
+        # The task asks over plain http, which a USE_SSL gateway does not answer.
+        from ministack.services.lambda_svc import runtime_api_bind_host
+        port = imds.plain_credentials_port(runtime_api_bind_host())
     kwargs = dict(
         detach=True,
         name=f"ministack-ecs-{task_id[:8]}-credentials",

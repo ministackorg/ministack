@@ -44,7 +44,6 @@ from datetime import datetime, timedelta, timezone
 
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake
-from ministack.core.json_path import NO_MATCH, is_json_path, select_json_path
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
@@ -3201,6 +3200,42 @@ def _connection_params_map(params) -> dict:
         if key:
             out[key] = item.get("Value", "")
     return out
+
+
+_JSON_PATH = re.compile(r"\$(?:\.[A-Za-z0-9_/*-]+|\[(?:[0-9]+|\*)\])*")
+_JSON_PATH_STEP = re.compile(r"\.([A-Za-z0-9_/*-]+)|\[([0-9]+|\*)\]")
+
+NO_MATCH = object()
+
+
+def is_json_path(value) -> bool:
+    """Whether the whole of ``value`` is a JSON path; a path inside a longer string is a literal."""
+    return isinstance(value, str) and _JSON_PATH.fullmatch(value) is not None
+
+
+def select_json_path(path: str, document):
+    """The value at ``path`` (EventBridge and Pipes target parameters): a list of every match once a step
+    is ``*``, or ``NO_MATCH``."""
+    nodes = [document]
+    multiple = False
+    for field, index in _JSON_PATH_STEP.findall(path):
+        wildcard = field == "*" or index == "*"
+        multiple = multiple or wildcard
+        selected = []
+        for node in nodes:
+            if wildcard:
+                if isinstance(node, dict):
+                    selected.extend(node.values())
+                elif isinstance(node, list):
+                    selected.extend(node)
+            elif field and isinstance(node, dict) and field in node:
+                selected.append(node[field])
+            elif index and isinstance(node, list) and int(index) < len(node):
+                selected.append(node[int(index)])
+        nodes = selected
+    if not nodes:
+        return NO_MATCH
+    return nodes if multiple else nodes[0]
 
 
 def _resolve_http_parameter(value, event):
