@@ -246,3 +246,103 @@ def test_seeding_returns_none_for_an_unparseable_or_missing_task():
     assert ecs._task_status_snapshot(
         "arn:aws:ecs:us-east-1:000000000000:task/c/absent01"
     ) is None
+
+
+def test_credentials_relay_uses_gateway_port_without_ssl(monkeypatch):
+    from ministack.services import ecs
+
+    monkeypatch.delenv("USE_SSL", raising=False)
+    monkeypatch.setenv("GATEWAY_PORT", "4699")
+    assert ecs._credentials_relay_port() == "4699"
+
+
+def test_credentials_relay_serves_plaintext_http_under_use_ssl(monkeypatch):
+    import urllib.error
+    import urllib.request
+    from types import SimpleNamespace
+
+    from ministack.services import ecs, imds
+
+    monkeypatch.setenv("USE_SSL", "1")
+    monkeypatch.setenv("GATEWAY_PORT", "4699")
+
+    port = ecs._credentials_relay_port()
+    assert port != "4699"
+    assert int(port) > 0
+
+    cred_id = "ssl-relay-test-cred"
+    task_arn = "arn:aws:ecs:us-east-2:111122223333:task/c/sslprobe01"
+    role_arn = "arn:aws:iam::111122223333:role/repro-task"
+    imds.register_task_credentials(cred_id, task_arn, role_arn)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/credentials/{cred_id}", timeout=5) as resp:
+            assert resp.status == 200
+            assert resp.headers.get_content_type() == "application/json"
+            doc = json.loads(resp.read())
+        assert sorted(doc) == ["AccessKeyId", "Expiration", "RoleArn", "SecretAccessKey", "Token"]
+        assert doc["RoleArn"] == role_arn
+
+        with pytest.raises(urllib.error.HTTPError) as not_found:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/v2/credentials/missing", timeout=5)
+        assert not_found.value.code == 404
+
+        with pytest.raises(urllib.error.HTTPError) as non_creds:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/_ministack/health", timeout=5)
+        assert non_creds.value.code == 404
+
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v2/credentials/{cred_id}",
+            method="POST",
+            data=b"",
+        )
+        with pytest.raises(urllib.error.HTTPError) as wrong_method:
+            urllib.request.urlopen(req, timeout=5)
+        assert wrong_method.value.code == 405
+
+        captured = {}
+
+        class _FakeContainers:
+            def run(self, image, **kwargs):
+                captured["image"] = image
+                captured["kwargs"] = kwargs
+                return SimpleNamespace(
+                    id="fake-creds-id",
+                    reload=lambda: None,
+                    attrs={"NetworkSettings": {"Networks": {"msrepro": {"IPAddress": "172.18.0.9"}}}},
+                )
+
+        fake_docker = SimpleNamespace(
+            images=SimpleNamespace(get=lambda _img: None),
+            containers=_FakeContainers(),
+        )
+        task = {"taskArn": task_arn, "desiredStatus": "RUNNING", "lastStatus": "PROVISIONING"}
+        td = {"family": "repro", "revision": 1}
+        ecs._tasks[task_arn] = task
+        try:
+            ip = ecs._start_task_credentials(
+                task, td, fake_docker, "msrepro", "172.18.0.2", "sslprobe01",
+                "arn:aws:ecs:us-east-2:111122223333:cluster/c",
+            )
+        finally:
+            ecs._tasks.pop(task_arn, None)
+        assert ip == "172.18.0.9"
+        cmd = " ".join(captured["kwargs"]["command"])
+        assert f"nc 172.18.0.2 {port}" in cmd
+        assert "nc 172.18.0.2 4699" not in cmd
+
+        env = {}
+        ecs._register_metadata(
+            task_arn,
+            "arn:aws:ecs:us-east-2:111122223333:cluster/c",
+            td,
+            {"name": "app", "image": "busybox:1.37"},
+            "EC2",
+            env,
+            host_mode=True,
+            ministack_net_ip=None,
+            credentials_id=cred_id,
+            relative=False,
+        )
+        assert env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] == f"http://127.0.0.1:{port}/v2/credentials/{cred_id}"
+    finally:
+        imds.unregister_task_credentials(cred_id)

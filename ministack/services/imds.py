@@ -199,15 +199,24 @@ _META_FLAT: dict[str, str] = {
 }
 
 
+def serve_task_credentials(method: str, path: str) -> tuple[int, dict[str, str], bytes]:
+    """Handle an ECS container credentials request (`/v2/credentials/<cred_id>`)."""
+    method = method.upper()
+    path = path.rstrip("/") or path
+    if not path.startswith("/v2/credentials/"):
+        return _not_found()
+    if method != "GET":
+        return _text("Method Not Allowed", 405)
+    record = _task_credentials.get(path[len("/v2/credentials/"):])
+    return _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+
+
 async def handle_request(method, path, headers, body, query_params):
     method = method.upper()
     path = path.rstrip("/") or path
 
     if path.startswith("/v2/credentials/"):
-        if method != "GET":
-            return _text("Method Not Allowed", 405)
-        record = _task_credentials.get(path[len("/v2/credentials/"):])
-        return _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+        return serve_task_credentials(method, path)
 
     if path.startswith("/latest/api/token"):
         if method != "PUT":

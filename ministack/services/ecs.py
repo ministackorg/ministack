@@ -44,6 +44,8 @@ import threading
 import time
 import uuid
 from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
@@ -1845,7 +1847,8 @@ def _register_metadata(task_arn, cluster_arn, td, cdef, launch_type, env,
         # As on AWS: SDKs read it from 169.254.170.2, which the task's holder forwards to us.
         env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"] = f"/v2/credentials/{credentials_id}"
     elif credentials_id:
-        env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{port}/v2/credentials/{credentials_id}"
+        creds_port = _credentials_relay_port()
+        env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"http://{host}:{creds_port}/v2/credentials/{credentials_id}"
         env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = secrets.token_urlsafe(32)
     env["AWS_ENDPOINT_URL"] = f"http://{host}:{port}"
     # Seeded from the record, not a literal: the task is not RUNNING yet here.
@@ -1996,6 +1999,79 @@ _CREDS_IMAGE = "busybox:1.37"
 _CREDS_SCRIPT = "ip addr add 169.254.170.2/32 dev lo && exec nc -lk -s 169.254.170.2 -p 80 -e nc {host} {port}"
 _ROUTE_SCRIPT = "ip route add 169.254.170.2/32 via {ip} && exec sleep 2147483647"
 
+_CREDS_HTTP_LOCK = threading.Lock()
+_CREDS_HTTP_SERVER: ThreadingHTTPServer | None = None
+
+
+class _PlaintextCredentialsHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def _handle(self) -> None:
+        path = urlsplit(self.path).path
+        status, headers, body = imds.serve_task_credentials(self.command, path)
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        self._handle()
+
+    def do_HEAD(self) -> None:
+        self._handle()
+
+    def do_POST(self) -> None:
+        self._handle()
+
+    def do_PUT(self) -> None:
+        self._handle()
+
+    def do_DELETE(self) -> None:
+        self._handle()
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        logger.debug("ecs-creds-http: " + format, *args)
+
+
+class _PlaintextCredentialsServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _ensure_plaintext_credentials_server() -> int:
+    """Start a plain-HTTP listener for /v2/credentials/<id> when the gateway serves TLS.
+
+    Under USE_SSL=1 the main gateway port serves only HTTPS, whereas AWS SDKs
+    inside ECS tasks always fetch http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI
+    over plain HTTP and the busybox nc relay pipes raw TCP.
+    """
+    global _CREDS_HTTP_SERVER
+    with _CREDS_HTTP_LOCK:
+        if _CREDS_HTTP_SERVER is None:
+            bind_host = os.environ.get("BIND_HOST", "0.0.0.0")
+            server = _PlaintextCredentialsServer((bind_host, 0), _PlaintextCredentialsHandler)
+            thread = threading.Thread(
+                target=server.serve_forever,
+                name="ministack-ecs-creds-http",
+                daemon=True,
+            )
+            thread.start()
+            _CREDS_HTTP_SERVER = server
+        return _CREDS_HTTP_SERVER.server_address[1]
+
+
+def _credentials_relay_port() -> str:
+    """Port on MiniStack that the task's 169.254.170.2 relay connects to."""
+    from ministack.core import tls as _tls
+
+    if _tls.use_ssl_enabled():
+        return str(_ensure_plaintext_credentials_server())
+    return os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+
 
 def _ensure_image(docker_client, image):
     from docker.errors import ImageNotFound
@@ -2012,7 +2088,7 @@ def _start_task_credentials(task, td, docker_client, ecs_network, ministack_net_
     """Start the container that owns 169.254.170.2 for this task; returns its address on the task network."""
     task_arn = task["taskArn"]
     _ensure_image(docker_client, _CREDS_IMAGE)
-    port = os.environ.get("GATEWAY_PORT") or os.environ.get("EDGE_PORT") or "4566"
+    port = _credentials_relay_port()
     kwargs = dict(
         detach=True,
         name=f"ministack-ecs-{task_id[:8]}-credentials",
