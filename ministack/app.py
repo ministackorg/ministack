@@ -1452,6 +1452,10 @@ async def _handle_pre_body_request(method: str, path: str, headers: dict, query_
     if response is not None:
         return response
 
+    response = _handle_elb_trust_store_bundle_request(method, path)
+    if response is not None:
+        return response
+
     return await _handle_admin_reset(path, method, query_params)
 
 
@@ -1499,6 +1503,29 @@ def _handle_elb_public_key_request(method: str, path: str, host: str):
             b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
         )
     return (200, {"Content-Type": "application/x-pem-file"}, public_key_pem.encode())
+
+
+_ELB_TRUST_STORE_BUNDLE_RE = re.compile(r"^/_ministack/elb/trust-stores/([A-Za-z0-9-]+)/([0-9a-f]+)/cacertificatesbundle$")
+
+
+def _handle_elb_trust_store_bundle_request(method: str, path: str):
+    """`GET /_ministack/elb/trust-stores/<name>/<id>/cacertificatesbundle`, the Location that
+    GetTrustStoreCaCertificatesBundle returns, serves the trust store's CA bundle."""
+    match = _ELB_TRUST_STORE_BUNDLE_RE.match(path) if method == "GET" else None
+    if not match:
+        return None
+    from ministack.services import alb
+
+    bundle = alb.trust_store_bundle(*match.groups())
+    if bundle is None:
+        return (
+            403,
+            {"Content-Type": "application/xml"},
+            b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>',
+        )
+    name = match.group(1)
+    return (200, {"Content-Type": "application/x-pem-file",
+                  "Content-Disposition": f'attachment; filename="{name}-cacertificatesbundle.pem"'}, bundle.encode())
 
 
 def _handle_rds_ca_request(method: str, path: str):

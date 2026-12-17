@@ -4182,3 +4182,202 @@ def test_elbv2_lambda_target_group_refuses_a_second_target(elbv2, lam):
                 lam.delete_function(FunctionName=f"lambda-one-target-{tag}")
             except ClientError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Mutual TLS. Expected answers are the ones AWS gave (us-west-2, 2026-12-17).
+# ---------------------------------------------------------------------------
+
+def _mtls_cert(common_name, issuer=None, ca=False, ec=False, days=1, expired=False, san_uri=None):
+    """A certificate and its key. With no issuer it signs itself."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec as _ec
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = _ec.generate_private_key(_ec.SECP256R1()) if ec else rsa.generate_private_key(65537, 2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    issuer_cert, issuer_key = issuer if issuer else (None, key)
+    start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=5)
+    if expired:
+        start -= datetime.timedelta(days=days + 30)
+    builder = (x509.CertificateBuilder()
+               .subject_name(name)
+               .issuer_name(issuer_cert.subject if issuer_cert else name)
+               .public_key(key.public_key())
+               .serial_number(x509.random_serial_number())
+               .not_valid_before(start)
+               .not_valid_after(start + datetime.timedelta(days=days))
+               .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+    if ca:
+        builder = builder.add_extension(x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
+            key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False),
+            critical=True)
+    else:
+        builder = builder.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+    if san_uri:
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(san_uri)]),
+                                        critical=False)
+    return builder.sign(issuer_key, hashes.SHA256()), key
+
+
+def _mtls_pem(*certs):
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    return "".join(c.public_bytes(Encoding.PEM).decode() for c in certs)
+
+
+def _mtls_bucket(s3, objects):
+    bucket = f"mtls-{_uuid_mod.uuid4().hex[:10]}"
+    s3.create_bucket(Bucket=bucket)
+    for key, body in objects.items():
+        s3.put_object(Bucket=bucket, Key=key, Body=body.encode())
+    return bucket
+
+
+def _mtls_error(call, **kwargs):
+    with pytest.raises(ClientError) as raised:
+        call(**kwargs)
+    return raised.value.response["Error"]["Code"], raised.value.response["Error"]["Message"]
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_elbv2_trust_store_round_trip_and_captured_errors(elbv2, s3):
+    ca_a, _ = _mtls_cert("ca-a", ca=True)
+    ca_b, _ = _mtls_cert("ca-b", ca=True)
+    bucket = _mtls_bucket(s3, {
+        "one.pem": _mtls_pem(ca_a),
+        "two.pem": _mtls_pem(ca_a) + "\n" + _mtls_pem(ca_b),
+        "junk.pem": "not a certificate\n",
+    })
+    name = f"ts-{_uuid_mod.uuid4().hex[:8]}"
+    created = elbv2.create_trust_store(Name=name, CaCertificatesBundleS3Bucket=bucket,
+                                       CaCertificatesBundleS3Key="one.pem",
+                                       Tags=[{"Key": "team", "Value": "edge"}])["TrustStores"][0]
+    arn = created["TrustStoreArn"]
+    assert re.fullmatch(rf"arn:aws:elasticloadbalancing:us-east-1:\d{{12}}:truststore/{name}/[0-9a-f]{{16}}", arn)
+    assert (created["Status"], created["NumberOfCaCertificates"], created["TotalRevokedEntries"]) == ("CREATING", 1, 0)
+    try:
+        assert elbv2.describe_trust_stores(TrustStoreArns=[arn])["TrustStores"][0]["Status"] == "ACTIVE"
+        assert elbv2.describe_trust_stores(Names=[name])["TrustStores"][0]["TrustStoreArn"] == arn
+        assert elbv2.describe_tags(ResourceArns=[arn])["TagDescriptions"][0]["Tags"] == [{"Key": "team", "Value": "edge"}]
+
+        create = elbv2.create_trust_store
+        assert _mtls_error(create, Name=name, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "DuplicateTrustStoreName", f"A trust store with the name '{name}' already exists")
+        assert _mtls_error(create, Name="bad_name!", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "ValidationError", "1 validation error detected: Value 'bad_name!' at 'name' failed to satisfy constraint: "
+                               "Member must satisfy regular expression pattern: ^([a-zA-Z0-9]+-)*[a-zA-Z0-9]+$")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="missing.pem") == (
+            "CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="junk.pem") == (
+            "InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+
+        unknown = arn[:-16] + "0" * 16
+        assert _mtls_error(elbv2.describe_trust_stores, TrustStoreArns=[unknown]) == (
+            "TrustStoreNotFound", f"Trust store ARN '{unknown}' not found")
+        assert _mtls_error(elbv2.describe_trust_stores, Names=["nosuch"]) == (
+            "TrustStoreNotFound", "Trust store name 'nosuch' not found")
+
+        # A blank line between certificates is accepted, as AWS accepted it.
+        modified = elbv2.modify_trust_store(TrustStoreArn=arn, CaCertificatesBundleS3Bucket=bucket,
+                                            CaCertificatesBundleS3Key="two.pem")["TrustStores"][0]
+        assert (modified["Status"], modified["NumberOfCaCertificates"]) == ("ACTIVE", 2)
+        assert _mtls_error(elbv2.modify_trust_store, TrustStoreArn=arn, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="junk.pem") == (
+            "InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+
+        location = elbv2.get_trust_store_ca_certificates_bundle(TrustStoreArn=arn)["Location"]
+        fetched = urlparse(location)
+        assert fetched.path.endswith(f"/{name}/{arn[-16:]}/cacertificatesbundle")
+        assert _req.urlopen(f"{_endpoint}{fetched.path}").read().decode() == _mtls_pem(ca_a) + "\n" + _mtls_pem(ca_b)
+    finally:
+        elbv2.delete_trust_store(TrustStoreArn=arn)
+    assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=arn) == (
+        "TrustStoreNotFound", f"Trust store ARN '{arn}' not found")
+
+
+def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
+    ca, _ = _mtls_cert("ca-listener", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    store = elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                                     CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+    lb_arn = elbv2.create_load_balancer(Name=f"mtls-chk-{_uuid_mod.uuid4().hex[:6]}")["LoadBalancers"][0]["LoadBalancerArn"]
+    listener = None
+    try:
+        listener = elbv2.create_listener(
+            LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=_free_port(),
+            DefaultActions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}],
+            MutualAuthentication={"Mode": "verify", "TrustStoreArn": store})["Listeners"][0]
+        assert listener["MutualAuthentication"] == {
+            "Mode": "verify", "TrustStoreArn": store, "IgnoreClientCertificateExpiry": False,
+            "TrustStoreAssociationStatus": "active", "AdvertiseTrustStoreCaNames": "off"}
+        l_arn = listener["ListenerArn"]
+
+        modify = elbv2.modify_listener
+        assert _mtls_error(modify, ListenerArn=l_arn, MutualAuthentication={"Mode": "verify"}) == (
+            "ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+        assert _mtls_error(modify, ListenerArn=l_arn,
+                           MutualAuthentication={"Mode": "passthrough", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+        unknown = store[:-16] + "0123456789abcdef"
+        assert _mtls_error(modify, ListenerArn=l_arn,
+                           MutualAuthentication={"Mode": "verify", "TrustStoreArn": unknown}) == (
+            "TrustStoreNotFound", f"Trust store '{unknown}' not found")
+        assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=store) == (
+            "TrustStoreInUse", f"Trust store with ARN '{store}' is currently associated")
+
+        moved = modify(ListenerArn=l_arn, MutualAuthentication={"Mode": "passthrough"})["Listeners"][0]
+        assert moved["MutualAuthentication"] == {"Mode": "passthrough"}
+        elbv2.delete_trust_store(TrustStoreArn=store)
+        store = None
+    finally:
+        if listener:
+            elbv2.delete_listener(ListenerArn=listener["ListenerArn"])
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        if store:
+            elbv2.delete_trust_store(TrustStoreArn=store)
+
+
+def test_elbv2_trust_stores_stay_in_their_account_and_region(elbv2, s3):
+    import boto3
+
+    ca, _ = _mtls_cert("ca-scope", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    name = f"ts-{_uuid_mod.uuid4().hex[:8]}"
+    arn = elbv2.create_trust_store(Name=name, CaCertificatesBundleS3Bucket=bucket,
+                                   CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+    west = boto3.client("elbv2", endpoint_url=_endpoint, aws_access_key_id="test",
+                        aws_secret_access_key="test", region_name="us-west-2")
+    other = boto3.client("elbv2", endpoint_url=_endpoint, aws_access_key_id="111122223333",
+                         aws_secret_access_key="test", region_name="us-east-1")
+    try:
+        for client in (west, other):
+            assert arn not in [t["TrustStoreArn"] for t in client.describe_trust_stores()["TrustStores"]]
+            assert _mtls_error(client.describe_trust_stores, Names=[name])[0] == "TrustStoreNotFound"
+    finally:
+        elbv2.delete_trust_store(TrustStoreArn=arn)
+
+
+def test_elbv2_reset_clears_trust_stores(elbv2, s3):
+    ca, _ = _mtls_cert("ca-reset", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                             CaCertificatesBundleS3Key="ca.pem")
+    _req.urlopen(_req.Request(f"{_endpoint}/_ministack/reset", data=b"", method="POST"))
+    assert elbv2.describe_trust_stores()["TrustStores"] == []

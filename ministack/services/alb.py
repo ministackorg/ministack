@@ -121,6 +121,7 @@ _tags = AccountScopedDict()       # res_arn  -> [{Key, Value}] (ARN key embeds r
 _lb_attrs = AccountScopedDict()   # lb_arn   -> [{Key, Value}] (ARN key embeds region)
 _tg_attrs = AccountScopedDict()   # tg_arn   -> [{Key, Value}] (ARN key embeds region)
 _listener_attrs = AccountScopedDict()  # l_arn -> [{Key, Value}] (ARN key embeds region)
+_trust_stores = AccountRegionScopedDict()  # ts_arn -> TrustStore record plus its "Bundle" PEM text
 
 # authenticate-oidc: in-flight authorization requests, keyed by the opaque
 # `state` value handed to the identity provider. Holds only the URL to return
@@ -142,6 +143,7 @@ def get_state():
         "_tg_attrs": _tg_attrs,
         "_listener_attrs": _listener_attrs,
         "_oidc_pending": _oidc_pending,
+        "_trust_stores": _trust_stores,
     })
 
 
@@ -188,6 +190,7 @@ def _restore_state(data):
     _tg_attrs.update(data.get("_tg_attrs", {}))
     _listener_attrs.update(data.get("_listener_attrs", {}))
     _oidc_pending.update(data.get("_oidc_pending", {}))
+    _restore_region_scoped(_trust_stores, data.get("_trust_stores", {}))
 
 
 
@@ -282,6 +285,7 @@ def _resolve_taggable_elbv2_arn(arn: str):
         ("targetgroup/", _tgs, "TargetGroupNotFound", "Target group"),
         ("listener/", _listeners, "ListenerNotFound", "Listener"),
         ("listener-rule/", _rules, "RuleNotFound", "Rule"),
+        ("truststore/", _trust_stores, "TrustStoreNotFound", "Trust store"),
     )
     for prefix, store, code, label in resources:
         if spec.resource.startswith(prefix):
@@ -1402,6 +1406,10 @@ def _create_listener(params):
     err = _cognito_action_error(actions, _p(params, "Protocol", "HTTP"))
     if err:
         return err
+    members = _listener_members(params)
+    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    if err:
+        return err
     for action in actions:
         for tg_arn in _action_target_groups(action):
             if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
@@ -1412,7 +1420,7 @@ def _create_listener(params):
         "Port": int(_p(params, "Port", "80") or 80),
         "Protocol": _p(params, "Protocol", "HTTP"),
         "DefaultActions": actions,
-        **_listener_members(params),
+        **members,
     }
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
     _listeners[l_arn] = listener
@@ -1440,8 +1448,28 @@ def _listener_members(params):
         if value is not None:
             out[member] = value
     if "MutualAuthentication" in out:
-        out["MutualAuthentication"].setdefault("Mode", "off")
+        mutual = out["MutualAuthentication"]
+        mutual.setdefault("Mode", "off")
+        if mutual["Mode"] == "verify":
+            # DescribeListeners on AWS reports these for a verify listener (us-west-2, 2026-12-17).
+            mutual.setdefault("IgnoreClientCertificateExpiry", False)
+            mutual["TrustStoreAssociationStatus"] = "active"
+            mutual.setdefault("AdvertiseTrustStoreCaNames", "off")
     return out
+
+
+def _mutual_authentication_error(mutual):
+    """The listener errors AWS returns for a MutualAuthentication it can't apply (us-west-2, 2026-12-17)."""
+    if not mutual:
+        return None
+    mode, store = mutual.get("Mode"), mutual.get("TrustStoreArn")
+    if mode == "verify" and not store:
+        return _error("ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+    if mode == "passthrough" and store:
+        return _error("ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+    if mode == "verify" and store not in _trust_stores:
+        return _error("TrustStoreNotFound", f"Trust store '{store}' not found")
+    return None
 
 
 def _describe_listeners(params):
@@ -1473,13 +1501,17 @@ def _modify_listener(params):
         err = _cognito_action_error([{"Type": "authenticate-cognito"}], protocol)
     if err:
         return err
+    members = _listener_members(params)
+    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    if err:
+        return err
     port = _p(params, "Port")
     if port:
         listener["Port"] = int(port)
     if protocol:
         listener["Protocol"] = protocol
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
-    listener.update(_listener_members(params))
+    listener.update(members)
     if actions:
         listener["DefaultActions"] = actions
         # CreateListener snapshots the default actions into an auto-created
@@ -1593,6 +1625,145 @@ def _modify_listener_attrs(params):
 # ---------------------------------------------------------------------------
 # Rule handlers
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Trust stores: the CA bundle a verify listener checks client certificates
+# against. Names, messages and statuses are as AWS answered (us-west-2,
+# 2026-12-17).
+# ---------------------------------------------------------------------------
+
+_TRUST_STORE_NAME_RE = re.compile(r"^([a-zA-Z0-9]+-)*[a-zA-Z0-9]+$")
+_PEM_CERTIFICATE_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s+([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----")
+
+
+def _bundle_certificate_count(pem):
+    """How many certificates a PEM bundle holds; blank lines between them are allowed, as on AWS."""
+    count = 0
+    for block in _PEM_CERTIFICATE_RE.findall(pem):
+        try:
+            base64.b64decode("".join(block.split()), validate=True)
+        except ValueError:
+            return 0
+        count += 1
+    return count
+
+
+def _read_trust_store_bundle(params):
+    """The bundle text from ministack's S3, or an error response."""
+    from ministack.services import s3
+
+    data = s3._get_object_data_for_caller(
+        _p(params, "CaCertificatesBundleS3Bucket"), _p(params, "CaCertificatesBundleS3Key"),
+        _p(params, "CaCertificatesBundleS3ObjectVersion") or None)
+    if data is None:
+        return None, _error("CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
+    pem = data.decode("utf-8", errors="replace")
+    if not _bundle_certificate_count(pem):
+        return None, _error("InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+    return pem, None
+
+
+def _trust_store_xml(ts, status=None):
+    return (
+        f"<member>"
+        f"<TrustStoreArn>{_esc(ts['TrustStoreArn'])}</TrustStoreArn>"
+        f"<NumberOfCaCertificates>{ts['NumberOfCaCertificates']}</NumberOfCaCertificates>"
+        f"<Name>{_esc(ts['Name'])}</Name>"
+        f"<TotalRevokedEntries>0</TotalRevokedEntries>"
+        f"<Status>{status or ts['Status']}</Status>"
+        f"</member>"
+    )
+
+
+def _trust_store_not_found(arn):
+    return _error("TrustStoreNotFound", f"Trust store ARN '{arn}' not found")
+
+
+def _create_trust_store(params):
+    name = _p(params, "Name")
+    if not _TRUST_STORE_NAME_RE.match(name):
+        return _error("ValidationError", f"1 validation error detected: Value '{name}' at 'name' failed to satisfy "
+                                         f"constraint: Member must satisfy regular expression pattern: "
+                                         f"{_TRUST_STORE_NAME_RE.pattern}")
+    if any(ts["Name"] == name for ts in _trust_stores.values()):
+        return _error("DuplicateTrustStoreName", f"A trust store with the name '{name}' already exists")
+    pem, err = _read_trust_store_bundle(params)
+    if err:
+        return err
+    arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
+           f":truststore/{name}/{''.join(random.choices('0123456789abcdef', k=16))}")
+    ts = {"TrustStoreArn": arn, "Name": name, "Status": "ACTIVE",
+          "NumberOfCaCertificates": _bundle_certificate_count(pem), "Bundle": pem}
+    _trust_stores[arn] = ts
+    _tags[arn] = _parse_tags(params)
+    # AWS answers CREATING here and ACTIVE on the next read.
+    return _xml(200, "CreateTrustStore", f"<TrustStores>{_trust_store_xml(ts, 'CREATING')}</TrustStores>")
+
+
+def _describe_trust_stores(params):
+    arns = _parse_member_list(params, "TrustStoreArns")
+    names = _parse_member_list(params, "Names")
+    for arn in arns:
+        if arn not in _trust_stores:
+            return _trust_store_not_found(arn)
+    known = {ts["Name"] for ts in _trust_stores.values()}
+    for name in names:
+        if name not in known:
+            return _error("TrustStoreNotFound", f"Trust store name '{name}' not found")
+    results = [ts for ts in _trust_stores.values()
+               if (not arns or ts["TrustStoreArn"] in arns) and (not names or ts["Name"] in names)]
+    results, next_xml = _page(params, results)
+    return _xml(200, "DescribeTrustStores",
+                f"<TrustStores>{''.join(_trust_store_xml(ts) for ts in results)}</TrustStores>{next_xml}")
+
+
+def _modify_trust_store(params):
+    arn = _p(params, "TrustStoreArn")
+    ts = _trust_stores.get(arn)
+    if not ts:
+        return _trust_store_not_found(arn)
+    pem, err = _read_trust_store_bundle(params)
+    if err:
+        return err
+    ts["Bundle"] = pem
+    ts["NumberOfCaCertificates"] = _bundle_certificate_count(pem)
+    _trust_stores[arn] = ts
+    return _xml(200, "ModifyTrustStore", f"<TrustStores>{_trust_store_xml(ts)}</TrustStores>")
+
+
+def _delete_trust_store(params):
+    arn = _p(params, "TrustStoreArn")
+    if arn not in _trust_stores:
+        return _trust_store_not_found(arn)
+    if any((l.get("MutualAuthentication") or {}).get("TrustStoreArn") == arn for l in _listeners.values()):
+        return _error("TrustStoreInUse", f"Trust store with ARN '{arn}' is currently associated")
+    _trust_stores.pop(arn, None)
+    _tags.pop(arn, None)
+    return _empty("DeleteTrustStore")
+
+
+def _get_trust_store_ca_certificates_bundle(params):
+    arn = _p(params, "TrustStoreArn")
+    ts = _trust_stores.get(arn)
+    if not ts:
+        return _trust_store_not_found(arn)
+    # AWS answers a presigned URL to its own bucket; ministack serves the stored bundle itself.
+    from ministack.core.tls import use_ssl_enabled
+
+    scheme = "https" if use_ssl_enabled() else "http"
+    host = os.environ.get("MINISTACK_HOST", "localhost")
+    port = os.environ.get("GATEWAY_PORT", "4566")
+    name, ts_id = arn.split(":truststore/", 1)[1].split("/", 1)
+    location = f"{scheme}://{host}:{port}/_ministack/elb/trust-stores/{name}/{ts_id}/cacertificatesbundle"
+    return _xml(200, "GetTrustStoreCaCertificatesBundle", f"<Location>{_esc(location)}</Location>")
+
+
+def trust_store_bundle(name, ts_id):
+    """The stored bundle PEM of the trust store with this name and id, in any account and region, or None."""
+    tail = f":truststore/{name}/{ts_id}"
+    return next((ts["Bundle"] for ts in _trust_stores.all_values() if ts["TrustStoreArn"].endswith(tail)), None)
+
 
 def _load_balancer_missing(arn):
     """Whether a listener or rule ARN names a load balancer that doesn't
@@ -1950,6 +2121,11 @@ _ACTION_MAP = {
     "AddTags": _add_tags,
     "RemoveTags": _remove_tags,
     "DescribeTags": _describe_tags,
+    "CreateTrustStore": _create_trust_store,
+    "DescribeTrustStores": _describe_trust_stores,
+    "ModifyTrustStore": _modify_trust_store,
+    "DeleteTrustStore": _delete_trust_store,
+    "GetTrustStoreCaCertificatesBundle": _get_trust_store_ca_certificates_bundle,
 }
 
 
@@ -3181,3 +3357,4 @@ def reset():
     _lb_attrs.clear()
     _tg_attrs.clear()
     _listener_attrs.clear()
+    _trust_stores.clear()
