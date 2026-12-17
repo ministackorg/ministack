@@ -19,6 +19,8 @@ Wire protocol:
   Credential scope: appsync
 """
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import copy
@@ -29,6 +31,19 @@ import re
 import threading
 import time
 
+from graphql import (
+    GraphQLError,
+    GraphQLSchema,
+    build_schema,
+    execute_sync,
+    parse,
+    validate,
+)
+from graphql.execution import ExecutionResult
+from graphql.language import FieldNode, InlineFragmentNode, VariableNode
+from graphql.validation import MaxIntrospectionDepthRule, specified_rules
+
+from ministack.core import node_pool
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
     AccountRegionScopedDict,
@@ -323,8 +338,7 @@ def _delete_graphql_api(api_id):
     _functions.pop(api_id, None)
     _schemas.pop(api_id, None)
     _caches.pop(api_id, None)
-    from ministack.core import appsync_graphql
-    appsync_graphql.forget_schema(api_id)
+    forget_schema(api_id)
     with _cache_entries_lock:
         _cache_entries.pop(api_id, None)
     _tags.pop(arn, None)
@@ -625,8 +639,7 @@ def _start_schema_creation(api_id, body):
     elif isinstance(definition, (bytes, bytearray)):
         definition = definition.decode("utf-8", "replace")
 
-    from ministack.core import appsync_graphql
-    appsync_graphql.forget_schema(api_id)
+    forget_schema(api_id)
     _schemas[api_id] = {
         "definition": definition,
         "status": "SUCCESS",
@@ -669,10 +682,9 @@ def _get_introspection_schema(api_id, query_params):
     if fmt == "JSON":
         from graphql.utilities import introspection_from_schema
 
-        from ministack.core import appsync_graphql
         try:
-            built = appsync_graphql.build_api_schema(api_id, schema["definition"])
-        except appsync_graphql.SchemaUnavailable as exc:
+            built = build_api_schema(api_id, schema["definition"])
+        except SchemaUnavailable as exc:
             return error_response_json("GraphQLSchemaException", str(exc), 400)
         document = introspection_from_schema(built)
         return 200, {"Content-Type": "application/json"}, json.dumps(document).encode("utf-8")
@@ -1021,14 +1033,13 @@ def _evaluate_code(body):
     ctx.setdefault("stash", {})
 
     fn = body.get("function") or "request"
-    from ministack.core import appsync_js
     try:
-        status, value, appended, _stash, _skip = appsync_js.evaluate(code, fn, ctx)
-    except appsync_js.AppSyncJsError as exc:
+        status, value, appended, _stash, _skip = evaluate(code, fn, ctx)
+    except AppSyncJsError as exc:
         return _json(200, {"error": {"message": str(exc),
                                      "codeErrors": []},
                            "logs": []})
-    except appsync_js.AppSyncJsTimeout as exc:
+    except AppSyncJsTimeout as exc:
         # A stuck evaluation is a result of the code under test, not a fault of
         # the service — report it in the response's error detail.
         return _json(200, {"error": {"message": str(exc), "codeErrors": []},
@@ -1305,9 +1316,8 @@ def reset():
         _cache_entries.clear()
     # Drop the JS workers so their compiled-module cache does not outlive a
     # reset, and the built-schema cache with them.
-    from ministack.core import appsync_graphql, appsync_js
-    appsync_js.reset()
-    appsync_graphql.forget_schema()
+    reset_js_workers()
+    forget_schema()
     _tags.clear()
 
 
@@ -1619,7 +1629,6 @@ def _unauthorized_field(type_name, field_name):
 
 def _execute_with_schema(api_id, sdl, query, variables, operation_name, request_headers, authorize=None):
     """Execute against the API's schema with the real GraphQL algorithm."""
-    from ministack.core import appsync_graphql
 
     api = _apis.get(api_id, {})
     identity = None
@@ -1664,12 +1673,12 @@ def _execute_with_schema(api_id, sdl, query, variables, operation_name, request_
         )
 
     try:
-        data, errors = appsync_graphql.execute(
+        data, errors = execute(
             api_id, sdl, query, variables, operation_name, field_resolver, None,
             query_depth_limit=int(api.get("queryDepthLimit") or 0))
-    except appsync_graphql.SchemaUnavailable as exc:
+    except SchemaUnavailable as exc:
         return _json(200, {"data": None, "errors": [{"message": str(exc)}]})
-    except appsync_graphql.QuerySyntaxError:
+    except QuerySyntaxError:
         return _malformed_graphql_request("Unable to parse GraphQL query.")
     # An IAM caller allowed none of the top-level fields it asked for is refused as a whole;
     # a request for nothing but __typename needs that field of the root type.
@@ -2303,10 +2312,9 @@ def _js_ctx(args, identity, source, request_headers, variables, field_name,
 
 def _js_evaluate(code, fn, ctx, errors):
     """Evaluate one handler, translating a resolver error into the executor's."""
-    from ministack.core import appsync_js
     try:
-        status, value, appended, stash, skip_to = appsync_js.evaluate(code, fn, ctx)
-    except appsync_js.AppSyncJsError as exc:
+        status, value, appended, stash, skip_to = evaluate(code, fn, ctx)
+    except AppSyncJsError as exc:
         raise _AppSyncResolverError(str(exc), exc.error_type, exc.data,
                                     exc.error_info) from exc
     errors.extend(appended)
@@ -2733,3 +2741,749 @@ def _resolve_lambda(api_id, resolver, data_source, args,
             logger.error("Invalid JSON from Lambda %s", func_name)
             return {"errors": ["Invalid response format"]}
     return {"errors": ["Unexpected response type"]}
+
+
+# AppSync's own scalars and auth directives are not in the GraphQL spec, so a
+# schema using them will not build without declarations. Declaring them is the
+# only accommodation the real engine needs.
+APPSYNC_PRELUDE = """
+scalar AWSDate
+scalar AWSTime
+scalar AWSDateTime
+scalar AWSTimestamp
+scalar AWSEmail
+scalar AWSJSON
+scalar AWSURL
+scalar AWSPhone
+scalar AWSIPAddress
+
+directive @aws_subscribe(mutations: [String!]!) on FIELD_DEFINITION
+directive @aws_auth(cognito_groups: [String!]) on FIELD_DEFINITION | OBJECT
+directive @aws_cognito_user_pools(cognito_groups: [String!]) on FIELD_DEFINITION | OBJECT
+directive @aws_api_key on FIELD_DEFINITION | OBJECT
+directive @aws_iam on FIELD_DEFINITION | OBJECT
+directive @aws_oidc on FIELD_DEFINITION | OBJECT
+directive @aws_lambda on FIELD_DEFINITION | OBJECT
+"""
+
+# api_id -> (sdl_fingerprint, schema)
+_schema_cache: dict = {}
+
+
+class SchemaUnavailable(Exception):
+    """The API has no usable schema, so nothing can be validated or executed."""
+
+
+class QuerySyntaxError(Exception):
+    """The request's query is not a parseable GraphQL document."""
+
+
+def build_api_schema(api_id: str, sdl: str) -> GraphQLSchema:
+    """Build (and cache) the executable schema for an API."""
+    key = (len(sdl), hash(sdl))
+    cached = _schema_cache.get(api_id)
+    if cached and cached[0] == key:
+        return cached[1]
+    try:
+        schema = build_schema(APPSYNC_PRELUDE + sdl, assume_valid_sdl=True)
+    except GraphQLError as exc:
+        raise SchemaUnavailable(f"Schema could not be built: {exc.message}") from exc
+    _schema_cache[api_id] = (key, schema)
+    return schema
+
+
+def forget_schema(api_id: str | None = None):
+    """Drop a cached schema — on schema replacement, API deletion, or reset."""
+    if api_id is None:
+        _schema_cache.clear()
+    else:
+        _schema_cache.pop(api_id, None)
+
+
+# graphql-core's wording for these failures, rewritten to AppSync's (graphql-java); the bool keeps locations.
+_APPSYNC_WORDING = [
+    (re.compile(r"^Unknown argument '(\w+)' on field '\w+\.\w+'\.$"),
+     "Validation error of type UnknownArgument: Unknown field argument {0} @ '{path}'", True),
+    (re.compile(r"^Cannot query field '(\w+)' on type '(\w+)'\..*$", re.S),
+     "Validation error of type FieldUndefined: Field '{0}' in type '{1}' is undefined @ '{path}'", True),
+    (re.compile(r"^Variable '\$\w+' got invalid value .*; Field '\w+' is not defined by type '(\w+)'\.$", re.S),
+     "The variables input contains a field that is not defined for input object type '{0}' ", False),
+]
+
+
+def _field_path(document, target):
+    """The names of the fields from the operation root down to the field `target` is or is an argument of."""
+    def walk(selection_set, prefix):
+        for selection in selection_set.selections if selection_set else ():
+            if isinstance(selection, FieldNode):
+                path = prefix + [selection.name.value]
+                if selection is target or any(arg is target for arg in selection.arguments or ()):
+                    return path
+                found = walk(selection.selection_set, path)
+            elif isinstance(selection, InlineFragmentNode):
+                found = walk(selection.selection_set, prefix)
+            else:
+                continue
+            if found:
+                return found
+        return None
+
+    for definition in document.definitions if document else ():
+        found = walk(getattr(definition, "selection_set", None), [])
+        if found:
+            return "/".join(found)
+    return None
+
+
+def _appsync_wording(err, document):
+    """AppSync's message for `err` and whether it keeps its locations, or None when AppSync's wording is not known."""
+    for pattern, template, locations in _APPSYNC_WORDING:
+        match = pattern.match(err.message)
+        if match:
+            path = _field_path(document, err.nodes[0]) if err.nodes else None
+            return template.format(*match.groups(), path=path or match.group(1)), locations
+    return None
+
+
+def _as_appsync_errors(errors, document=None):
+    """Render graphql-core errors the way AppSync renders them."""
+    out = []
+    for err in errors or []:
+        original = getattr(err, "original_error", None)
+        message, locations = _appsync_wording(err, document) or (err.message, True)
+        entry = {"message": message}
+        if err.path:
+            entry["path"] = list(err.path)
+        if err.locations and locations:
+            entry["locations"] = [
+                {"line": loc.line, "column": loc.column} for loc in err.locations
+            ]
+        # A resolver that raised through util.error carries its own type, which
+        # clients switch on; keep it rather than flattening to a message.
+        error_type = getattr(original, "error_type", None)
+        if error_type:
+            entry["errorType"] = error_type
+        data = getattr(original, "data", None)
+        if data is not None:
+            entry["data"] = data
+        out.append(entry)
+    return out
+
+
+def _unset_arguments_as_null(resolver, variables):
+    """AppSync gives an argument bound to an unsent variable as null; inside an input object it stays absent."""
+    def resolve(source, info, **args):
+        for arg in info.field_nodes[0].arguments:
+            if (isinstance(arg.value, VariableNode) and arg.value.name.value not in variables
+                    and arg.name.value not in args):
+                args[arg.name.value] = None
+        return resolver(source, info, **args)
+    return resolve
+
+
+# AppSync has no introspection-depth rule, only queryDepthLimit.
+_VALIDATION_RULES = [rule for rule in specified_rules if rule is not MaxIntrospectionDepthRule]
+
+# What AppSync appends once when it cuts a selection at queryDepthLimit.
+_DEPTH_LIMIT_ERROR = {
+    "path": [],
+    "data": None,
+    "errorType": "QueryDepthLimitReached",
+    "errorInfo": None,
+    "locations": [],
+    "message": "Query depth limit reached.",
+}
+
+
+class _DepthLimit:
+    """Middleware: a field more than `limit` field names deep resolves to null and flags the error."""
+
+    def __init__(self, limit):
+        self.limit = limit
+        self.reached = False
+
+    def resolve(self, next_, root, info, **args):
+        if sum(isinstance(key, str) for key in info.path.as_list()) > self.limit:
+            self.reached = True
+            return None
+        return next_(root, info, **args)
+
+
+def execute(api_id, sdl, query, variables, operation_name, field_resolver, context, query_depth_limit=0):
+    """Parse, validate and execute one operation.
+
+    `field_resolver(source, info, **args)` is called for every field, and is
+    where AppSync's resolvers are dispatched. Returns (data, errors) with errors
+    already in AppSync's shape.
+    """
+    schema = build_api_schema(api_id, sdl)
+
+    try:
+        document = parse(query)
+    except GraphQLError as exc:
+        raise QuerySyntaxError(exc.message) from exc
+
+    # Validation is the step the regex could never do: an unknown field or a
+    # mistyped variable is refused here instead of resolving to null.
+    errors = validate(schema, document, _VALIDATION_RULES)
+    if errors:
+        return None, _as_appsync_errors(errors, document)
+
+    depth_limit = _DepthLimit(query_depth_limit) if query_depth_limit else None
+    result: ExecutionResult = execute_sync(
+        schema,
+        document,
+        variable_values=variables or {},
+        operation_name=operation_name,
+        context_value=context,
+        field_resolver=_unset_arguments_as_null(field_resolver, variables or {}),
+        middleware=[depth_limit] if depth_limit else None,
+    )
+    errors = _as_appsync_errors(result.errors)
+    if depth_limit and depth_limit.reached:
+        errors.insert(0, copy.deepcopy(_DEPTH_LIMIT_ERROR))
+    return result.data, errors
+
+
+# AppSync ends a request after 30 seconds, so no single evaluation may outlive
+# that. An infinite loop cannot be interrupted from inside Node (vm timeouts do
+# not cover async continuations); on expiry the process is killed and respawned.
+_EVAL_TIMEOUT = 30.0
+# Heap ceiling per worker (MB), so a runaway resolver is contained rather than
+# taking the host's memory with it.
+_MAX_OLD_SPACE_MB = 256
+# Evaluations a worker serves before its process is recycled.
+_RECYCLE_AFTER = 1000
+# Idle workers kept warm beyond the first; a burst's surplus is folded on release.
+_MAX_IDLE = 2
+
+# stdout carries the protocol, so anything the resolver logs goes to stderr.
+_WORKER_SCRIPT = r"""
+const readline = require("readline");
+const vm = require("vm");
+const crypto = require("crypto");
+
+const _stderrWrite = process.stderr.write.bind(process.stderr);
+const _stdoutWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = (chunk, enc, cb) => _stderrWrite(chunk, enc, cb);
+
+// Signals a resolver raised through util.error / util.appendError, and the
+// early return that ends a pipeline. Carried back to Python as structured
+// results rather than thrown, so the caller can tell them apart from a bug.
+class AppSyncError extends Error {
+  constructor(message, errorType, data, errorInfo) {
+    super(message);
+    this.errorType = errorType || "UnknownError";
+    this.data = data ?? null;
+    this.errorInfo = errorInfo ?? null;
+  }
+}
+class EarlyReturn extends Error {
+  // skipTo is 'NEXT' (skip this function, run the next) or 'END' (skip the rest
+  // of the pipeline and go to the resolver's response handler).
+  constructor(value, skipTo) { super("early return"); this.value = value; this.skipTo = skipTo; }
+}
+
+function makeGlobals(state) {
+  // AWS's util surface, from @aws-appsync/utils' own type definitions. What is
+  // not implemented throws naming itself, rather than returning undefined and
+  // failing somewhere later in the resolver.
+  const notImplemented = (name) => () => {
+    throw new Error(`util.${name} is not implemented by ministack yet`);
+  };
+  const b64 = (v) => Buffer.from(typeof v === "string" ? v : String(v));
+
+  const util = {
+    error(message, errorType, data, errorInfo) {
+      throw new AppSyncError(message, errorType, data, errorInfo);
+    },
+    appendError(message, errorType, data, errorInfo) {
+      state.appended.push({ message, errorType: errorType || "UnknownError",
+                           data: data ?? null, errorInfo: errorInfo ?? null });
+    },
+    unauthorized() { throw new AppSyncError("Unauthorized", "Unauthorized"); },
+
+    autoId: () => crypto.randomUUID(),
+    // ULID and KSUID are sortable ids with their own alphabets — a UUID would
+    // be the wrong shape for anything that parses or orders them.
+    autoUlid: () => {
+      const A = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+      let t = Date.now(), time = "";
+      for (let i = 9; i >= 0; i--) { time = A[t % 32] + time; t = Math.floor(t / 32); }
+      let rand = "";
+      const bytes = crypto.randomBytes(16);
+      for (let i = 0; i < 16; i++) rand += A[bytes[i] % 32];
+      return time + rand;
+    },
+    autoKsuid: () => {
+      const A = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+      const buf = Buffer.concat([
+        (() => { const b = Buffer.alloc(4);
+                 b.writeUInt32BE(Math.floor(Date.now() / 1000) - 1400000000); return b; })(),
+        crypto.randomBytes(16),
+      ]);
+      let n = BigInt("0x" + buf.toString("hex")), out = "";
+      while (n > 0n) { out = A[Number(n % 62n)] + out; n /= 62n; }
+      return out.padStart(27, "0");
+    },
+
+    base64Encode: (v) => b64(v).toString("base64"),
+    base64Decode: (v) => Buffer.from(String(v), "base64").toString("utf8"),
+    urlEncode: (v) => encodeURIComponent(String(v)).replace(/[!'()*]/g,
+      (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()),
+    urlDecode: (v) => decodeURIComponent(String(v)),
+    escapeJavaScript: (v) => String(v)
+      .replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '\\"')
+      .replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t"),
+    matches: (pattern, value) => new RegExp(pattern).test(String(value)),
+    authType: () => state.authType || "API Key Authorization",
+
+    str: { normalize: (s2, form) => String(s2).normalize(form || "NFC") },
+
+    math: {
+      roundNum: (n) => Math.round(n),
+      minVal: (a, b) => Math.min(a, b),
+      maxVal: (a, b) => Math.max(a, b),
+      randomDouble: () => Math.random(),
+      randomWithinRange: (start, end) =>
+        Math.floor(Math.random() * (end - start)) + start,
+    },
+
+    time: {
+      nowISO8601: () => new Date().toISOString(),
+      nowEpochSeconds: () => Math.floor(Date.now() / 1000),
+      nowEpochMilliSeconds: () => Date.now(),
+      nowFormatted: (fmt) => _fmt(new Date(), fmt),
+      epochMilliSecondsToSeconds: (ms) => Math.floor(ms / 1000),
+      epochMilliSecondsToISO8601: (ms) => new Date(ms).toISOString(),
+      epochMilliSecondsToFormatted: (ms, fmt) => _fmt(new Date(ms), fmt),
+      parseISO8601ToEpochMilliSeconds: (v) => Date.parse(v),
+      parseFormattedToEpochMilliSeconds: (v) => Date.parse(v),
+    },
+
+    dynamodb: {
+      toString: (v) => ({ S: String(v) }),
+      toStringSet: (v) => ({ SS: (v || []).map(String) }),
+      toNumber: (v) => ({ N: String(v) }),
+      toNumberSet: (v) => ({ NS: (v || []).map(String) }),
+      toBinary: (v) => ({ B: v }),
+      toBinarySet: (v) => ({ BS: v || [] }),
+      toBoolean: (v) => ({ BOOL: Boolean(v) }),
+      toNull: () => ({ NULL: true }),
+      toList: (v) => ({ L: (v || []).map(util.dynamodb.toDynamoDB) }),
+      toMap: (v) => ({ M: util.dynamodb.toMapValues(v) }),
+      toMapValues: (v) => Object.fromEntries(
+        Object.entries(v || {}).map(([k, x]) => [k, util.dynamodb.toDynamoDB(x)])),
+      toDynamoDB: (v) => {
+        if (v === null || v === undefined) return { NULL: true };
+        if (typeof v === "string") return { S: v };
+        if (typeof v === "number") return { N: String(v) };
+        if (typeof v === "boolean") return { BOOL: v };
+        if (Array.isArray(v)) return { L: v.map(util.dynamodb.toDynamoDB) };
+        return { M: util.dynamodb.toMapValues(v) };
+      },
+      toS3Object: (key, bucket, region, version) => ({
+        s3: { key, bucket, region, ...(version ? { version } : {}) } }),
+      fromS3ObjectJson: (v) => {
+        const o = typeof v === "string" ? JSON.parse(v) : v;
+        return (o && o.s3) || null;
+      },
+    },
+
+    rds: {
+      // The shape RDS Data API returns, flattened the way AppSync flattens it.
+      toJsonObject: (result) => {
+        const out = [];
+        for (const set of (result && result.sqlStatementResults) || []) {
+          const cols = ((set.resultFrame || {}).resultSetMetadata || {}).columnMetadata || [];
+          const rows = ((set.resultFrame || {}).records) || [];
+          out.push(rows.map((r) => Object.fromEntries(
+            (r.values || []).map((cell, i) => {
+              const name = (cols[i] || {}).name || String(i);
+              const [, value] = Object.entries(cell || {})[0] || [null, null];
+              return [name, value];
+            }))));
+        }
+        return out;
+      },
+    },
+
+    // Response headers need the response AppSync is building, which the
+    // evaluator does not own; xml and transform need a parser and a DynamoDB
+    // expression builder. Refuse by name rather than silently do nothing.
+    http: {
+      addResponseHeader: notImplemented("http.addResponseHeader"),
+      addResponseHeaders: notImplemented("http.addResponseHeaders"),
+      copyHeaders: (headers) => ({ ...(headers || {}) }),
+    },
+    xml: {
+      toJsonString: notImplemented("xml.toJsonString"),
+      toMap: notImplemented("xml.toMap"),
+    },
+    transform: {
+      toDynamoDBFilterExpression: (filter) => _ddbExpression(filter),
+      // A condition expression is the same grammar; DynamoDB just applies it to
+      // the item being written rather than to the items being read.
+      toDynamoDBConditionExpression: (filter) => _ddbExpression(filter),
+      toElasticsearchQueryDSL: notImplemented("transform.toElasticsearchQueryDSL"),
+      toSubscriptionFilter: notImplemented("transform.toSubscriptionFilter"),
+    },
+  };
+
+  const runtime = {
+    earlyReturn(value, returnOptions) {
+      throw new EarlyReturn(value, returnOptions && returnOptions.skipTo);
+    },
+  };
+
+  // `extensions` is the third global AppSync injects, alongside util and
+  // runtime. Its calls are side effects on AppSync's own machinery, so they are
+  // recorded and handed back rather than executed here — the cache lives in the
+  // service, not in this worker.
+  const extensions = {
+    evictFromApiCache(typeName, fieldName, keys) {
+      state.extensions.push({ op: "evictFromApiCache", typeName, fieldName, keys });
+      return {};
+    },
+    setSubscriptionFilter(filter) {
+      state.extensions.push({ op: "setSubscriptionFilter", filter });
+    },
+    setSubscriptionInvalidationFilter(filter) {
+      state.extensions.push({ op: "setSubscriptionInvalidationFilter", filter });
+    },
+    invalidateSubscriptions(payload) {
+      state.extensions.push({ op: "invalidateSubscriptions", payload });
+    },
+  };
+  return { util, runtime, extensions };
+}
+
+// @aws-appsync/utils/dynamodb — unlike the root package, this one is not
+// types-only: its helpers build the request objects a resolver returns. They
+// are pure functions over their arguments, so they are reimplemented here
+// rather than resolved from node_modules the resolver does not ship with.
+function makeDdbHelpers() {
+  const cond = (c) => (c === undefined ? undefined : c);
+  return {
+    get: ({ key }) => ({ operation: "GetItem", key }),
+    put: ({ key, item, condition }) => ({
+      operation: "PutItem", key, attributeValues: item || {},
+      ...(cond(condition) ? { condition } : {}),
+    }),
+    update: ({ key, update, condition }) => ({
+      operation: "UpdateItem", key, update: update || {},
+      ...(cond(condition) ? { condition } : {}),
+    }),
+    remove: ({ key, condition }) => ({
+      operation: "DeleteItem", key,
+      ...(cond(condition) ? { condition } : {}),
+    }),
+    scan: ({ filter, index, limit, nextToken, consistentRead, segment, totalSegments } = {}) => ({
+      operation: "Scan",
+      ...(filter ? { filter } : {}), ...(index ? { index } : {}),
+      ...(limit ? { limit } : {}), ...(nextToken ? { nextToken } : {}),
+      ...(consistentRead ? { consistentRead } : {}),
+      ...(segment !== undefined ? { segment } : {}),
+      ...(totalSegments !== undefined ? { totalSegments } : {}),
+    }),
+    query: ({ query, filter, index, limit, nextToken, scanIndexForward, consistentRead, select } = {}) => ({
+      operation: "Query", query,
+      ...(filter ? { filter } : {}), ...(index ? { index } : {}),
+      ...(limit ? { limit } : {}), ...(nextToken ? { nextToken } : {}),
+      ...(scanIndexForward !== undefined ? { scanIndexForward } : {}),
+      ...(consistentRead ? { consistentRead } : {}),
+      ...(select ? { select } : {}),
+    }),
+    sync: (args = {}) => ({ operation: "Sync", ...args }),
+    // Condition/update expression builders.
+    operations: {
+      add: (value) => ({ __op: "add", value }),
+      append: (value) => ({ __op: "append", value }),
+      prepend: (value) => ({ __op: "prepend", value }),
+      increment: (by) => ({ __op: "increment", by }),
+      decrement: (by) => ({ __op: "decrement", by }),
+      replace: (value) => ({ __op: "replace", value }),
+      updateListItem: (value, index) => ({ __op: "updateListItem", value, index }),
+      remove: () => ({ __op: "remove" }),
+    },
+  };
+}
+
+// util.transform.toDynamoDB{Filter,Condition}Expression
+//
+// Turns the filter object a GraphQL argument carries into the
+// {expression, expressionNames, expressionValues} triple DynamoDB wants.
+// DynamoDB is the data source most AppSync APIs use, so this is the transform
+// function that actually gets called.
+function _ddbExpression(filter) {
+  const names = {};
+  const values = {};
+
+  const toAttr = (v) => {
+    if (v === null || v === undefined) return { NULL: true };
+    if (typeof v === "string") return { S: v };
+    if (typeof v === "number") return { N: String(v) };
+    if (typeof v === "boolean") return { BOOL: v };
+    if (Array.isArray(v)) return { L: v.map(toAttr) };
+    return { M: Object.fromEntries(Object.entries(v).map(([k, x]) => [k, toAttr(x)])) };
+  };
+  const nameRef = (field) => { names[`#${field}`] = field; return `#${field}`; };
+  const valueRef = (field, op, v, suffix) => {
+    const k = `:${field}_${op}${suffix === undefined ? "" : "_" + suffix}`;
+    values[k] = toAttr(v);
+    return k;
+  };
+
+  // AppSync's documented operator set.
+  const OPS = {
+    eq: (n, f, v) => `${n} = ${valueRef(f, "eq", v)}`,
+    ne: (n, f, v) => `${n} <> ${valueRef(f, "ne", v)}`,
+    lt: (n, f, v) => `${n} < ${valueRef(f, "lt", v)}`,
+    le: (n, f, v) => `${n} <= ${valueRef(f, "le", v)}`,
+    gt: (n, f, v) => `${n} > ${valueRef(f, "gt", v)}`,
+    ge: (n, f, v) => `${n} >= ${valueRef(f, "ge", v)}`,
+    contains: (n, f, v) => `contains(${n}, ${valueRef(f, "contains", v)})`,
+    notContains: (n, f, v) => `NOT contains(${n}, ${valueRef(f, "notContains", v)})`,
+    beginsWith: (n, f, v) => `begins_with(${n}, ${valueRef(f, "beginsWith", v)})`,
+    between: (n, f, v) =>
+      `${n} BETWEEN ${valueRef(f, "between", v[0], 0)} AND ${valueRef(f, "between", v[1], 1)}`,
+    in: (n, f, v) =>
+      `${n} IN (${v.map((x, i) => valueRef(f, "in", x, i)).join(",")})`,
+    attributeExists: (n, _f, v) => (v ? `attribute_exists(${n})` : `attribute_not_exists(${n})`),
+    attributeType: (n, f, v) => `attribute_type(${n}, ${valueRef(f, "attributeType", v)})`,
+  };
+
+  const walk = (node) => {
+    const parts = [];
+    for (const [key, value] of Object.entries(node || {})) {
+      if (value === null || value === undefined) continue;
+      if (key === "and" || key === "or") {
+        const list = Array.isArray(value) ? value : [value];
+        const sub = list.map(walk).filter(Boolean);
+        if (sub.length) parts.push(`(${sub.join(key === "and" ? " AND " : " OR ")})`);
+        continue;
+      }
+      if (key === "not") {
+        const sub = walk(value);
+        if (sub) parts.push(`NOT (${sub})`);
+        continue;
+      }
+      const n = nameRef(key);
+      for (const [op, operand] of Object.entries(value || {})) {
+        if (operand === null || operand === undefined) continue;
+        const build = OPS[op];
+        if (!build) {
+          throw new Error(`util.transform: unsupported operator ${op!==undefined?op:""}`);
+        }
+        parts.push(build(n, key, operand));
+      }
+    }
+    return parts.join(" AND ");
+  };
+
+  return { expression: walk(filter), expressionNames: names, expressionValues: values };
+}
+
+function _fmt(d, fmt) {
+  // AppSync uses Java's DateTimeFormatter patterns; the handful that appear in
+  // practice are supported and anything else falls back to ISO-8601.
+  if (!fmt) return d.toISOString();
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return fmt
+    .replace(/yyyy/g, d.getUTCFullYear())
+    .replace(/MM/g, p(d.getUTCMonth() + 1))
+    .replace(/dd/g, p(d.getUTCDate()))
+    .replace(/HH/g, p(d.getUTCHours()))
+    .replace(/mm/g, p(d.getUTCMinutes()))
+    .replace(/ss/g, p(d.getUTCSeconds()))
+    .replace(/SSS/g, p(d.getUTCMilliseconds(), 3));
+}
+
+const compiled = new Map();
+
+/**
+ * Turn a resolver's ES module source into { request, response }.
+ *
+ * The `@aws-appsync/utils` import is stripped rather than resolved: AppSync
+ * injects util/runtime natively, and the npm package is types-only — its
+ * functions are undefined at runtime — so importing it would break a resolver
+ * that runs correctly on AWS.
+ */
+function compile(code) {
+  const key = crypto.createHash("sha256").update(code).digest("hex");
+  const hit = compiled.get(key);
+  if (hit) return hit;
+
+  // Imports are stripped because AppSync injects util/runtime natively and the
+  // npm package is types-only. The dynamodb sub-module is the exception — its
+  // helpers are real — so whatever name it was bound to is declared instead.
+  const ddbBindings = [];
+  const stripped = code.replace(
+    /^\s*import\s+(?:(\*\s*as\s*\w+)|\{([^}]*)\}|(\w+))?\s*(?:from\s*)?['"]([^'"]+)['"]\s*;?\s*$/gm,
+    (_m, star, named, deflt, source) => {
+      // The root package: util and runtime are injected as globals, but a
+      // bundler renames on collision — esbuild emits `import { util as util2 }`
+      // when several modules import it — so an alias has to be bound or the
+      // resolver dies with "util2 is not defined".
+      if (/@aws-appsync\/utils$/.test(source)) {
+        if (named) {
+          for (const part of named.split(",")) {
+            const [orig, alias] = part.split(/\s+as\s+/).map((x) => x.trim());
+            if (orig && alias && alias !== orig) {
+              ddbBindings.push(`const ${alias} = ${orig};`);
+            }
+          }
+        }
+        return "";
+      }
+      if (!/@aws-appsync\/utils\/dynamodb$/.test(source)) return "";
+      if (star) {
+        ddbBindings.push(`const ${star.replace(/^\*\s*as\s*/, "")} = __ddb;`);
+      } else if (named) {
+        for (const part of named.split(",")) {
+          const [orig, alias] = part.split(/\s+as\s+/).map((x) => x.trim());
+          if (orig) ddbBindings.push(`const ${alias || orig} = __ddb.${orig};`);
+        }
+      } else if (deflt) {
+        ddbBindings.push(`const ${deflt} = __ddb;`);
+      }
+      return "";
+    },
+  ).replace(/^\s*export\s+/gm, "");
+
+  const src = `${ddbBindings.join("\n")}
+${stripped}
+;__exports.request = typeof request === "function" ? request : null;
+;__exports.response = typeof response === "function" ? response : null;`;
+
+  const handlers = {};
+  // One mutable holder the injected globals close over, so the module is
+  // evaluated once and each call just swaps what util/runtime see. Re-running
+  // the module per call would throw on any top-level const it declares —
+  // including the binding for the dynamodb helpers.
+  const state = { appended: [], extensions: [] };
+  const sandbox = { __exports: handlers, __ddb: makeDdbHelpers(), console, JSON,
+                    Math, Date, Object, Array, String, Number, Boolean, RegExp,
+                    Map, Set, Error, ...makeGlobals(state) };
+  vm.createContext(sandbox);
+  new vm.Script(src, { filename: "resolver.js" }).runInContext(sandbox);
+  const entry = { sandbox, handlers, state };
+  compiled.set(key, entry);
+  return entry;
+}
+
+function run(req) {
+  const { code, fn, ctx } = req;
+  const entry = compile(code);
+  entry.state.appended = [];
+  entry.state.extensions = [];
+  const appended = entry.state.appended;
+
+  const handler = entry.handlers[fn];
+  if (typeof handler !== "function") {
+    // A resolver may legitimately omit response(); the caller decides.
+    return { status: "missing", appended, stash: ctx.stash ?? {} };
+  }
+  try {
+    const value = handler(ctx) ?? null;
+    // A resolver stashes by mutating ctx.stash; that mutation happens in this
+    // process, so it has to travel back or a pipeline loses everything a
+    // function put there.
+    return { status: "ok", value, appended, stash: ctx.stash ?? {},
+             extensions: entry.state.extensions };
+  } catch (e) {
+    if (e instanceof EarlyReturn) {
+      return { status: "earlyReturn", value: e.value ?? null, appended,
+               skipTo: e.skipTo ?? null, stash: ctx.stash ?? {} };
+    }
+    if (e instanceof AppSyncError) {
+      return { status: "error", error: {
+        message: e.message, errorType: e.errorType,
+        data: e.data, errorInfo: e.errorInfo }, appended };
+    }
+    return { status: "error", error: {
+      message: String(e && e.message || e), errorType: "InternalError",
+      data: null, errorInfo: null }, appended };
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let out;
+  try {
+    out = run(JSON.parse(line));
+  } catch (e) {
+    out = { status: "error", appended: [], error: {
+      message: String(e && e.message || e), errorType: "WorkerError",
+      data: null, errorInfo: null } };
+  }
+  _stdoutWrite(JSON.stringify(out) + "\n");
+});
+"""
+
+
+class AppSyncJsError(Exception):
+    """A resolver raised through util.error, or failed to evaluate."""
+
+    def __init__(self, message, error_type="UnknownError", data=None, error_info=None):
+        super().__init__(message)
+        self.error_type = error_type
+        self.data = data
+        self.error_info = error_info
+
+
+class AppSyncJsTimeout(RuntimeError):
+    """An evaluation outlived its deadline; the worker process was killed."""
+
+
+# Concurrency is bounded upstream by the asyncio.to_thread pool the data
+# plane runs on, so the pool's unbounded spawn-when-busy cannot run away; see
+# core/node_pool.py for the re-entrancy reasoning.
+_pool = node_pool.NodeWorkerPool(
+    _WORKER_SCRIPT, log_prefix="appsync-js", logger=logger, timeout=_EVAL_TIMEOUT,
+    max_old_space_mb=_MAX_OLD_SPACE_MB, recycle_after=_RECYCLE_AFTER, max_idle=_MAX_IDLE,
+)
+
+
+def evaluate(code, fn, ctx, timeout=None):
+    """Run `fn` (request/response) from `code` against `ctx`.
+
+    Returns (status, value, appended_errors, stash, skip_to) where status is
+    "ok", "earlyReturn" or "missing". Raises AppSyncJsError on a resolver
+    error, AppSyncJsTimeout when the evaluation outlives `timeout` (the
+    worker is killed — an infinite loop cannot be interrupted from inside
+    Node — and a fresh process spawns on the next call), and RuntimeError
+    when the worker cannot be used at all.
+    """
+    eval_timeout = _EVAL_TIMEOUT if timeout is None else timeout
+    try:
+        out = _pool.call({"code": code, "fn": fn, "ctx": ctx}, timeout=eval_timeout)
+    except node_pool.NodeWorkerTimeout as exc:
+        raise AppSyncJsTimeout(
+            f"APPSYNC_JS evaluation exceeded {int(eval_timeout)} seconds and was cancelled"
+        ) from exc
+    except node_pool.NodeWorkerError as exc:
+        if exc.reason == "missing_node":
+            raise RuntimeError(
+                "APPSYNC_JS resolvers need Node, which was not found") from exc
+        if exc.reason == "closed":
+            raise RuntimeError("APPSYNC_JS worker closed unexpectedly") from exc
+        raise RuntimeError(f"APPSYNC_JS worker failed: {exc.cause_text}") from exc
+
+    if out["status"] == "error":
+        err = out["error"]
+        raise AppSyncJsError(err["message"], err.get("errorType"),
+                             err.get("data"), err.get("errorInfo"))
+    return (out["status"], out.get("value"), out.get("appended") or [],
+            out.get("stash") or {}, out.get("skipTo"))
+
+
+def reset_js_workers():
+    """Drop every worker, so a reset leaves no compiled-module cache behind."""
+    _pool.reset()
+
+
+def available():
+    """Whether APPSYNC_JS can be evaluated at all in this environment."""
+    return node_pool.available()

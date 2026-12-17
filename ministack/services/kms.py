@@ -36,10 +36,14 @@ from ministack.core.responses import (
 logger = logging.getLogger("kms")
 
 try:
-    from cryptography.exceptions import InvalidSignature
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
     from cryptography.hazmat.primitives import hashes, keywrap, serialization
     from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils
     HAS_CRYPTO = True
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+    except ImportError:  # ML-DSA needs cryptography 48 or later
+        mldsa = None
 except ImportError:
     InvalidSignature = Exception
     HAS_CRYPTO = False
@@ -297,7 +301,8 @@ def _key_metadata(rec):
     if _is_hmac_key(rec):
         metadata["MacAlgorithms"] = rec.get("MacAlgorithms", [])
     else:
-        metadata["EncryptionAlgorithms"] = rec.get("EncryptionAlgorithms", [])
+        if rec["KeySpec"] not in _ML_DSA_KEY_SPECS:  # AWS sends none for an ML-DSA key
+            metadata["EncryptionAlgorithms"] = rec.get("EncryptionAlgorithms", [])
         metadata["SigningAlgorithms"] = rec.get("SigningAlgorithms", [])
     # "This value is present only when the KMS key is scheduled for deletion,
     # that is, when its KeyState is PendingDeletion."
@@ -741,6 +746,22 @@ def _set_asymmetric_material(rec, private_key):
     )
 
 
+_ML_DSA_KEY_SPECS = ("ML_DSA_44", "ML_DSA_65", "ML_DSA_87")
+
+
+def _ml_dsa_class(key_spec):
+    return getattr(mldsa, f"MLDSA{key_spec[-2:]}PrivateKey") if mldsa is not None else None
+
+
+def _generate_ml_dsa(key_spec):
+    """A new ML-DSA private key, or None when this cryptography build cannot make one."""
+    cls = _ml_dsa_class(key_spec)
+    try:
+        return cls.generate() if cls is not None else None
+    except UnsupportedAlgorithm:
+        return None
+
+
 def _asymmetric_key_spec(private_key):
     """The KeySpec a loaded private key corresponds to, or None if unsupported."""
     if isinstance(private_key, rsa.RSAPrivateKey):
@@ -893,6 +914,19 @@ def _create_key(data):
         # UnsupportedOperationException below until Ed25519ph lands.
         rec["SigningAlgorithms"] = ["ED25519_SHA_512", "ED25519_PH_SHA_512"]
         rec["EncryptionAlgorithms"] = []
+    elif key_spec in _ML_DSA_KEY_SPECS and _generate_ml_dsa(key_spec) is not None:
+        # Captured on AWS (eu-north-1).
+        if "KeyUsage" not in data:
+            return error_response_json("ValidationException", "You must specify a KeyUsage value for all KMS keys "
+                                       "except for symmetric encryption keys.", 400)
+        if key_usage != "SIGN_VERIFY":
+            return error_response_json(
+                "ValidationException", f"KeyUsage {key_usage} is not compatible with KeySpec {key_spec}", 400)
+        if origin == "EXTERNAL":
+            return error_response_json(
+                "ValidationException", f"KeySpec {key_spec} is not supported for Origin EXTERNAL", 400)
+        _set_asymmetric_material(rec, _generate_ml_dsa(key_spec))
+        rec["SigningAlgorithms"] = ["ML_DSA_SHAKE_256"]
     else:
         return error_response_json(
             "UnsupportedOperationException",
@@ -955,14 +989,17 @@ def _get_public_key(data):
             "GetPublicKey is only valid for asymmetric keys",
             400,
         )
-    return json_response({
+    out = {
         "KeyId": rec["Arn"],
         "KeyUsage": rec["KeyUsage"],
         "KeySpec": rec["KeySpec"],
         "PublicKey": base64.b64encode(rec["_public_key_der"]).decode(),
         "SigningAlgorithms": rec.get("SigningAlgorithms", []),
         "EncryptionAlgorithms": rec.get("EncryptionAlgorithms", []),
-    })
+    }
+    if rec["KeySpec"] in _ML_DSA_KEY_SPECS:
+        out.pop("EncryptionAlgorithms")
+    return json_response(out)
 
 
 def _sign(data):
@@ -1024,6 +1061,17 @@ def _sign(data):
             )
         signature = rec["_private_key"].sign(message)
         logger.debug("Signed %d bytes with key %s (%s)", len(message), key_id, algorithm)
+        return json_response({
+            "KeyId": rec["Arn"],
+            "Signature": base64.b64encode(signature).decode(),
+            "SigningAlgorithm": algorithm,
+        })
+    if algorithm == "ML_DSA_SHAKE_256":
+        err = _ml_dsa_message_error(rec, message_type, message)
+        if err:
+            return err
+        key = rec["_private_key"]
+        signature = key.sign_mu(message) if message_type == "EXTERNAL_MU" else key.sign(message)
         return json_response({
             "KeyId": rec["Arn"],
             "Signature": base64.b64encode(signature).decode(),
@@ -1129,6 +1177,19 @@ def _verify(data):
             "SigningAlgorithm": algorithm,
         })
 
+    if algorithm == "ML_DSA_SHAKE_256":
+        err = _ml_dsa_message_error(rec, message_type, message)
+        if err:
+            return err
+        try:
+            if message_type == "EXTERNAL_MU":
+                public_key.verify_mu(signature, message)
+            else:
+                public_key.verify(signature, message)
+        except InvalidSignature:
+            return error_response_json("KMSInvalidSignatureException", "Signature verification failed", 400)
+        return json_response({"KeyId": rec["Arn"], "SignatureValid": True, "SigningAlgorithm": algorithm})
+
     pad, hash_algo = _signing_params(algorithm)
     err = _digest_length_error(algorithm, message_type, message, hash_algo)
     if err:
@@ -1190,6 +1251,17 @@ def _algorithm_error(rec, algorithm, field):
         f"Algorithm {algorithm} is incompatible with key spec {rec.get('KeySpec', '')}.",
         400,
     )
+
+
+def _ml_dsa_message_error(rec, message_type, message):
+    """ML-DSA signs a RAW message or a 64-byte EXTERNAL_MU representative, never a DIGEST (captured on AWS)."""
+    if message_type == "DIGEST":
+        return error_response_json(
+            "ValidationException", f"Message type DIGEST is incompatible with key spec {rec['KeySpec']}.", 400)
+    if message_type == "EXTERNAL_MU" and len(message) != 64:
+        return error_response_json(
+            "ValidationException", "External Mu is invalid length for algorithm ML_DSA_SHAKE_256.", 400)
+    return None
 
 
 def _digest_length_error(algorithm, message_type, message, hash_algo):

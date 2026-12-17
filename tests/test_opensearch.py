@@ -747,12 +747,7 @@ def test_opensearch_cold_image_publishes_the_real_endpoint(fake_docker, monkeypa
 
 @pytest.mark.serial
 def test_cfn_opensearch_domain_endpoint_waits_for_a_cold_image_start(fake_docker, monkeypatch):
-    """CloudFormation must not read DomainEndpoint before the deferred start lands.
-
-    With a cold image cache CreateDomain returns the `localhost:BASE_PORT`
-    placeholder and starts the engine in the background. A stack that passed
-    that placeholder to a Lambda had it connect to MiniStack itself.
-    """
+    """With a cold image, DomainEndpoint is the engine's address, not the localhost placeholder."""
     from ministack.core.responses import set_request_account_id, set_request_region
     from ministack.services import opensearch as os_
     from ministack.services.cloudformation import provisioners

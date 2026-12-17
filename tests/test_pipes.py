@@ -1020,6 +1020,16 @@ REFUSED_EVENT_BUS_PARAMETERS = {
         r'"not-an-arn"]')),
     "eleven-resources": ({"Resources": [f"arn:aws:s3:::r{i}" for i in range(11)]}, (
         "[array is too long: must have at most 10 elements but instance has 11 elements]")),
+    "empty-endpoint-id": ({"EndpointId": ""}, (
+        r'[string "" is too short (length: 0, required minimum: 1), ECMA 262 regex '
+        r'"^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$" does not match input string ""]')),
+    "endpoint-id-bad-char": ({"EndpointId": "ab_c.def"}, (
+        r'[ECMA 262 regex "^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$" does not match input string "ab_c.def"]')),
+    "long-endpoint-id": ({"EndpointId": "a" * 25 + "." + "b" * 25}, (
+        f'[string "{"a" * 25}.{"b" * 25}" is too long (length: 51, maximum allowed: 50)]')),
+    "endpoint-id-before-detail-type": ({"EndpointId": "nodot", "DetailType": LONG_DETAIL_TYPE}, (
+        r'[ECMA 262 regex "^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$" does not match input string "nodot", '
+        f'string "{LONG_DETAIL_TYPE}" is too long (length: 129, maximum allowed: 128)]')),
 }
 
 

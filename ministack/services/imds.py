@@ -20,6 +20,7 @@ real AWS hop-limit-1, IMDSv2-only instances.
 import json
 import os
 import secrets
+import threading
 import time
 
 from ministack.core.responses import get_account_id, get_region, new_uuid
@@ -89,6 +90,40 @@ def unregister_task_credentials(cred_id: str) -> None:
     record = _task_credentials.pop(cred_id, None)
     for key in (record or {}).get("keys", []):
         sts_svc._sessions.pop(key, None)
+
+
+_plain_server = None
+_plain_lock = threading.Lock()
+
+
+def plain_credentials_port(bind_host: str) -> int:
+    """A plain-HTTP listener serving only /v2/credentials/<id>, which SDKs fetch over http while a USE_SSL
+    gateway speaks only https; started once, returns its port."""
+    global _plain_server
+    with _plain_lock:
+        if _plain_server is None:
+            from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+            class _Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    path = self.path.split("?", 1)[0].rstrip("/")
+                    record = _task_credentials.get(path[len("/v2/credentials/"):]) \
+                        if path.startswith("/v2/credentials/") else None
+                    status, headers, body = _json_resp(_ecs_task_credentials_doc(record)) if record else _not_found()
+                    self.send_response(status)
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            _plain_server = ThreadingHTTPServer((bind_host, 0), _Handler)
+            _plain_server.daemon_threads = True
+            threading.Thread(target=_plain_server.serve_forever, daemon=True, name="ecs-task-credentials").start()
+        return _plain_server.server_address[1]
 
 
 def _text(body: str, status: int = 200):

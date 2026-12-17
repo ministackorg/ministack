@@ -2677,23 +2677,23 @@ def test_appsync_js_worker_timeout_kills_and_recovers():
     """An infinite loop in a resolver must not wedge evaluation for the whole
     service: the evaluation is bounded, the stuck process is killed, and the
     next evaluation runs on a fresh worker."""
-    from ministack.core import appsync_js
+    from ministack.services import appsync as appsync_svc
 
-    if not appsync_js.available():
+    if not appsync_svc.available():
         pytest.skip("node is not available")
 
     code = "export function request(ctx) { return { payload: ctx.args.x } }"
     try:
-        with pytest.raises(appsync_js.AppSyncJsTimeout):
-            appsync_js.evaluate(
+        with pytest.raises(appsync_svc.AppSyncJsTimeout):
+            appsync_svc.evaluate(
                 "export function request(ctx) { while (true) {} }",
                 "request", {"args": {}, "stash": {}}, timeout=2)
 
-        status, value, _appended, _stash, _skip = appsync_js.evaluate(
+        status, value, _appended, _stash, _skip = appsync_svc.evaluate(
             code, "request", {"args": {"x": 7}, "stash": {}})
         assert status == "ok" and value == {"payload": 7}
     finally:
-        appsync_js.reset()
+        appsync_svc.reset_js_workers()
 
 
 def test_appsync_js_resolver_honors_dynamodb_data_source_region(appsync, ddb):

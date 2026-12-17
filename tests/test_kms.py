@@ -3096,3 +3096,50 @@ def test_kms_aws_s3_alias_is_listed_before_its_key_and_describe_key_creates_it()
     listed = [a for a in kms.list_aliases()["Aliases"] if a["AliasName"] == "alias/aws/s3"]
     assert [a["TargetKeyId"] for a in listed] == [meta["KeyId"]]
     assert kms.describe_key(KeyId="alias/aws/s3")["KeyMetadata"]["KeyId"] == meta["KeyId"]
+
+
+@pytest.mark.parametrize("spec,signature_len", [("ML_DSA_44", 2420), ("ML_DSA_65", 3309), ("ML_DSA_87", 4627)])
+def test_kms_ml_dsa_sign_verify(kms_client, spec, signature_len):
+    try:
+        key = kms_client.create_key(KeySpec=spec, KeyUsage="SIGN_VERIFY")["KeyMetadata"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "UnsupportedOperationException":
+            pytest.skip("the server's cryptography has no ML-DSA (needs 48 or later)")
+        raise
+    assert key["SigningAlgorithms"] == ["ML_DSA_SHAKE_256"]
+    key_id = key["KeyId"]
+    assert kms_client.get_public_key(KeyId=key_id)["KeySpec"] == spec
+
+    for message_type, message in (("RAW", b"hello"), ("EXTERNAL_MU", b"\x01" * 64)):
+        signature = kms_client.sign(KeyId=key_id, Message=message, MessageType=message_type,
+                                    SigningAlgorithm="ML_DSA_SHAKE_256")["Signature"]
+        assert len(signature) == signature_len
+        assert kms_client.verify(KeyId=key_id, Message=message, MessageType=message_type, Signature=signature,
+                                 SigningAlgorithm="ML_DSA_SHAKE_256")["SignatureValid"] is True
+    with pytest.raises(ClientError) as exc:
+        kms_client.verify(KeyId=key_id, Message=b"other", Signature=signature, SigningAlgorithm="ML_DSA_SHAKE_256")
+    assert exc.value.response["Error"]["Code"] == "KMSInvalidSignatureException"
+    with pytest.raises(ClientError) as exc:
+        kms_client.sign(KeyId=key_id, Message=b"x", SigningAlgorithm="ECDSA_SHA_256")
+    assert exc.value.response["Error"]["Code"] == "InvalidKeyUsageException"
+    assert "EncryptionAlgorithms" not in key
+    assert "EncryptionAlgorithms" not in kms_client.get_public_key(KeyId=key_id)
+
+    # Captured on AWS (eu-north-1).
+    for kw, message in (
+        ({"MessageType": "DIGEST", "Message": b"\x01" * 64}, f"Message type DIGEST is incompatible with key spec {spec}."),
+        ({"MessageType": "EXTERNAL_MU", "Message": b"\x01" * 32},
+         "External Mu is invalid length for algorithm ML_DSA_SHAKE_256."),
+    ):
+        with pytest.raises(ClientError) as exc:
+            kms_client.sign(KeyId=key_id, SigningAlgorithm="ML_DSA_SHAKE_256", **kw)
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == message
+    for kw, message in (
+        ({}, "You must specify a KeyUsage value for all KMS keys except for symmetric encryption keys."),
+        ({"KeyUsage": "ENCRYPT_DECRYPT"}, f"KeyUsage ENCRYPT_DECRYPT is not compatible with KeySpec {spec}"),
+        ({"KeyUsage": "SIGN_VERIFY", "Origin": "EXTERNAL"}, f"KeySpec {spec} is not supported for Origin EXTERNAL"),
+    ):
+        with pytest.raises(ClientError) as exc:
+            kms_client.create_key(KeySpec=spec, **kw)
+        assert exc.value.response["Error"]["Message"] == message

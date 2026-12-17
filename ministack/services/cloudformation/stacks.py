@@ -84,8 +84,7 @@ def _runs_on_worker_thread(resource_type: str) -> bool:
     signals on its handle, and a nested stack or a StackSet's instance
     deploys inline and may contain either. ElastiCache clusters and replication groups start and stop their
     containers through the Docker daemon, the calls elasticache.py itself
-    keeps off the event loop. An OpenSearch domain starts its engine container
-    the same way and waits for a deferred start to finish. An IoT certificate
+    keeps off the event loop, and an OpenSearch domain waits for its engine. An IoT certificate
     is registered through the async IoT handler, which a worker thread can
     wait for."""
     return (resource_type.startswith("Custom::")
