@@ -4551,6 +4551,8 @@ _AWS_SDK_SERVICE_MAP = {
     "ecs": {"target_prefix": "AmazonEC2ContainerServiceV20141113", "protocol": "json"},
     "ecr": {"target_prefix": "AmazonEC2ContainerRegistry_V20150921", "protocol": "json"},
     "kms": {"target_prefix": "TrentService", "protocol": "json"},
+    "applicationautoscaling": {"target_prefix": "AnyScaleFrontendService", "protocol": "json",
+                               "service_key": "application-autoscaling"},
     # Query-protocol services
     "sqs": {"protocol": "query"},
     "sns": {"protocol": "query"},
@@ -4587,6 +4589,7 @@ _AWS_SDK_ERROR_PREFIX = {
     "ecs": "Ecs",
     "ecr": "Ecr",
     "kms": "Kms",
+    "applicationautoscaling": "ApplicationAutoScaling",
     "sqs": "Sqs",
     "sns": "Sns",
     "rds": "Rds",

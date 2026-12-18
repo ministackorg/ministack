@@ -807,6 +807,8 @@ def _describe_response(pipe):
     for key in _OPTIONAL_PIPE_FIELDS:
         if pipe.get(key):
             out[key] = pipe[key]
+    # A pipe with no target parameters describes them as {} (measured on AWS).
+    out.setdefault("TargetParameters", {})
     return out
 
 
