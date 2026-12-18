@@ -4648,7 +4648,19 @@ def _kinesis_stream_create(logical_id, props, stack_name):
         "CreationTimestamp": int(time.time()),
         "EncryptionType": "NONE",
     }
+    _kinesis_stream_apply_encryption(name, props)
     return name, {"Arn": arn, "StreamId": stream_id}
+
+
+def _kinesis_stream_apply_encryption(name, props):
+    """StreamEncryption is applied in place, the KeyId kept as written (key ARN, key id or alias);
+    a stream without it has encryption stopped."""
+    encryption = props.get("StreamEncryption")
+    if encryption:
+        _kinesis._start_stream_encryption({"StreamName": name, "EncryptionType": encryption.get("EncryptionType"),
+                                           "KeyId": encryption.get("KeyId")})
+    else:
+        _kinesis._stop_stream_encryption({"StreamName": name})
 
 
 def _kinesis_stream_delete(physical_id, props):
@@ -15417,6 +15429,7 @@ def _kinesis_stream_update(physical_id, old_props, new_props, stack_name):
     if isinstance(smd, dict) and smd.get("StreamMode"):
         stream["StreamModeDetails"] = {"StreamMode": smd["StreamMode"]}
     _reconcile_tag_map(stream.setdefault("tags", {}), old_props, new_props)
+    _kinesis_stream_apply_encryption(physical_id, new_props)
     # ShardCount changes keep the existing shards — records live in them.
     return physical_id, {"Arn": stream["StreamARN"]}
 
