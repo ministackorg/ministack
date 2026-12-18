@@ -1131,10 +1131,9 @@ async def _run_duckdb(query, database, catalog=None):
     import duckdb
 
     rewritten, s3_table_buckets, workdirs = await _rewrite_data_paths(query, database, catalog)
-    # The query reaches only the caller's S3 data and this query's own copies (#3020).
+    # Only the caller's S3 data and this query's copies are reachable.
     allowed = [os.path.join(ATHENA_DATA_DIR, get_account_id(), "")]
     if s3_table_buckets:
-        # Iceberg reads go through MiniStack's own catalog and S3, as the caller's account.
         allowed.append(f"http://localhost:{os.environ.get('GATEWAY_PORT', '4566')}/")
         allowed += [f"s3://{arn.rsplit('/', 1)[-1]}/" for arn in s3_table_buckets.values()]
 

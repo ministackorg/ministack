@@ -2967,9 +2967,7 @@ const _stderrWrite = process.stderr.write.bind(process.stderr);
 const _stdoutWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = (chunk, enc, cb) => _stderrWrite(chunk, enc, cb);
 
-// Everything resolver code can reach is created inside its vm context: this
-// function's source is evaluated there, never called here. Only `host` crosses
-// over, kept in this closure, and it trades strings alone (#3019).
+// Evaluated inside the resolver's context, never called here.
 function realmLib(host) {
   "use strict";
   // Signals a resolver raised through util.error / util.appendError, and the
@@ -3328,7 +3326,6 @@ function realmLib(host) {
     } else {
       try {
         const value = handler(ctx) ?? null;
-        // ctx.stash mutations have to travel back or a pipeline loses them.
         out = { status: "ok", value, appended, stash: ctx.stash ?? {},
                 extensions: state.extensions };
       } catch (e) {
@@ -3350,8 +3347,7 @@ function realmLib(host) {
   };
 }
 
-// Host side of the bridge: strings in, strings out, never a throw, so no host
-// object or host Error ever reaches the context.
+// Strings only, never a throw: no host object may reach the context.
 const _guard = (f) => (...a) => { try { return String(f(...a)); } catch (_e) { return ""; } };
 const hostBridge = Object.freeze({
   uuid: _guard(() => crypto.randomUUID()),
@@ -3419,10 +3415,7 @@ ${stripped}
 ;__exports.request = typeof request === "function" ? request : null;
 ;__exports.response = typeof response === "function" ? response : null;`;
 
-  // A fresh context per resolver: its builtins are the context's own, and the
-  // globals come from realmLib evaluated there. Only the `call` closure leaves.
-  // eval/Function are off in the context. import() can't be refused from
-  // inside it (Node rejects with a host Error), so it is refused here.
+  // import() rejects with a host Error, so it is refused before running.
   if (/(?<![.\w$])import\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\n]*\n\s*)*\(/.test(stripped)) {
     throw new Error("import() is not supported");
   }
