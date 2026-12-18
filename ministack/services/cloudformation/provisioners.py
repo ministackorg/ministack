@@ -6630,35 +6630,40 @@ def _lambda_event_invoke_config_delete(physical_id, props):
         )
 
 
-# --- EventBridge Pipes (minimal: DynamoDB Streams -> SNS) ---
+# --- EventBridge Pipes ---
+
+_PIPES_OPTIONAL_PROPERTIES = (
+    "SourceParameters", "TargetParameters", "Enrichment", "EnrichmentParameters",
+    "LogConfiguration", "KmsKeyIdentifier",
+)
+
 
 def _pipes_pipe_fields(props):
     """The UpdatePipe body for the template's in-place properties."""
-    return {
+    fields = {
         "Description": props.get("Description", ""),
         "RoleArn": props.get("RoleArn", ""),
         "Target": props.get("Target", ""),
         "DesiredState": props.get("DesiredState", "RUNNING"),
     }
+    fields.update((key, copy.deepcopy(props[key])) for key in _PIPES_OPTIONAL_PROPERTIES if props.get(key))
+    return fields
+
+
+def _pipes_handler_error(status, body):
+    """The resource status reason AWS's AWS::Pipes::Pipe handler reports for a refused request (measured)."""
+    message = json.loads(body).get("message", "")
+    return ValueError(f'Resource handler returned message: "{_sdk_error(message, "Pipes", status)}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
 
 
 def _pipes_pipe_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
-    fields = _pipes_pipe_fields(props)
-    source_params = props.get("SourceParameters", {})
-    ddb_params = source_params.get("DynamoDBStreamParameters", {}) if isinstance(source_params, dict) else {}
-    starting_position = ddb_params.get("StartingPosition", "LATEST")
-
-    pipe = _pipes.register_pipe(
-        name=name,
-        source=props.get("Source", ""),
-        target=fields["Target"],
-        role_arn=fields["RoleArn"],
-        desired_state=fields["DesiredState"],
-        starting_position=starting_position,
-        tags=_tag_map(props.get("Tags")),
-        description=fields["Description"],
-    )
+    body = {**_pipes_pipe_fields(props), "Source": props.get("Source", ""), "Tags": _tag_map(props.get("Tags"))}
+    status, _headers, response = _pipes._create_pipe(name, body)
+    if status >= 400:
+        raise _pipes_handler_error(status, response)
+    pipe = _pipes._pipes[name]
     return name, {"Arn": pipe["Arn"], "Name": name}
 
 
@@ -6678,10 +6683,17 @@ def _pipes_pipe_update(physical_id, old_props, new_props, stack_name, logical_id
         _delete_predecessor(_pipes_pipe_delete, physical_id, old_props)
         return created
     fields = _pipes_pipe_fields(new_props)
+    # A filter or template taken out of the template comes off the pipe (measured on AWS).
+    if (old_props.get("SourceParameters") or {}).get("FilterCriteria"):
+        source_params = fields.setdefault("SourceParameters", {})
+        source_params.setdefault("FilterCriteria", {"Filters": []})
+    if (old_props.get("TargetParameters") or {}).get("InputTemplate"):
+        target_params = fields.setdefault("TargetParameters", {})
+        target_params.setdefault("InputTemplate", "")
     _pipes.check_same_region(fields["Target"])
     status, _headers, body = _pipes._update_pipe(physical_id, fields)
     if status >= 400:
-        raise ValueError(f"AWS::Pipes::Pipe update failed: {body!r}")
+        raise _pipes_handler_error(status, body)
     pipe = _pipes._pipes[physical_id]
     _reconcile_tag_map(pipe.setdefault("Tags", {}), old_props, new_props)
     return physical_id, {"Arn": pipe["Arn"], "Name": physical_id}

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 from urllib.parse import quote
 
@@ -549,6 +550,167 @@ def test_pipes_event_bus_target_stops_at_the_first_event_put_events_fails(put_ev
 
     assert "PutEvents" in caplog.text and "PipeName" in caplog.text
     assert _pipes._positions[PIPE_ARN] == 1, "the failed record and the ones after it are retried"
+
+
+def _change(event_name, **new_image):
+    return {**_stream_record(**new_image), "eventName": event_name}
+
+
+def _filters(*patterns):
+    return {"Filters": [{"Pattern": json.dumps(p)} for p in patterns]}
+
+
+def _filtered_pipe(records, *patterns, **pipe_fields):
+    source_params = pipe_fields.pop("SourceParameters", {})
+    _event_bus_pipe(records, SourceParameters={**source_params, "FilterCriteria": _filters(*patterns)},
+                    **pipe_fields)
+
+
+def _sent_event_names(put_events_calls):
+    return [json.loads(e["Detail"])["eventName"] for c in put_events_calls for e in c["Entries"]]
+
+
+def test_pipes_filter_drops_the_records_no_filter_matches(put_events_calls):
+    _filtered_pipe([_change("INSERT"), _change("MODIFY"), _change("REMOVE")],
+                   {"eventName": [{"equals-ignore-case": "insert"}]})
+
+    _pipes._poll_once()
+
+    assert _sent_event_names(put_events_calls) == ["INSERT"]
+    assert _pipes._positions[PIPE_ARN] == 3
+
+
+def test_pipes_filter_reads_the_new_image(put_events_calls):
+    """A record the filter drops does not hold up the matching one behind it."""
+    _filtered_pipe([_change("INSERT", Queue={"S": "Cancel"}), _change("INSERT", Queue={"S": "Confirm"})],
+                   {"dynamodb": {"NewImage": {"Queue": {"S": ["Confirm"]}}}})
+
+    _pipes._poll_once()
+
+    details = [json.loads(e["Detail"]) for c in put_events_calls for e in c["Entries"]]
+    assert [d["dynamodb"]["NewImage"]["Queue"]["S"] for d in details] == ["Confirm"]
+    assert _pipes._positions[PIPE_ARN] == 2
+
+
+def test_pipes_filters_are_alternatives(put_events_calls):
+    _filtered_pipe([_change("INSERT"), _change("MODIFY"), _change("REMOVE")],
+                   {"eventName": ["INSERT"]}, {"eventName": ["REMOVE"]})
+
+    _pipes._poll_once()
+
+    assert [len(c["Entries"]) for c in put_events_calls] == [2]
+    assert _sent_event_names(put_events_calls) == ["INSERT", "REMOVE"]
+
+
+def test_pipes_filtered_out_records_do_not_count_toward_the_batch(put_events_calls):
+    records = [_change(name) for name in ("INSERT", "MODIFY", "INSERT", "MODIFY", "INSERT")]
+    _filtered_pipe(records, {"eventName": ["INSERT"]},
+                   SourceParameters={"DynamoDBStreamParameters": {"BatchSize": 2}})
+
+    _pipes._poll_once()
+    assert [len(c["Entries"]) for c in put_events_calls] == [2]
+    assert _pipes._positions[PIPE_ARN] == 3
+    _pipes._poll_once()
+
+    assert [len(c["Entries"]) for c in put_events_calls] == [2, 1]
+    assert _pipes._positions[PIPE_ARN] == 5
+
+
+def test_pipes_filtered_batch_retries_from_the_refused_record(put_events_calls):
+    records = [_change("MODIFY"), _change("INSERT", src={"S": "orders.1"}), _change("MODIFY"),
+               _change("INSERT"), _change("INSERT", src={"S": "orders.4"})]
+    _filtered_pipe(records, {"eventName": ["INSERT"]}, **_bus_parameters(Source="$.dynamodb.NewImage.src.S"))
+
+    _pipes._poll_once()
+
+    assert [[e["Source"] for e in c["Entries"]] for c in put_events_calls] == [["orders.1", "orders.4"]]
+    assert _pipes._positions[PIPE_ARN] == 3, "the refused INSERT is the next record read"
+
+
+PAYMENTS_TEMPLATE = (
+    "{\n\t\"message\": <$.dynamodb.NewImage.Message.M>,\n\t\"queue\": <$.dynamodb.NewImage.Queue.S>,\n"
+    "\t\"delaySeconds\": <$.dynamodb.NewImage.DelaySeconds.N>\n}"
+)
+OUTBOX_ITEM = {
+    "Message": {"M": {"id": {"S": "m-1"}, "amount": {"N": "12.5"}}},
+    "Queue": {"S": "Confirm"},
+    "DelaySeconds": {"N": "5"},
+    "Note": {"S": 'say "hi"\nthere'},
+    "List": {"L": [{"S": "first"}, {"S": "second"}]},
+}
+
+
+def _templated_detail(put_events_calls, template, item=None, **bus_params):
+    params = {"InputTemplate": template}
+    if bus_params:
+        params["EventBridgeEventBusParameters"] = bus_params
+    _event_bus_pipe([_change("INSERT", **(OUTBOX_ITEM if item is None else item))], TargetParameters=params)
+    _pipes._poll_once()
+    return json.loads(put_events_calls[0]["Entries"][0]["Detail"])
+
+
+def test_pipes_input_template_quotes_strings_and_inserts_json(put_events_calls):
+    assert _templated_detail(put_events_calls, PAYMENTS_TEMPLATE) == {
+        "message": {"id": {"S": "m-1"}, "amount": {"N": "12.5"}}, "queue": "Confirm", "delaySeconds": "5"}
+
+
+def test_pipes_input_template_path_that_matches_nothing_gives_an_empty_string(put_events_calls):
+    item = {k: v for k, v in OUTBOX_ITEM.items() if k != "DelaySeconds"}
+    assert _templated_detail(put_events_calls, PAYMENTS_TEMPLATE, item)["delaySeconds"] == ""
+
+
+def test_pipes_input_template_placeholders_inside_quotes(put_events_calls):
+    template = ('{"queue": "<$.dynamodb.NewImage.Queue.S>", "delay": "<$.dynamodb.NewImage.DelaySeconds.N>", '
+                '"missing": "<$.dynamodb.NewImage.Missing.S>", "mixed": "to <$.dynamodb.NewImage.Queue.S> now"}')
+    assert _templated_detail(put_events_calls, template) == {
+        "queue": "Confirm", "delay": "5", "missing": "", "mixed": "to Confirm now"}
+
+
+@pytest.mark.parametrize("template", [
+    '{"note": <$.dynamodb.NewImage.Note.S>}', '{"note": "<$.dynamodb.NewImage.Note.S>"}'])
+def test_pipes_input_template_escapes_strings_quoted_or_not(put_events_calls, template):
+    assert _templated_detail(put_events_calls, template) == {"note": 'say "hi"\nthere'}
+
+
+def test_pipes_input_template_inserts_numbers_maps_and_lists(put_events_calls):
+    template = ('{"size": <$.dynamodb.SizeBytes>, "first": <$.dynamodb.NewImage.List.L[0].S>, '
+                '"all": <$.dynamodb.NewImage.List.L[*].S>}')
+    assert _templated_detail(put_events_calls, template) == {"size": 94, "first": "first", "all": ["first", "second"]}
+
+
+def test_pipes_input_template_reserved_variables(put_events_calls):
+    template = ('{"name": <aws.pipes.pipe-name>, "arn": <aws.pipes.pipe-arn>, "source": <aws.pipes.source-arn>, '
+                '"target": <aws.pipes.target-arn>, "time": <aws.pipes.event.ingestion-time>, '
+                '"event": <aws.pipes.event>, "json": <aws.pipes.event.json>}')
+    detail = _templated_detail(put_events_calls, template)
+    record = _change("INSERT", **OUTBOX_ITEM)
+    record["dynamodb"]["ApproximateCreationDateTime"] = detail["event"]["dynamodb"]["ApproximateCreationDateTime"]
+    assert (detail["name"], detail["arn"], detail["source"], detail["target"]) == (
+        "PipeName", PIPE_ARN, _stream_arn("us-east-1"), BUS_ARN)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", detail["time"])
+    assert detail["event"] == detail["json"] == record
+
+
+def test_pipes_input_template_parameters_read_the_record(put_events_calls):
+    _templated_detail(put_events_calls, '{"queue": <$.dynamodb.NewImage.Queue.S>}',
+                      Source="$.dynamodb.NewImage.Queue.S")
+    assert put_events_calls[0]["Entries"][0]["Source"] == "Confirm"
+
+
+@pytest.mark.parametrize("template, rendered", [
+    ('{"record": <$>}', '{"record": <$>}'),
+    ("queue is <$.dynamodb.NewImage.Queue.S>", "queue is Confirm"),
+])
+def test_pipes_input_template_that_is_not_json_holds_the_batch(put_events_calls, caplog, template, rendered):
+    _event_bus_pipe([_change("INSERT", **OUTBOX_ITEM)], TargetParameters={"InputTemplate": template})
+
+    with caplog.at_level("WARNING"):
+        _pipes._poll_once()
+
+    assert _pipes.render_input_template(template, _pipes._pipes["PipeName"], _change("INSERT", **OUTBOX_ITEM)) == rendered
+    assert put_events_calls == []
+    assert "Detail is malformed." in caplog.text
+    assert _pipes._positions[PIPE_ARN] == 0
 
 
 def test_pipes_poller_processes_same_name_pipes_in_each_region(monkeypatch):
@@ -1104,6 +1266,78 @@ def test_update_pipe_refuses_an_event_bus_target_for_a_batch_size_over_ten(handl
     assert status == 400
     assert _body((status, _hdrs, b))["message"] == BATCH_SIZE_MESSAGE
     assert _pipes._pipes.get("p1")["Target"] == _topic_arn("us-east-1")
+
+
+LONG_PATTERN = json.dumps({"eventName": ["x" * 4078]})
+REFUSED_FILTER_CRITERIA = {
+    "unknown-operator": (_filters({"eventName": [{"bogus": "INSERT"}]}), (
+        '{"ValidationErrorFields":[{"Name":"Pattern","Message":'
+        '"Invalid Event Pattern. Reason: Unrecognized match type bogus."}]}')),
+    "empty-pattern": ({"Filters": [{"Pattern": ""}]}, (
+        '{"ValidationErrorFields":[{"Name":"Pattern","Message":"Invalid Event Pattern. Reason: ."}]}')),
+    "pattern-4097-characters": ({"Filters": [{"Pattern": LONG_PATTERN}]}, (
+        f'[string "{LONG_PATTERN}" is too long (length: 4097, maximum allowed: 4096)]')),
+    "six-filters": (_filters(*({"eventName": [f"E{i}"]} for i in range(6))), (
+        "[array is too long: must have at most 5 elements but instance has 6 elements]")),
+}
+
+
+@pytest.mark.parametrize("criteria, message", REFUSED_FILTER_CRITERIA.values(), ids=REFUSED_FILTER_CRITERIA.keys())
+def test_create_pipe_refuses_invalid_filter_criteria(handler_env, criteria, message):
+    status, hdrs, b = _create("p1", SourceParameters={"FilterCriteria": criteria})
+    assert (status, hdrs["x-amzn-errortype"]) == (400, "ValidationException")
+    assert _body((status, hdrs, b))["message"] == message
+    assert _pipes._pipes.get("p1") is None
+
+
+@pytest.mark.parametrize("criteria, message", REFUSED_FILTER_CRITERIA.values(), ids=REFUSED_FILTER_CRITERIA.keys())
+def test_update_pipe_refuses_invalid_filter_criteria(handler_env, criteria, message):
+    _create("p1")
+    status, _hdrs, b = _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN,
+                                                         "SourceParameters": {"FilterCriteria": criteria}})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == message
+    assert "SourceParameters" not in _pipes._pipes.get("p1")
+
+
+def test_create_pipe_refuses_a_filter_that_is_not_json(handler_env):
+    """AWS gives its JSON parser's own reason, which MiniStack does not reproduce."""
+    status, _hdrs, b = _create("p1", SourceParameters={"FilterCriteria": {"Filters": [{"Pattern": "{not json"}]}})
+    assert status == 400
+    [field] = json.loads(_body((status, _hdrs, b))["message"])["ValidationErrorFields"]
+    assert field["Name"] == "Pattern"
+    assert field["Message"].startswith("Invalid Event Pattern. Reason: ")
+
+
+def test_update_pipe_keeps_the_filter_until_it_is_emptied(handler_env):
+    _create("p1", SourceParameters={"DynamoDBStreamParameters": {
+        "StartingPosition": "TRIM_HORIZON", "BatchSize": 10, "MaximumRetryAttempts": 1}})
+    criteria = _filters({"eventName": ["INSERT"]})
+
+    _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "SourceParameters": {"FilterCriteria": criteria}})
+    _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "SourceParameters": {
+        "DynamoDBStreamParameters": {"BatchSize": 5}}})
+    assert _body(_req("GET", "/v1/pipes/p1"))["SourceParameters"] == {
+        "FilterCriteria": criteria, "DynamoDBStreamParameters": {"BatchSize": 5, "StartingPosition": "TRIM_HORIZON"}}
+
+    _req("PUT", "/v1/pipes/p1", body={"RoleArn": ROLE_ARN, "SourceParameters": {"FilterCriteria": {"Filters": []}}})
+    assert "FilterCriteria" not in _body(_req("GET", "/v1/pipes/p1"))["SourceParameters"]
+
+
+def test_create_pipe_keeps_no_empty_filter_or_template(handler_env):
+    _create("p1", Target=EVENT_BUS_ARN, SourceParameters={"FilterCriteria": {"Filters": []}},
+            TargetParameters={"InputTemplate": ""})
+    described = _body(_req("GET", "/v1/pipes/p1"))
+    assert "FilterCriteria" not in described["SourceParameters"]
+    assert "InputTemplate" not in described.get("TargetParameters", {})
+
+
+def test_create_pipe_refuses_an_input_template_over_8192_characters(handler_env):
+    template = '{"x": "' + "y" * 8184 + '"}'
+    status, _hdrs, b = _create("p1", Target=EVENT_BUS_ARN, TargetParameters={"InputTemplate": template})
+    assert status == 400
+    assert _body((status, _hdrs, b))["message"] == (
+        f'[string "{template}" is too long (length: 8193, maximum allowed: 8192)]')
 
 
 def test_list_tags_unknown_arn_not_found(handler_env):

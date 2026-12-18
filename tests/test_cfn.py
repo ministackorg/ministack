@@ -10557,6 +10557,127 @@ def test_cfn_update_pipe_cross_region_target_is_refused(cfn):
         _delete_cfn_test_stack(cfn, name)
 
 
+def _cfn_bus_pipe_template(name, batch_size=5, filter_pattern=None, template=None, source="orders.cfn"):
+    """A DynamoDB stream -> event bus pipe whose bus sends every event to an SQS queue; names are ``name``."""
+    source_params = {"DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": batch_size}}
+    if filter_pattern:
+        source_params["FilterCriteria"] = {"Filters": [{"Pattern": json.dumps(filter_pattern)}]}
+    target_params = {"EventBridgeEventBusParameters": {"Source": source, "DetailType": "OutboxEvent"}}
+    if template:
+        target_params["InputTemplate"] = template
+    return json.dumps({"Resources": {
+        "Table": {"Type": "AWS::DynamoDB::Table", "Properties": {
+            "TableName": name, "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "StreamSpecification": {"StreamViewType": "NEW_AND_OLD_IMAGES"}}},
+        "Bus": {"Type": "AWS::Events::EventBus", "Properties": {"Name": name}},
+        "Queue": {"Type": "AWS::SQS::Queue", "Properties": {"QueueName": name}},
+        "Rule": {"Type": "AWS::Events::Rule", "Properties": {
+            "EventBusName": {"Ref": "Bus"}, "EventPattern": {"source": [{"prefix": ""}]},
+            "Targets": [{"Id": "q", "Arn": {"Fn::GetAtt": ["Queue", "Arn"]}}]}},
+        "Pipe": {"Type": "AWS::Pipes::Pipe", "DependsOn": "Rule", "Properties": {
+            "Name": name,
+            "RoleArn": "arn:aws:iam::000000000000:role/test-pipe-role",
+            "Source": {"Fn::GetAtt": ["Table", "StreamArn"]},
+            "Target": {"Fn::GetAtt": ["Bus", "Arn"]},
+            "SourceParameters": source_params,
+            "TargetParameters": target_params}},
+    }})
+
+
+def _cfn_bus_events(sqs, queue_url, expected):
+    events, deadline = [], time.time() + 10
+    while len(events) < expected and time.time() < deadline:
+        for msg in sqs.receive_message(
+                QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", []):
+            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+            events.append(json.loads(msg["Body"]))
+    return events
+
+
+def test_cfn_pipe_keeps_its_source_and_target_parameters(cfn, ddb, sqs):
+    """FilterCriteria, BatchSize, InputTemplate and EventBridgeEventBusParameters apply to the pipe, change in
+    place, and come off when the template drops them."""
+    pipes = make_client("pipes")
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    insert_only = {"eventName": [{"equals-ignore-case": "insert"}]}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+        name, filter_pattern=insert_only, template='{"queue": <$.dynamodb.NewImage.Queue.S>}'))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        first = pipes.describe_pipe(Name=name)
+        assert first["SourceParameters"] == {
+            "FilterCriteria": {"Filters": [{"Pattern": json.dumps(insert_only)}]},
+            "DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": 5}}
+        assert first["TargetParameters"] == {
+            "InputTemplate": '{"queue": <$.dynamodb.NewImage.Queue.S>}',
+            "EventBridgeEventBusParameters": {"Source": "orders.cfn", "DetailType": "OutboxEvent"}}
+        queue_url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
+        for pk, queue in (("a", "Confirm"), ("a", "Confirm-modified"), ("b", "Cancel")):
+            ddb.put_item(TableName=name, Item={"pk": {"S": pk}, "Queue": {"S": queue}})
+        events = _cfn_bus_events(sqs, queue_url, 2)
+        assert sorted(e["detail"]["queue"] for e in events) == ["Cancel", "Confirm"]
+        assert {(e["source"], e["detail-type"]) for e in events} == {("orders.cfn", "OutboxEvent")}
+
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+            name, batch_size=7, filter_pattern={"eventName": ["MODIFY"]},
+            template='{"updated": <$.dynamodb.NewImage.Queue.S>}', source="orders.updated"))
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        pipe = pipes.describe_pipe(Name=name)
+        assert pipe["CreationTime"] == first["CreationTime"]
+        assert pipe["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 7
+        ddb.put_item(TableName=name, Item={"pk": {"S": "b"}, "Queue": {"S": "Cancel-modified"}})
+        [event] = _cfn_bus_events(sqs, queue_url, 1)
+        assert (event["source"], event["detail"]) == ("orders.updated", {"updated": "Cancel-modified"})
+
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+            name, batch_size=7, source="orders.updated"))
+        assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+        pipe = pipes.describe_pipe(Name=name)
+        assert pipe["SourceParameters"] == {
+            "DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": 7}}
+        assert pipe["TargetParameters"] == {
+            "EventBridgeEventBusParameters": {"Source": "orders.updated", "DetailType": "OutboxEvent"}}
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+_PIPE_BATCH_SIZE_REASON = re.compile(
+    r'Resource handler returned message: "\{"ValidationErrorFields":\[\{"Name":"BatchSize","Message":'
+    r'"The configured batch size 11 is greater than the max supported batch size 10 for target events\."\}\]\} '
+    r'\(Service: Pipes, Status Code: 400, Request ID: [0-9a-f-]+\) \(SDK Attempt Count: 1\)" '
+    r'\(RequestToken: [0-9a-f-]+, HandlerErrorCode: InvalidRequest\)')
+
+
+def test_cfn_pipe_create_refuses_what_create_pipe_refuses(cfn):
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=11))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        assert _PIPE_BATCH_SIZE_REASON.search(_stack_event_reasons(cfn, name))
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+def test_cfn_pipe_update_refuses_what_update_pipe_refuses(cfn):
+    pipes = make_client("pipes")
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=7))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=11))
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        assert _PIPE_BATCH_SIZE_REASON.search(_stack_event_reasons(cfn, name))
+        assert pipes.describe_pipe(Name=name)["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 7
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
 def test_cfn_sns_topic_subscription_filter_policy_scope(cfn, sns, sqs):
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-sns-filter-{uid}"
