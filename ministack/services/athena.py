@@ -1131,6 +1131,11 @@ async def _run_duckdb(query, database, catalog=None):
     import duckdb
 
     rewritten, s3_table_buckets, workdirs = await _rewrite_data_paths(query, database, catalog)
+    # Only the caller's S3 data and this query's copies are reachable.
+    allowed = [os.path.join(ATHENA_DATA_DIR, get_account_id(), "")]
+    if s3_table_buckets:
+        allowed.append(f"http://localhost:{os.environ.get('GATEWAY_PORT', '4566')}/")
+        allowed += [f"s3://{arn.rsplit('/', 1)[-1]}/" for arn in s3_table_buckets.values()]
 
     def _execute_blocking():
         conn = duckdb.connect(":memory:")
@@ -1148,6 +1153,11 @@ async def _run_duckdb(query, database, catalog=None):
                 conn.execute("SET TimeZone = 'UTC'")
             except duckdb.Error:
                 pass
+            dirs = allowed + [os.path.join(w, "") for w in workdirs]
+            conn.execute("SET allowed_directories = [" + ", ".join(
+                "'" + d.replace("'", "''") + "'" for d in dirs) + "]")
+            conn.execute("SET enable_external_access = false")
+            conn.execute("SET lock_configuration = true")
             result = conn.execute(rewritten)
             description = result.description or []
             columns = [desc[0] for desc in description]

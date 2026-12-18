@@ -887,7 +887,6 @@ class TestDenylist:
             "CREATE TABLE p (a int, EXCLUDE (a WITH =))",
             "CREATE RULE r AS ON DELETE TO t DO INSTEAD NOTHING",
             "CREATE AGGREGATE a (int) (sfunc = f, stype = int)",
-            "CREATE DOMAIN d AS int",
             "CREATE CAST (int AS text) WITH FUNCTION f(int)",
             "CREATE COLLATION c (locale = 'en_US')",
             "CREATE OPERATOR + (leftarg = int, rightarg = int, function = f)",
@@ -1743,6 +1742,45 @@ class TestIndexAsync:
         assert "unsupported mode" in err.message
 
 
+class TestDomains:
+    """CREATE / ALTER DOMAIN as real DSQL answered them (eu-north-1, 2026-12-18)."""
+
+    @pytest.mark.parametrize("sql", [
+        "CREATE DOMAIN d_int AS int",
+        "CREATE DOMAIN d_pos AS int CHECK (VALUE > 0)",
+        "CREATE DOMAIN d_nn AS text NOT NULL DEFAULT 'x'",
+        "CREATE DOMAIN d_named AS int CONSTRAINT small CHECK (VALUE < 100)",
+        "ALTER DOMAIN d_named DROP CONSTRAINT small",
+        "ALTER DOMAIN d_int SET DEFAULT 1",
+        "DROP DOMAIN d_int",
+    ])
+    def test_accepted(self, sql):
+        assert dsql_mod.validate(sql) is None
+
+    @pytest.mark.parametrize("sql,message", [
+        ('CREATE DOMAIN d_c AS text COLLATE "C"', "COLLATE clause not supported for CREATE DOMAIN"),
+        ("CREATE DOMAIN d_arr AS int[]", "datatype integer[] not supported"),
+        ("ALTER DOMAIN d_int ADD CONSTRAINT nonneg CHECK (VALUE >= 0)",
+         "ADD CONSTRAINT clause not supported for ALTER DOMAIN"),
+        ("ALTER DOMAIN d_pos ADD CONSTRAINT lt CHECK (VALUE < 1000) NOT VALID",
+         "ADD CONSTRAINT clause not supported for ALTER DOMAIN"),
+        ("ALTER DOMAIN d_int SET NOT NULL", "SET NOT NULL clause not supported for ALTER DOMAIN"),
+    ])
+    def test_refused(self, sql, message):
+        err = dsql_mod.validate(sql)
+        assert (err.sqlstate, err.message) == ("0A000", message)
+
+    def test_domain_types_need_the_backend_to_know_them(self):
+        err = dsql_mod.validate("CREATE TABLE t (id int PRIMARY KEY, p d_pos)")
+        assert err.unknown_type == "d_pos"
+        token = dsql_mod._known_domains.set(frozenset({"d_pos"}))
+        try:
+            assert dsql_mod.validate("CREATE TABLE t (id int PRIMARY KEY, p d_pos)") is None
+            assert dsql_mod.validate("CREATE DOMAIN d_sub AS d_pos") is None
+        finally:
+            dsql_mod._known_domains.reset(token)
+
+
 class TestTxnDiscipline:
     def test_second_ddl_in_txn_rejected(self):
         txn = dsql_mod.TxnState()
@@ -1750,8 +1788,7 @@ class TestTxnDiscipline:
         txn.apply("CREATE TABLE a (x int)")
         err = dsql_mod.validate("CREATE TABLE b (x int)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "only one DDL" in err.message
+        assert (err.sqlstate, err.message) == ("0A000", "multiple ddl statements not supported in a transaction")
 
     def test_ddl_after_dml_rejected(self):
         txn = dsql_mod.TxnState()
@@ -1759,8 +1796,8 @@ class TestTxnDiscipline:
         txn.apply("INSERT INTO t VALUES (1)")
         err = dsql_mod.validate("CREATE TABLE b (x int)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "cannot be mixed" in err.message
+        assert (err.sqlstate, err.message, err.detail) == (
+            "0A000", "ddl and dml are not supported in the same transaction", "ddl count: 1, dml count: 1")
 
     def test_dml_after_ddl_rejected(self):
         txn = dsql_mod.TxnState()
@@ -2484,7 +2521,7 @@ class TestExtendedProtocol:
             assert c.simple("CREATE TABLE xp_txn_a (id int)").ok
             # Second DDL in the same transaction: DSQL allows only one.
             result = c.simple("CREATE TABLE xp_txn_b (id int)")
-            assert result.sqlstate == "25006"
+            assert result.sqlstate == "0A000"
             c.simple("ROLLBACK")
 
     def test_commit_over_parse_does_not_strand_txn_state(self, dsql_proxy):
@@ -3861,6 +3898,28 @@ class TestLiveProxy:
         finally:
             conn.close()
 
+    def test_domains_through_the_proxy(self, dsql_proxy):
+        psycopg2 = pytest.importorskip("psycopg2")
+        conn = _pg_connect(dsql_proxy)
+        try:
+            cur = conn.cursor()
+            cur.execute("CREATE DOMAIN dom_pos AS int CHECK (VALUE > 0)")
+            cur.execute("CREATE DOMAIN dom_sub AS dom_pos")
+            cur.execute("CREATE TABLE dom_live (id int PRIMARY KEY, p dom_pos, s dom_sub)")
+            cur.execute("INSERT INTO dom_live VALUES (1, 5, 6)")
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("INSERT INTO dom_live VALUES (2, -1, 1)")
+            assert exc.value.pgcode == "23514"
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("CREATE DOMAIN dom_arr AS int[]")
+            assert exc.value.pgcode == "0A000"
+            assert "datatype integer[] not supported" in str(exc.value)
+        finally:
+            for sql in ("DROP TABLE IF EXISTS dom_live", "DROP DOMAIN IF EXISTS dom_sub",
+                        "DROP DOMAIN IF EXISTS dom_pos"):
+                conn.cursor().execute(sql)
+            conn.close()
+
     def test_two_ddl_in_txn_rejected(self, dsql_proxy):
         psycopg2 = pytest.importorskip("psycopg2")
         conn = _pg_connect(dsql_proxy, autocommit=False)
@@ -3869,8 +3928,8 @@ class TestLiveProxy:
             cur.execute("CREATE TABLE dd1_live (a int)")
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute("CREATE TABLE dd2_live (a int)")
-            assert exc.value.pgcode == "25006"
-            assert "only one DDL" in str(exc.value)
+            assert exc.value.pgcode == "0A000"
+            assert "multiple ddl statements not supported in a transaction" in str(exc.value)
             conn.rollback()
         finally:
             conn.close()
@@ -3900,7 +3959,7 @@ class TestLiveProxy:
                 cur.execute(
                     "CREATE TABLE ba1_live (a int); CREATE TABLE ba2_live (a int)"
                 )
-            assert exc.value.pgcode == "25006"
+            assert exc.value.pgcode == "0A000"
             # Nothing in the batch was forwarded.
             cur.execute(
                 "SELECT tablename FROM pg_tables WHERE tablename LIKE 'ba%_live'"

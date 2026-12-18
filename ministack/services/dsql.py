@@ -17,6 +17,7 @@ the cluster goes ACTIVE metadata-only — nothing listens on its port.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import hashlib
 import json
@@ -428,11 +429,13 @@ def _sql_tokens(sql):
 class DsqlError:
     """Validator rejection: rendered as a PG ErrorResponse."""
 
-    def __init__(self, sqlstate, message, detail=None, hint=None):
+    def __init__(self, sqlstate, message, detail=None, hint=None, unknown_type=None):
         self.sqlstate = sqlstate
         self.message = message
         self.detail = detail
         self.hint = hint
+        # A type name the validator didn't know; it may be a domain the backend has.
+        self.unknown_type = unknown_type
 
     def __repr__(self):
         return f"DsqlError({self.sqlstate!r}, {self.message!r})"
@@ -467,6 +470,7 @@ class TxnState:
         self.in_txn = False
         self.ddl_seen = False
         self.dml_seen = False
+        self.dml_count = 0
         self.started_at = None  # monotonic ts at BEGIN (duration limit)
         self.rows_est = 0  # static row estimate (VALUES tuples) in this txn
         self.bytes_est = 0  # cumulative DML payload bytes in this txn
@@ -478,6 +482,7 @@ class TxnState:
         other.in_txn = self.in_txn
         other.ddl_seen = self.ddl_seen
         other.dml_seen = self.dml_seen
+        other.dml_count = self.dml_count
         other.started_at = self.started_at
         other.rows_est = self.rows_est
         other.bytes_est = self.bytes_est
@@ -488,6 +493,7 @@ class TxnState:
     def begin(self):
         self.in_txn = True
         self.ddl_seen = self.dml_seen = False
+        self.dml_count = 0
         self.started_at = time.monotonic()
         self.rows_est = self.bytes_est = 0
         self.aborted = self.synthetic_abort = False
@@ -495,6 +501,7 @@ class TxnState:
     def reset(self):
         self.in_txn = False
         self.ddl_seen = self.dml_seen = False
+        self.dml_count = 0
         self.started_at = None
         self.rows_est = self.bytes_est = 0
         self.aborted = self.synthetic_abort = False
@@ -521,6 +528,7 @@ class TxnState:
             self.ddl_seen = True
         elif cls == "dml":
             self.dml_seen = True
+            self.dml_count += 1
             if self.in_txn:
                 self.rows_est += _values_tuple_count(sql)
                 self.bytes_est += len(sql.encode("utf-8", "replace"))
@@ -685,7 +693,6 @@ _DENYLIST = (
     (r"LOCK\b", "LOCK TABLE"),
     (r"CREATE\s+RULE\b", "CREATE RULE"),
     (r"CREATE\s+(OR\s+REPLACE\s+)?AGGREGATE\b", "CREATE AGGREGATE"),
-    (r"CREATE\s+DOMAIN\b", "CREATE DOMAIN"),
     (r"CREATE\s+CAST\b", "CREATE CAST"),
     (r"CREATE\s+COLLATION\b", "CREATE COLLATION"),
     (r"CREATE\s+(OR\s+REPLACE\s+)?OPERATOR\b", "CREATE OPERATOR"),
@@ -827,7 +834,52 @@ def _check_type(raw_type):
         return None
     normalized, display = result
     if normalized is None:
-        return DsqlError("0A000", f'type "{display}" is not supported')
+        if display.endswith("[]"):
+            return DsqlError("0A000", f'type "{display}" is not supported')
+        if _domain_key(display) in _known_domains.get():
+            return None
+        return DsqlError("0A000", f'type "{display}" is not supported', unknown_type=_domain_key(display))
+    return None
+
+
+# Domains the backend reported for the statement being validated (see _plan_statement).
+_known_domains = contextvars.ContextVar("dsql_known_domains", default=frozenset())
+
+
+def _domain_key(display):
+    return display.rsplit(".", 1)[-1].strip('"').lower()
+
+
+_CREATE_DOMAIN_RE = re.compile(r"\s*CREATE\s+DOMAIN\s+[\w\".]+\s+(?:AS\s+)?(.*)$", re.I | re.S)
+_DOMAIN_CLAUSE_RE = re.compile(r"\b(COLLATE|DEFAULT|CONSTRAINT|NOT|NULL|CHECK)\b", re.I)
+_ALTER_DOMAIN_RE = re.compile(r"\s*ALTER\s+DOMAIN\s+[\w\".]+\s+(.*)$", re.I | re.S)
+
+
+def _check_domain(sql):
+    """CREATE / ALTER DOMAIN as real DSQL answered them (eu-north-1, 2026-12-18)."""
+    m = _CREATE_DOMAIN_RE.match(sql)
+    if m:
+        body = m.group(1)
+        clause = _DOMAIN_CLAUSE_RE.search(body)
+        raw_type = (body[:clause.start()] if clause else body).strip().rstrip(";").strip()
+        result = _normalize_type(raw_type)
+        if result:
+            normalized, display = result
+            if display.endswith("[]"):
+                base = _normalize_type(display[:-2])
+                return DsqlError("0A000", f"datatype {(base and base[0]) or display[:-2]}[] not supported")
+            if normalized is None and _domain_key(display) not in _known_domains.get():
+                return DsqlError("0A000", f"datatype {display} not supported", unknown_type=_domain_key(display))
+        if re.search(r"\bCOLLATE\b", body, re.I):
+            return DsqlError("0A000", "COLLATE clause not supported for CREATE DOMAIN")
+        return None
+    m = _ALTER_DOMAIN_RE.match(sql)
+    if m:
+        action = m.group(1)
+        if re.match(r"ADD\b", action, re.I):
+            return DsqlError("0A000", "ADD CONSTRAINT clause not supported for ALTER DOMAIN")
+        if re.match(r"SET\s+NOT\s+NULL\b", action, re.I):
+            return DsqlError("0A000", "SET NOT NULL clause not supported for ALTER DOMAIN")
     return None
 
 
@@ -1463,13 +1515,10 @@ def validate(sql, txn_state=None):
         cls = classify_statement(s)
         if cls == "ddl":
             if txn_state.ddl_seen:
-                return DsqlError(
-                    "25006", "only one DDL statement can be run in a transaction"
-                )
+                return DsqlError("0A000", "multiple ddl statements not supported in a transaction")
             if txn_state.dml_seen:
-                return DsqlError(
-                    "25006", "DDL and DML statements cannot be mixed in a transaction"
-                )
+                return DsqlError("0A000", "ddl and dml are not supported in the same transaction",
+                                 detail=f"ddl count: 1, dml count: {txn_state.dml_count}")
         elif cls == "dml" and txn_state.ddl_seen:
             return DsqlError(
                 "25006", "DDL and DML statements cannot be mixed in a transaction"
@@ -1500,6 +1549,9 @@ def validate(sql, txn_state=None):
             )
 
     err = _check_denylist(s)
+    if err:
+        return err
+    err = _check_domain(s)
     if err:
         return err
     err = _check_alter_table(s)
@@ -2274,6 +2326,19 @@ async def _plan_statement(conn, s, b_writer, allow_probe=True):
         return "iam", trust
 
     result = validate(s, conn.txn)
+    domains = set()
+    while (isinstance(result, DsqlError) and result.unknown_type and allow_probe
+           and result.unknown_type not in domains and re.fullmatch(r"\w+", result.unknown_type)):
+        found = await _probe_count(conn, b_writer, "SELECT count(*) FROM pg_type WHERE typtype = 'd' "
+                                                   f"AND typname = '{result.unknown_type}'")
+        if not found:
+            break
+        domains.add(result.unknown_type)
+        token = _known_domains.set(frozenset(domains))
+        try:
+            result = validate(s, conn.txn)
+        finally:
+            _known_domains.reset(token)
     if isinstance(result, DsqlError):
         return "error", result
     if isinstance(result, Rewrite) and result.kind == "index_async":

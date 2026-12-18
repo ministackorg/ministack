@@ -1330,6 +1330,7 @@ def test_create_pipe_keeps_no_empty_filter_or_template(handler_env):
     described = _body(_req("GET", "/v1/pipes/p1"))
     assert "FilterCriteria" not in described["SourceParameters"]
     assert "InputTemplate" not in described.get("TargetParameters", {})
+    assert described["TargetParameters"] == {}
 
 
 def test_create_pipe_refuses_an_input_template_over_8192_characters(handler_env):

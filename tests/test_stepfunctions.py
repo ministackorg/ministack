@@ -1379,6 +1379,31 @@ def test_sfn_aws_sdk_dynamodb_put_and_get(sfn, sfn_sync, ddb):
 
     sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
 
+def test_sfn_aws_sdk_applicationautoscaling(sfn_sync):
+    import uuid as _uuid
+
+    def run(params):
+        definition = json.dumps({"StartAt": "Describe", "States": {"Describe": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::aws-sdk:applicationautoscaling:describeScalableTargets",
+            "Parameters": params, "End": True}}})
+        sm_arn = sfn_sync.create_state_machine(
+            name=f"sdk-aas-{_uuid.uuid4().hex[:8]}", definition=definition,
+            roleArn="arn:aws:iam::000000000000:role/sfn-role")["stateMachineArn"]
+        try:
+            return sfn_sync.start_sync_execution(stateMachineArn=sm_arn, input="{}")
+        finally:
+            sfn_sync.delete_state_machine(stateMachineArn=sm_arn)
+
+    ok = run({"ServiceNamespace": "dynamodb"})
+    assert ok["status"] == "SUCCEEDED", ok.get("cause")
+    assert json.loads(ok["output"]) == {"ScalableTargets": []}
+
+    bad = run({"ServiceNamespace": "nosuch"})
+    assert bad["status"] == "FAILED"
+    assert bad["error"] == "ApplicationAutoScaling.ValidationException"
+
+
 def test_sfn_aws_sdk_unknown_service_fails(sfn, sfn_sync):
     """aws-sdk integration with unsupported service returns clean error."""
     import uuid as _uuid
