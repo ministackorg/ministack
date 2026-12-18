@@ -1360,6 +1360,17 @@ def _athena_rows(athena, query, context, output=None):
     return "SUCCEEDED", [[d.get("VarCharValue") for d in r["Data"]] for r in rows[1:]]
 
 
+@pytest.mark.parametrize("query", [
+    "SELECT * FROM read_text('/etc/hosts')",
+    "COPY (SELECT 1) TO '/tmp/ministack-athena-escape.csv'",
+    "SET enable_external_access = true",
+])
+def test_athena_query_cannot_reach_host_files(athena, query):
+    """A query reaches only MiniStack's own S3 data, not the host's files."""
+    state, _rows = _athena_rows(athena, query, {"Database": "default"})
+    assert state == "FAILED"
+
+
 def test_athena_queries_s3_tables_through_s3tablescatalog(athena):
     """Both documented forms: "s3tablescatalog/<bucket>".ns.table, and the context
     Catalog s3tablescatalog/<bucket> with an unqualified table. Each bucket reads its own rows."""

@@ -29,6 +29,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Step Functions — `aws-sdk:applicationautoscaling` tasks** — they failed with `States.Runtime` and now run, with `ApplicationAutoScaling.<ErrorCode>` errors. Reported by @jayjanssen.
 - **Aurora DSQL — `CREATE DOMAIN`** — with `DSQL_STRICT=1` it was refused. Domains now work, including as column types, and the clauses DSQL refuses answer `0A000`. Reported by @carpet-monster.
 - **Aurora DSQL — DDL errors in a transaction** — a second DDL statement now answers `0A000` "multiple ddl statements not supported in a transaction", and DDL after DML `0A000` "ddl and dml are not supported in the same transaction".
+- **AppSync — JS resolver sandbox** — resolver code could reach the Node worker's `process` through the objects its sandbox was built from. The sandbox now holds only objects created inside it, `eval` and `Function` are off, and `import()` is refused. Reported by @0xGenesi.
+- **Athena — DuckDB file access** — a query could read and write any file the MiniStack process can. It now reaches only the caller's S3 data and the files MiniStack copies for that query. Reported by @0xGenesi.
 - **ECS — task role credentials under `USE_SSL=1`** — a task's request to `169.254.170.2` was never answered, so the SDK found no credentials. The relay now answers it. Reported by @kharabasz.
 - **EventBridge — `PutEvents` with the `EndpointId` of a deleted global endpoint** — the events were delivered as if no `EndpointId` had been given. Now it answers 500 `InternalFailure` and delivers nothing. Contributed by @kharabasz.
 

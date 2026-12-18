@@ -2041,6 +2041,25 @@ def test_appsync_evaluate_code_reports_a_resolver_error(appsync):
     assert out["error"]["message"] == "nope"
 
 
+@pytest.mark.parametrize("body", [
+    "return { p: typeof Object.constructor('return process')() }",
+    "return { p: typeof util.autoId.constructor('return process')() }",
+    "return { p: typeof console.log.constructor('return process')() }",
+    "return { p: typeof ctx.constructor.constructor('return process')() }",
+    "import('fs').catch((e) => e.constructor.constructor('return process')()); return {}",
+])
+def test_appsync_evaluate_code_cannot_reach_the_worker_process(appsync, body):
+    """Resolver code sees only objects made inside its sandbox, never the worker's process."""
+    out = appsync.evaluate_code(
+        runtime={"name": "APPSYNC_JS", "runtimeVersion": "1.0.0"},
+        code="export function request(ctx) { " + body + " }",
+        context=json.dumps({"arguments": {}}),
+        function="request",
+    )
+    assert "evaluationResult" not in out
+    assert out["error"]["message"]
+
+
 def test_appsync_js_util_surface_matches_what_appsync_provides(appsync):
     """The util namespaces a resolver can reach.
 

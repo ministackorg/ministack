@@ -2521,7 +2521,7 @@ class TestExtendedProtocol:
             assert c.simple("CREATE TABLE xp_txn_a (id int)").ok
             # Second DDL in the same transaction: DSQL allows only one.
             result = c.simple("CREATE TABLE xp_txn_b (id int)")
-            assert result.sqlstate == "25006"
+            assert result.sqlstate == "0A000"
             c.simple("ROLLBACK")
 
     def test_commit_over_parse_does_not_strand_txn_state(self, dsql_proxy):
