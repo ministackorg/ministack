@@ -4660,6 +4660,34 @@ def _kinesis_stream_delete(physical_id, props):
         del _kinesis._consumers[carn]
 
 
+# --- Kinesis ResourcePolicy ---
+
+def _kinesis_resource_policy_put(props):
+    """PutResourcePolicy with the template's document; the ARN is the physical id (the schema's
+    primaryIdentifier) and the type has no Fn::GetAtt attributes."""
+    arn = props.get("ResourceArn")
+    policy = props.get("ResourcePolicy")
+    if not isinstance(policy, str):
+        policy = json.dumps(policy)
+    resp = _kinesis._put_resource_policy({"ResourceARN": arn, "Policy": policy}, {})
+    if resp[0] >= 400:
+        raise ValueError(_sdk_error(json.loads(resp[2]).get("message", ""), "Kinesis", resp[0]))
+    return arn, {}
+
+
+def _kinesis_resource_policy_create(logical_id, props, stack_name):
+    return _kinesis_resource_policy_put(props)
+
+
+def _kinesis_resource_policy_update(physical_id, old_props, new_props, stack_name):
+    return _kinesis_resource_policy_put(new_props)
+
+
+def _kinesis_resource_policy_delete(physical_id, props):
+    # A policy already gone with its stream counts as deleted.
+    _kinesis._delete_resource_policy({"ResourceARN": physical_id}, {})
+
+
 # --- Lambda Permission ---
 
 def _lambda_function_for_cfn_ref(function_ref: str) -> tuple[dict | None, str, str, str | None]:
@@ -15735,6 +15763,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "FileSystemId", "IpAddress", "IpAddressType", "Ipv6Address", "SubnetId",
     ),
     "AWS::EFS::AccessPoint": ("ClientToken", "FileSystemId", "PosixUser", "RootDirectory"),
+    "AWS::Kinesis::ResourcePolicy": ("ResourceArn",),
     "AWS::KinesisAnalyticsV2::Application": ("ApplicationName", "ApplicationMode"),
     "AWS::KinesisAnalyticsV2::ApplicationCloudWatchLoggingOption": ("ApplicationName",),
     "AWS::Logs::LogStream": ("LogGroupName", "LogStreamName"),
@@ -16140,6 +16169,11 @@ _RESOURCE_HANDLERS = {
     "AWS::Events::EventBus": {"create": _eb_event_bus_create, "update": _eb_event_bus_update, "delete": _eb_event_bus_delete},
     "AWS::Events::Archive": {"create": _eb_archive_create, "update": _eb_archive_update, "delete": _eb_archive_delete},
     "AWS::Kinesis::Stream": {"create": _kinesis_stream_create, "update": _kinesis_stream_update, "delete": _kinesis_stream_delete},
+    "AWS::Kinesis::ResourcePolicy": {
+        "create": _kinesis_resource_policy_create,
+        "update": _kinesis_resource_policy_update,
+        "delete": _kinesis_resource_policy_delete,
+    },
     "AWS::Events::Rule": {
         "create": _eb_rule_create,
         "update": _eb_rule_update,
