@@ -25,7 +25,6 @@ import time
 from urllib.parse import unquote
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.json_path import NO_MATCH, is_json_path, select_json_path
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
@@ -34,6 +33,7 @@ from ministack.core.responses import (
     get_account_id,
     get_region,
 )
+from ministack.services.eventbridge import NO_MATCH, is_json_path, select_json_path
 
 logger = logging.getLogger("pipes")
 
@@ -188,6 +188,7 @@ _ARN_OR_JSON_PATH_PATTERN = (
     r":(\d{12})?:(.+)|(\$(\.[\w/_-]+(\[(\d+|\*)\])*)*)$"
 )
 _EVENT_BUS_MAX_RESOURCES = 10
+_ENDPOINT_ID_PATTERN = r"^[A-Za-z0-9\-]+[\.][A-Za-z0-9\-]+$"
 
 
 def _string_errors(value: str, maximum: int, pattern: str | None = None) -> list:
@@ -208,6 +209,8 @@ def check_event_bus_parameters(target_params: dict) -> None:
     if not params:
         return
     errors = []
+    if "EndpointId" in params:
+        errors += _string_errors(params["EndpointId"], 50, _ENDPOINT_ID_PATTERN)
     if "DetailType" in params:
         errors += _string_errors(params["DetailType"], 128)
     if "Source" in params:

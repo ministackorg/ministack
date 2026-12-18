@@ -575,7 +575,7 @@ def test_ministack_persist_stepfunctions_running_marked_failed():
 boto3 < 1.40's bundled urllib3 aborts with ``BadStatusLine`` when the server
 replies to ``Expect: 100-continue`` with ``HTTP/1.1 100 \\r\\n`` (empty reason
 phrase). h11's default behaviour is to emit an empty reason; the compat shim in
-``ministack/core/hypercorn_compat.py`` injects the canonical reason phrase so
+``_install_hypercorn_compat`` in ``ministack/app.py`` injects the canonical reason phrase so
 the wire output is ``HTTP/1.1 100 Continue\\r\\n``, matching real AWS and every
 SDK we test.
 """

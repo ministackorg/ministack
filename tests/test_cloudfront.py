@@ -22,7 +22,6 @@ import pytest
 from botocore.exceptions import ClientError
 from conftest import GATEWAY_PORT, make_client
 
-from ministack.core import cloudfront_js
 from ministack.core.responses import StreamingResponse
 from ministack.services import cloudfront as cloudfront_svc
 
@@ -5091,7 +5090,7 @@ def _get(host: str, path: str, method: str = "GET", extra_headers: dict | None =
 
 
 def _skip_without_node():
-    if not cloudfront_js.available():
+    if not cloudfront_svc.available():
         pytest.skip("node is not available")
 
 
@@ -5967,7 +5966,7 @@ def path_echo_origin_port():
 def cf_raw_origin_stack(cloudfront, path_echo_origin_port):
     suffix = _uuid_mod.uuid4().hex[:10]
     passthrough_fn_arn = None
-    if cloudfront_js.available():
+    if cloudfront_svc.available():
         passthrough_fn_arn = _create_function(
             cloudfront, f"cf-dp-passthrough-{suffix}",
             b"function handler(event) { return event.request; }\n",
@@ -6150,7 +6149,7 @@ def raw_header_server():
 def cf_raw_header_stack(cloudfront, raw_header_server):
     suffix = _uuid_mod.uuid4().hex[:10]
     dup_edit_fn_arn = None
-    if cloudfront_js.available():
+    if cloudfront_svc.available():
         # Viewer headers are already comma-joined before this module ever
         # sees them (app.py, RFC 9110 §5.2), so a function is the only way to
         # produce a genuine multiValue request header here.
@@ -6261,7 +6260,7 @@ def cf_response_dup_stack(cloudfront, path_echo_origin_port):
     edit-only merge rule below."""
     suffix = _uuid_mod.uuid4().hex[:10]
     fn_arn = None
-    if cloudfront_js.available():
+    if cloudfront_svc.available():
         fn_arn = _create_function(
             cloudfront, f"cf-dp-response-dup-edit-{suffix}",
             b"function handler(event) {\n"
