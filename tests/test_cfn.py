@@ -3691,6 +3691,62 @@ def test_cfn_kinesis_resource_policy_rejected_by_kinesis_fails_the_stack(cfn):
     _wait_stack(cfn, stack_name)
 
 
+def _failed_reason(cfn, stack_name, logical_id):
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    return next(e["ResourceStatusReason"] for e in events
+                if e["LogicalResourceId"] == logical_id and e["ResourceStatus"].endswith("_FAILED"))
+
+
+def test_cfn_kinesis_resource_policy_on_a_missing_stream_is_not_found(cfn):
+    stack_name = "cfn-kinesis-resource-policy-missing"
+    arn = {"Fn::Sub": "arn:aws:kinesis:${AWS::Region}:${AWS::AccountId}:stream/cfn-kinesis-policy-missing"}
+    cfn.create_stack(StackName=stack_name, OnFailure="DO_NOTHING", TemplateBody=json.dumps({"Resources": {
+        "Policy": {"Type": "AWS::Kinesis::ResourcePolicy", "Properties": {"ResourceArn": arn, "ResourcePolicy": {
+            "Version": "2012-10-17", "Statement": [{
+                "Effect": "Allow", "Principal": {"AWS": {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:root"}},
+                "Action": "kinesis:GetRecords", "Resource": arn}]}}}}}))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_FAILED"
+        reason = _failed_reason(cfn, stack_name, "Policy")
+        # Recorded on AWS (us-east-1).
+        assert re.fullmatch(
+            r'Resource handler returned message: "Stream cfn-kinesis-policy-missing under account \d{12} not found\. '
+            r"\(Service: Kinesis, Status Code: 400, Request ID: [0-9a-f-]{36}, Extended Request ID: \S+\) "
+            r'\(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, HandlerErrorCode: NotFound\)', reason), reason
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
+def test_cfn_kinesis_resource_policy_refuses_a_stream_that_already_has_one(cfn, kin):
+    stack_name = "cfn-kinesis-resource-policy-existing"
+    stream_name = "cfn-kinesis-policy-existing"
+    stream_only = json.dumps({"Resources": {
+        "Stream": {"Type": "AWS::Kinesis::Stream", "Properties": {"Name": stream_name, "ShardCount": 1}}}})
+    cfn.create_stack(StackName=stack_name, TemplateBody=stream_only)
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        arn = kin.describe_stream_summary(StreamName=stream_name)["StreamDescriptionSummary"]["StreamARN"]
+        existing = json.dumps({"Version": "2012-10-17", "Statement": [{
+            "Sid": "OutOfBand", "Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{arn.split(':')[4]}:root"},
+            "Action": "kinesis:GetRecords", "Resource": arn}]})
+        kin.put_resource_policy(ResourceARN=arn, Policy=existing)
+
+        cfn.update_stack(StackName=stack_name,
+                         TemplateBody=_kinesis_stream_policy_template(stream_name, ["kinesis:GetRecords"]))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        # Recorded on AWS (us-east-1); the stream keeps the policy it had.
+        assert re.fullmatch(
+            r"Resource handler returned message: \"Resource of type 'AWS::Kinesis::ResourcePolicy' with identifier "
+            rf"'{re.escape(arn)}' already exists\.\" \(RequestToken: [0-9a-f-]{{36}}, HandlerErrorCode: AlreadyExists\)",
+            _failed_reason(cfn, stack_name, "StreamPolicy"))
+        assert json.loads(kin.get_resource_policy(ResourceARN=arn)["Policy"])["Statement"][0]["Sid"] == "OutOfBand"
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
 def test_cfn_fn_sub(cfn, ssm):
     template = {
         "AWSTemplateFormatVersion": "2010-09-09",

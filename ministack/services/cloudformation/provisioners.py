@@ -4664,24 +4664,29 @@ def _kinesis_stream_delete(physical_id, props):
 
 def _kinesis_resource_policy_put(props):
     """PutResourcePolicy with the template's document, sent compact as the handler sends it (Kinesis's
-    error positions count from it); the ARN is the physical id and the type has no Fn::GetAtt attributes."""
+    error positions count from it); the ARN is the physical id and the type has no Fn::GetAtt attributes.
+    A string document is sent as a JSON string, which Kinesis refuses; AWS refuses the template."""
     arn = props.get("ResourceArn")
-    policy = props.get("ResourcePolicy")
-    if not isinstance(policy, str):
-        policy = json.dumps(policy, separators=(",", ":"))
+    policy = json.dumps(props.get("ResourcePolicy"), separators=(",", ":"))
     resp = _kinesis._put_resource_policy({"ResourceARN": arn, "Policy": policy}, {})
     if resp[0] >= 400:
-        # Recorded on AWS (us-east-1) for an InvalidArgumentException; the code is assumed for the rest.
-        message = json.loads(resp[2]).get("message", "")
+        # Recorded on AWS (us-east-1): NotFound for a missing stream, InvalidRequest for a refused policy.
+        body = json.loads(resp[2])
+        code = "NotFound" if body.get("__type") == "ResourceNotFoundException" else "InvalidRequest"
         extended_id = base64.b64encode(os.urandom(57)).decode()
         raise ValueError(
-            f'Resource handler returned message: "{message} (Service: Kinesis, Status Code: {resp[0]}, '
-            f'Request ID: {new_uuid()}, Extended Request ID: {extended_id}) (SDK Attempt Count: 1)" '
-            f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+            f'Resource handler returned message: "{body.get("message", "")} (Service: Kinesis, '
+            f"Status Code: {resp[0]}, Request ID: {new_uuid()}, Extended Request ID: {extended_id}) "
+            f'(SDK Attempt Count: 1)" (RequestToken: {new_uuid()}, HandlerErrorCode: {code})')
     return arn, {}
 
 
 def _kinesis_resource_policy_create(logical_id, props, stack_name):
+    arn = props.get("ResourceArn")
+    if _kinesis._resource_policies.get(arn):
+        raise ValueError(
+            "Resource handler returned message: \"Resource of type 'AWS::Kinesis::ResourcePolicy' with "
+            f"identifier '{arn}' already exists.\" (RequestToken: {new_uuid()}, HandlerErrorCode: AlreadyExists)")
     return _kinesis_resource_policy_put(props)
 
 
