@@ -4281,9 +4281,17 @@ def test_elbv2_trust_store_round_trip_and_captured_errors(elbv2, s3):
                            CaCertificatesBundleS3Key="one.pem") == (
             "ValidationError", "1 validation error detected: Value 'bad_name!' at 'name' failed to satisfy constraint: "
                                "Member must satisfy regular expression pattern: ^([a-zA-Z0-9]+-)*[a-zA-Z0-9]+$")
+        assert _mtls_error(create, Name="a" * 33, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "ValidationError", f"1 validation error detected: Value '{'a' * 33}' at 'name' failed to satisfy "
+                               "constraint: Member must have length less than or equal to 32")
         assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
                            CaCertificatesBundleS3Key="missing.pem") == (
             "CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem",
+                           CaCertificatesBundleS3ObjectVersion="3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY") == (
+            "CaCertificatesBundleNotFound", "Provided bucket, key, or version is not in right format")
         assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
                            CaCertificatesBundleS3Key="junk.pem") == (
             "InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
@@ -4330,6 +4338,7 @@ def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
         l_arn = listener["ListenerArn"]
 
         modify = elbv2.modify_listener
+        unknown = store[:-16] + "0123456789abcdef"
         assert _mtls_error(modify, ListenerArn=l_arn, MutualAuthentication={"Mode": "verify"}) == (
             "ValidationError", "Mutual Authentication mode verify requires a trust store arn")
         assert _mtls_error(modify, ListenerArn=l_arn,
@@ -4341,6 +4350,10 @@ def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
             "TrustStoreNotFound", f"Trust store '{unknown}' not found")
         assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=store) == (
             "TrustStoreInUse", f"Trust store with ARN '{store}' is currently associated")
+        assert elbv2.describe_trust_store_associations(TrustStoreArn=store)["TrustStoreAssociations"] == [
+            {"ResourceArn": lb_arn}]
+        assert _mtls_error(elbv2.describe_trust_store_associations, TrustStoreArn=unknown) == (
+            "TrustStoreNotFound", f"Trust store ARN '{unknown}' not found")
 
         create = elbv2.create_listener
         listener_args = {"LoadBalancerArn": lb_arn, "Protocol": "HTTPS", "Port": _free_port(),
@@ -4353,6 +4366,20 @@ def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
         assert _mtls_error(create, **listener_args,
                            MutualAuthentication={"Mode": "verify", "TrustStoreArn": unknown}) == (
             "TrustStoreNotFound", f"Trust store '{unknown}' not found")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "off", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode off does not support trust store arn")
+        http_args = {**listener_args, "Protocol": "HTTP"}
+        assert _mtls_error(create, **http_args, MutualAuthentication={"Mode": "verify", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication cannot be set for non secure listeners")
+        assert _mtls_error(create, **http_args, MutualAuthentication={"Mode": "passthrough"}) == (
+            "ValidationError", "Mutual Authentication cannot be set for non secure listeners")
+
+        plain = create(**listener_args)["Listeners"][0]
+        assert "MutualAuthentication" not in plain
+        described = elbv2.describe_listeners(ListenerArns=[plain["ListenerArn"]])["Listeners"][0]
+        assert described["MutualAuthentication"] == {"Mode": "off"}
+        elbv2.delete_listener(ListenerArn=plain["ListenerArn"])
 
         moved = modify(ListenerArn=l_arn, MutualAuthentication={"Mode": "passthrough"})["Listeners"][0]
         assert moved["MutualAuthentication"] == {"Mode": "passthrough"}
@@ -4395,12 +4422,26 @@ def test_elbv2_reset_clears_trust_stores(elbv2, s3):
     assert elbv2.describe_trust_stores()["TrustStores"] == []
 
 
+def _mtls_serial(serial):
+    digits = format(serial, "X")
+    return digits.zfill(len(digits) + len(digits) % 2)
+
+
+def test_elbv2_mtls_serial_number_keeps_whole_bytes():
+    from ministack.services.alb import _mtls_serial_hex
+
+    # AWS sent 09B4A783... and 0F048FDF... for 39-digit serials.
+    assert _mtls_serial_hex(0x9B4A783C52F714E32DF774FF9475E1AFF97780A) == "09B4A783C52F714E32DF774FF9475E1AFF97780A"
+    assert _mtls_serial_hex(0x2C86AFB36F1816D258295480479D565E37C20998) == "2C86AFB36F1816D258295480479D565E37C20998"
+    assert _mtls_serial_hex(0x3A5B1) == "03A5B1"
+
+
 def _mtls_expected_headers(cert):
     """The five verify headers for a certificate, in the encoding AWS sent."""
     from urllib.parse import quote
 
     return {
-        "x-amzn-mtls-clientcert-serial-number": [format(cert.serial_number, "X")],
+        "x-amzn-mtls-clientcert-serial-number": [_mtls_serial(cert.serial_number)],
         "x-amzn-mtls-clientcert-issuer": [cert.issuer.rfc4514_string()],
         "x-amzn-mtls-clientcert-subject": [cert.subject.rfc4514_string()],
         "x-amzn-mtls-clientcert-validity": [

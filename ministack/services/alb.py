@@ -1410,7 +1410,7 @@ def _create_listener(params):
     if err:
         return err
     members = _listener_members(params)
-    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    err = _mutual_authentication_error(members.get("MutualAuthentication"), _p(params, "Protocol", "HTTP"))
     if err:
         return err
     for action in actions:
@@ -1461,11 +1461,15 @@ def _listener_members(params):
     return out
 
 
-def _mutual_authentication_error(mutual):
+def _mutual_authentication_error(mutual, protocol):
     """The listener errors AWS returns for a MutualAuthentication it can't apply (us-west-2, 2026-12-17)."""
     if not mutual:
         return None
     mode, store = mutual.get("Mode"), mutual.get("TrustStoreArn")
+    if mode in ("verify", "passthrough") and (protocol or "HTTP").upper() != "HTTPS":
+        return _error("ValidationError", "Mutual Authentication cannot be set for non secure listeners")
+    if mode == "off" and store:
+        return _error("ValidationError", "Mutual Authentication mode off does not support trust store arn")
     if mode == "verify" and not store:
         return _error("ValidationError", "Mutual Authentication mode verify requires a trust store arn")
     if mode == "passthrough" and store:
@@ -1485,7 +1489,14 @@ def _describe_listeners(params):
         results = [l for l in results if l["ListenerArn"] in arn_filter]
     results, next_xml = _page(params, results)
     return _xml(200, "DescribeListeners",
-                f"<Listeners>{''.join(_listener_xml(l) for l in results)}</Listeners>{next_xml}")
+                f"<Listeners>{''.join(_listener_xml(_described_listener(l)) for l in results)}</Listeners>{next_xml}")
+
+
+def _described_listener(listener):
+    """DescribeListeners reports Mode off for an HTTPS listener created without MutualAuthentication."""
+    if listener.get("Protocol") == "HTTPS" and not listener.get("MutualAuthentication"):
+        return {**listener, "MutualAuthentication": {"Mode": "off"}}
+    return listener
 
 
 def _modify_listener(params):
@@ -1505,7 +1516,7 @@ def _modify_listener(params):
     if err:
         return err
     members = _listener_members(params)
-    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    err = _mutual_authentication_error(members.get("MutualAuthentication"), protocol or listener.get("Protocol"))
     if err:
         return err
     port = _p(params, "Port")
@@ -1656,9 +1667,11 @@ def _read_trust_store_bundle(params):
     """The bundle text from ministack's S3, or an error response."""
     from ministack.services import s3
 
+    version = _p(params, "CaCertificatesBundleS3ObjectVersion") or None
     data = s3._get_object_data_for_caller(
-        _p(params, "CaCertificatesBundleS3Bucket"), _p(params, "CaCertificatesBundleS3Key"),
-        _p(params, "CaCertificatesBundleS3ObjectVersion") or None)
+        _p(params, "CaCertificatesBundleS3Bucket"), _p(params, "CaCertificatesBundleS3Key"), version)
+    if data is None and version:
+        return None, _error("CaCertificatesBundleNotFound", "Provided bucket, key, or version is not in right format")
     if data is None:
         return None, _error("CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
     pem = data.decode("utf-8", errors="replace")
@@ -1689,6 +1702,9 @@ def _create_trust_store(params):
         return _error("ValidationError", f"1 validation error detected: Value '{name}' at 'name' failed to satisfy "
                                          f"constraint: Member must satisfy regular expression pattern: "
                                          f"{_TRUST_STORE_NAME_RE.pattern}")
+    if len(name) > 32:
+        return _error("ValidationError", f"1 validation error detected: Value '{name}' at 'name' failed to satisfy "
+                                         f"constraint: Member must have length less than or equal to 32")
     if any(ts["Name"] == name for ts in _trust_stores.values()):
         return _error("DuplicateTrustStoreName", f"A trust store with the name '{name}' already exists")
     pem, err = _read_trust_store_bundle(params)
@@ -1744,6 +1760,21 @@ def _delete_trust_store(params):
     _trust_stores.pop(arn, None)
     _tags.pop(arn, None)
     return _empty("DeleteTrustStore")
+
+
+def _describe_trust_store_associations(params):
+    arn = _p(params, "TrustStoreArn")
+    if arn not in _trust_stores:
+        return _trust_store_not_found(arn)
+    lb_arns = []
+    for listener in _listeners.values():
+        if ((listener.get("MutualAuthentication") or {}).get("TrustStoreArn") == arn
+                and listener["LoadBalancerArn"] not in lb_arns):
+            lb_arns.append(listener["LoadBalancerArn"])
+    page, next_xml = _page(params, lb_arns)
+    members = "".join(f"<member><ResourceArn>{_esc(a)}</ResourceArn></member>" for a in page)
+    return _xml(200, "DescribeTrustStoreAssociations",
+                f"<TrustStoreAssociations>{members}</TrustStoreAssociations>{next_xml}")
 
 
 def _get_trust_store_ca_certificates_bundle(params):
@@ -2128,6 +2159,7 @@ _ACTION_MAP = {
     "DescribeTrustStores": _describe_trust_stores,
     "ModifyTrustStore": _modify_trust_store,
     "DeleteTrustStore": _delete_trust_store,
+    "DescribeTrustStoreAssociations": _describe_trust_store_associations,
     "GetTrustStoreCaCertificatesBundle": _get_trust_store_ca_certificates_bundle,
 }
 
@@ -3247,6 +3279,12 @@ def _target_headers(lb_arn, listener, headers, client_ip, client_cert=None):
     return out
 
 
+def _mtls_serial_hex(serial):
+    """Whole bytes, as AWS sends it: a leading zero nibble is kept (09B4..., 0F04...)."""
+    digits = format(serial, "X")
+    return digits.zfill(len(digits) + len(digits) % 2)
+
+
 def _mtls_headers(leaf_der):
     """The five headers a verify listener adds, in the encoding AWS sent (us-west-2, 2026-12-17)."""
     from cryptography import x509
@@ -3256,7 +3294,7 @@ def _mtls_headers(leaf_der):
     not_before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
     not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
     return {
-        "x-amzn-mtls-clientcert-serial-number": format(cert.serial_number, "X"),
+        "x-amzn-mtls-clientcert-serial-number": _mtls_serial_hex(cert.serial_number),
         "x-amzn-mtls-clientcert-issuer": cert.issuer.rfc4514_string(),
         "x-amzn-mtls-clientcert-subject": cert.subject.rfc4514_string(),
         "x-amzn-mtls-clientcert-validity": f"NotBefore={not_before:%Y-%m-%dT%H:%M:%SZ};NotAfter={not_after:%Y-%m-%dT%H:%M:%SZ}",
@@ -3423,7 +3461,7 @@ async def mtls_sync():
         _mtls_close(port)
     for port in sorted(wanted - set(_mtls_servers)):
         try:
-            sock = socket.create_server(("0.0.0.0", port))
+            sock = socket.create_server((os.environ.get("BIND_HOST", "0.0.0.0"), port))
         except OSError as e:
             logger.warning("ELBv2 mutual TLS: can't bind port %d (%s); its verify listener gets no TLS socket", port, e)
             continue
@@ -3581,12 +3619,16 @@ def _mtls_context(lb, listener):
         return None
     cert_pem, key_pem = _mtls_server_certificate(lb, listener)
     ignore_expiry = str(mutual.get("IgnoreClientCertificateExpiry")).lower() == "true"
-    source = (store["Bundle"], cert_pem, ignore_expiry)
+    policy = listener.get("SslPolicy") or _DEFAULT_SSL_POLICY
+    source = (store["Bundle"], cert_pem, ignore_expiry, policy)
     cached = _mtls_contexts.get(listener["ListenerArn"])
     if cached and cached[0] == source:
         return cached[1]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if "TLS13" not in policy:
+        # Only the ELBSecurityPolicy-TLS13-* policies offer TLS 1.3.
+        ctx.maximum_version = ssl.TLSVersion.TLSv1_2
     with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as fh:
         fh.write(cert_pem + key_pem)
     try:
