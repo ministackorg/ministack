@@ -1467,6 +1467,13 @@ def _matches_pattern(pattern_str, event):
     return _matches_pattern_view(pattern_str, _pattern_event_view(event))
 
 
+def matches_document(pattern_str, document) -> bool:
+    """Whether ``document`` itself, not an event envelope around it, matches
+    ``pattern_str``: what Pipes asks of each source record for its FilterCriteria."""
+    alternatives = _compiled_pattern(pattern_str)
+    return bool(alternatives) and any(_matches_detail(document, alternative) for alternative in alternatives)
+
+
 def _matches_pattern_view(pattern_str, view, owner="rule"):
     """Whether ``view`` matches ``pattern_str``, the pattern as the JSON text the
     API takes it in and the rule and archive stores keep across a restart.
