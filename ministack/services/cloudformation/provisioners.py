@@ -4648,7 +4648,19 @@ def _kinesis_stream_create(logical_id, props, stack_name):
         "CreationTimestamp": int(time.time()),
         "EncryptionType": "NONE",
     }
+    _kinesis_stream_apply_encryption(name, props)
     return name, {"Arn": arn, "StreamId": stream_id}
+
+
+def _kinesis_stream_apply_encryption(name, props):
+    """StreamEncryption is applied in place, the KeyId kept as written (key ARN, key id or alias);
+    a stream without it has encryption stopped."""
+    encryption = props.get("StreamEncryption")
+    if encryption:
+        _kinesis._start_stream_encryption({"StreamName": name, "EncryptionType": encryption.get("EncryptionType"),
+                                           "KeyId": encryption.get("KeyId")})
+    else:
+        _kinesis._stop_stream_encryption({"StreamName": name})
 
 
 def _kinesis_stream_delete(physical_id, props):
@@ -4659,6 +4671,45 @@ def _kinesis_stream_delete(physical_id, props):
         del _kinesis._shard_iterators[tok]
     for carn in [a for a, c in _kinesis._consumers.items() if c["StreamARN"] == stream["StreamARN"]]:
         del _kinesis._consumers[carn]
+
+
+# --- Kinesis ResourcePolicy ---
+
+def _kinesis_resource_policy_put(props):
+    """PutResourcePolicy with the template's document, sent compact as the handler sends it (Kinesis's
+    error positions count from it); the ARN is the physical id and the type has no Fn::GetAtt attributes.
+    A string document is sent as a JSON string, which Kinesis refuses; AWS refuses the template."""
+    arn = props.get("ResourceArn")
+    policy = json.dumps(props.get("ResourcePolicy"), separators=(",", ":"))
+    resp = _kinesis._put_resource_policy({"ResourceARN": arn, "Policy": policy}, {})
+    if resp[0] >= 400:
+        # Recorded on AWS (us-east-1): NotFound for a missing stream, InvalidRequest for a refused policy.
+        body = json.loads(resp[2])
+        code = "NotFound" if body.get("__type") == "ResourceNotFoundException" else "InvalidRequest"
+        extended_id = base64.b64encode(os.urandom(57)).decode()
+        raise ValueError(
+            f'Resource handler returned message: "{body.get("message", "")} (Service: Kinesis, '
+            f"Status Code: {resp[0]}, Request ID: {new_uuid()}, Extended Request ID: {extended_id}) "
+            f'(SDK Attempt Count: 1)" (RequestToken: {new_uuid()}, HandlerErrorCode: {code})')
+    return arn, {}
+
+
+def _kinesis_resource_policy_create(logical_id, props, stack_name):
+    arn = props.get("ResourceArn")
+    if _kinesis._resource_policies.get(arn):
+        raise ValueError(
+            "Resource handler returned message: \"Resource of type 'AWS::Kinesis::ResourcePolicy' with "
+            f"identifier '{arn}' already exists.\" (RequestToken: {new_uuid()}, HandlerErrorCode: AlreadyExists)")
+    return _kinesis_resource_policy_put(props)
+
+
+def _kinesis_resource_policy_update(physical_id, old_props, new_props, stack_name):
+    return _kinesis_resource_policy_put(new_props)
+
+
+def _kinesis_resource_policy_delete(physical_id, props):
+    # A policy already gone with its stream counts as deleted.
+    _kinesis._delete_resource_policy({"ResourceARN": physical_id}, {})
 
 
 # --- Lambda Permission ---
@@ -6630,35 +6681,40 @@ def _lambda_event_invoke_config_delete(physical_id, props):
         )
 
 
-# --- EventBridge Pipes (minimal: DynamoDB Streams -> SNS) ---
+# --- EventBridge Pipes ---
+
+_PIPES_OPTIONAL_PROPERTIES = (
+    "SourceParameters", "TargetParameters", "Enrichment", "EnrichmentParameters",
+    "LogConfiguration", "KmsKeyIdentifier",
+)
+
 
 def _pipes_pipe_fields(props):
     """The UpdatePipe body for the template's in-place properties."""
-    return {
+    fields = {
         "Description": props.get("Description", ""),
         "RoleArn": props.get("RoleArn", ""),
         "Target": props.get("Target", ""),
         "DesiredState": props.get("DesiredState", "RUNNING"),
     }
+    fields.update((key, copy.deepcopy(props[key])) for key in _PIPES_OPTIONAL_PROPERTIES if props.get(key))
+    return fields
+
+
+def _pipes_handler_error(status, body):
+    """The resource status reason AWS's AWS::Pipes::Pipe handler reports for a refused request (measured)."""
+    message = json.loads(body).get("message", "")
+    return ValueError(f'Resource handler returned message: "{_sdk_error(message, "Pipes", status)}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
 
 
 def _pipes_pipe_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
-    fields = _pipes_pipe_fields(props)
-    source_params = props.get("SourceParameters", {})
-    ddb_params = source_params.get("DynamoDBStreamParameters", {}) if isinstance(source_params, dict) else {}
-    starting_position = ddb_params.get("StartingPosition", "LATEST")
-
-    pipe = _pipes.register_pipe(
-        name=name,
-        source=props.get("Source", ""),
-        target=fields["Target"],
-        role_arn=fields["RoleArn"],
-        desired_state=fields["DesiredState"],
-        starting_position=starting_position,
-        tags=_tag_map(props.get("Tags")),
-        description=fields["Description"],
-    )
+    body = {**_pipes_pipe_fields(props), "Source": props.get("Source", ""), "Tags": _tag_map(props.get("Tags"))}
+    status, _headers, response = _pipes._create_pipe(name, body)
+    if status >= 400:
+        raise _pipes_handler_error(status, response)
+    pipe = _pipes._pipes[name]
     return name, {"Arn": pipe["Arn"], "Name": name}
 
 
@@ -6678,10 +6734,17 @@ def _pipes_pipe_update(physical_id, old_props, new_props, stack_name, logical_id
         _delete_predecessor(_pipes_pipe_delete, physical_id, old_props)
         return created
     fields = _pipes_pipe_fields(new_props)
+    # A filter or template taken out of the template comes off the pipe (measured on AWS).
+    if (old_props.get("SourceParameters") or {}).get("FilterCriteria"):
+        source_params = fields.setdefault("SourceParameters", {})
+        source_params.setdefault("FilterCriteria", {"Filters": []})
+    if (old_props.get("TargetParameters") or {}).get("InputTemplate"):
+        target_params = fields.setdefault("TargetParameters", {})
+        target_params.setdefault("InputTemplate", "")
     _pipes.check_same_region(fields["Target"])
     status, _headers, body = _pipes._update_pipe(physical_id, fields)
     if status >= 400:
-        raise ValueError(f"AWS::Pipes::Pipe update failed: {body!r}")
+        raise _pipes_handler_error(status, body)
     pipe = _pipes._pipes[physical_id]
     _reconcile_tag_map(pipe.setdefault("Tags", {}), old_props, new_props)
     return physical_id, {"Arn": pipe["Arn"], "Name": physical_id}
@@ -15417,6 +15480,7 @@ def _kinesis_stream_update(physical_id, old_props, new_props, stack_name):
     if isinstance(smd, dict) and smd.get("StreamMode"):
         stream["StreamModeDetails"] = {"StreamMode": smd["StreamMode"]}
     _reconcile_tag_map(stream.setdefault("tags", {}), old_props, new_props)
+    _kinesis_stream_apply_encryption(physical_id, new_props)
     # ShardCount changes keep the existing shards — records live in them.
     return physical_id, {"Arn": stream["StreamARN"]}
 
@@ -15734,6 +15798,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "FileSystemId", "IpAddress", "IpAddressType", "Ipv6Address", "SubnetId",
     ),
     "AWS::EFS::AccessPoint": ("ClientToken", "FileSystemId", "PosixUser", "RootDirectory"),
+    "AWS::Kinesis::ResourcePolicy": ("ResourceArn",),
     "AWS::KinesisAnalyticsV2::Application": ("ApplicationName", "ApplicationMode"),
     "AWS::KinesisAnalyticsV2::ApplicationCloudWatchLoggingOption": ("ApplicationName",),
     "AWS::Logs::LogStream": ("LogGroupName", "LogStreamName"),
@@ -16139,6 +16204,11 @@ _RESOURCE_HANDLERS = {
     "AWS::Events::EventBus": {"create": _eb_event_bus_create, "update": _eb_event_bus_update, "delete": _eb_event_bus_delete},
     "AWS::Events::Archive": {"create": _eb_archive_create, "update": _eb_archive_update, "delete": _eb_archive_delete},
     "AWS::Kinesis::Stream": {"create": _kinesis_stream_create, "update": _kinesis_stream_update, "delete": _kinesis_stream_delete},
+    "AWS::Kinesis::ResourcePolicy": {
+        "create": _kinesis_resource_policy_create,
+        "update": _kinesis_resource_policy_update,
+        "delete": _kinesis_resource_policy_delete,
+    },
     "AWS::Events::Rule": {
         "create": _eb_rule_create,
         "update": _eb_rule_update,

@@ -3610,6 +3610,208 @@ def test_cfn_kinesis_stream(cfn, kin):
         kin.describe_stream(StreamName=stream_name)
 
 
+def _kinesis_encrypted_streams_template(prefix, encryptions):
+    streams = {}
+    for logical_id, encryption in encryptions.items():
+        props = {"Name": f"{prefix}-{logical_id.lower()}", "ShardCount": 1}
+        if encryption is not None:
+            props["StreamEncryption"] = encryption
+        streams[logical_id] = {"Type": "AWS::Kinesis::Stream", "Properties": props}
+    return json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": {"StreamKey": {"Type": "AWS::KMS::Key", "Properties": {}}, **streams},
+        "Outputs": {"KeyArn": {"Value": {"Fn::GetAtt": ["StreamKey", "Arn"]}},
+                    "KeyId": {"Value": {"Ref": "StreamKey"}}},
+    })
+
+
+def test_cfn_kinesis_stream_encryption(cfn, kin):
+    # Recorded on AWS (us-east-1): the KeyId is kept as written, and adding, changing or removing
+    # StreamEncryption updates the stream in place.
+    stack_name, prefix = "cfn-t-kinesis-enc", "cfn-kinesis-enc"
+    managed = {"EncryptionType": "KMS", "KeyId": "alias/aws/kinesis"}
+    by_id = {"EncryptionType": "KMS", "KeyId": {"Ref": "StreamKey"}}
+
+    def encryption(logical_id):
+        s = kin.describe_stream_summary(StreamName=f"{prefix}-{logical_id.lower()}")["StreamDescriptionSummary"]
+        return s["EncryptionType"], s.get("KeyId")
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_kinesis_encrypted_streams_template(prefix, {
+        "Plain": None,
+        "CmkArn": {"EncryptionType": "KMS", "KeyId": {"Fn::GetAtt": ["StreamKey", "Arn"]}},
+        "CmkId": by_id,
+        "Managed": managed,
+    }))
+    stack = _wait_stack(cfn, stack_name)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+        streams = ("Plain", "CmkArn", "CmkId", "Managed")
+        assert {s: encryption(s) for s in streams} == {
+            "Plain": ("NONE", None),
+            "CmkArn": ("KMS", outputs["KeyArn"]),
+            "CmkId": ("KMS", outputs["KeyId"]),
+            "Managed": ("KMS", "alias/aws/kinesis"),
+        }
+        for s in streams:
+            kin.put_record(StreamName=f"{prefix}-{s.lower()}", Data=b"before", PartitionKey="k")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_kinesis_encrypted_streams_template(prefix, {
+            "Plain": managed, "CmkArn": managed, "CmkId": by_id, "Managed": None}))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert {s: encryption(s) for s in streams} == {
+            "Plain": ("KMS", "alias/aws/kinesis"),
+            "CmkArn": ("KMS", "alias/aws/kinesis"),
+            "CmkId": ("KMS", outputs["KeyId"]),
+            "Managed": ("NONE", None),
+        }
+        for s in streams:
+            iterator = kin.get_shard_iterator(StreamName=f"{prefix}-{s.lower()}", ShardId="shardId-000000000000",
+                                              ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
+            assert [r["Data"] for r in kin.get_records(ShardIterator=iterator)["Records"]] == [b"before"], s
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
+def _kinesis_stream_policy_template(stream_name, actions, resource=None):
+    """A stream and the AWS::Kinesis::ResourcePolicy CDK's Stream.grantRead(AccountPrincipal)
+    synthesizes for it."""
+    return json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": {
+            "Stream": {"Type": "AWS::Kinesis::Stream", "Properties": {"Name": stream_name, "ShardCount": 1}},
+            "StreamPolicy": {
+                "Type": "AWS::Kinesis::ResourcePolicy",
+                "Properties": {
+                    "ResourceArn": {"Fn::GetAtt": ["Stream", "Arn"]},
+                    "ResourcePolicy": {
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Principal": {"AWS": {"Fn::Join": ["", [
+                                "arn:", {"Ref": "AWS::Partition"}, ":iam::", {"Ref": "AWS::AccountId"}, ":root"]]}},
+                            "Action": actions,
+                            "Resource": resource or {"Fn::GetAtt": ["Stream", "Arn"]},
+                        }],
+                    },
+                },
+            },
+        },
+        "Outputs": {
+            "StreamArn": {"Value": {"Fn::GetAtt": ["Stream", "Arn"]}},
+            "PolicyRef": {"Value": {"Ref": "StreamPolicy"}},
+        },
+    })
+
+
+def test_cfn_kinesis_resource_policy(cfn, kin):
+    stack_name = "cfn-kinesis-resource-policy"
+    read_actions = ["kinesis:DescribeStreamSummary", "kinesis:GetRecords", "kinesis:GetShardIterator",
+                    "kinesis:ListShards", "kinesis:DescribeStream"]
+    cfn.create_stack(StackName=stack_name,
+                     TemplateBody=_kinesis_stream_policy_template("cfn-kinesis-policy-stream", read_actions))
+    stack = _wait_stack(cfn, stack_name)
+    assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+    outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+    stream_arn = outputs["StreamArn"]
+    assert outputs["PolicyRef"] == stream_arn
+
+    policy = json.loads(kin.get_resource_policy(ResourceARN=stream_arn)["Policy"])
+    account_id = stream_arn.split(":")[4]
+    assert policy["Statement"][0]["Action"] == read_actions
+    assert policy["Statement"][0]["Principal"] == {"AWS": f"arn:aws:iam::{account_id}:root"}
+    assert policy["Statement"][0]["Resource"] == stream_arn
+
+    cfn.update_stack(StackName=stack_name, TemplateBody=_kinesis_stream_policy_template(
+        "cfn-kinesis-policy-stream", ["kinesis:PutRecord", "kinesis:PutRecords"]))
+    stack = _wait_stack(cfn, stack_name)
+    assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+    policy = json.loads(kin.get_resource_policy(ResourceARN=stream_arn)["Policy"])
+    assert policy["Statement"][0]["Action"] == ["kinesis:PutRecord", "kinesis:PutRecords"]
+
+    cfn.delete_stack(StackName=stack_name)
+    _wait_stack(cfn, stack_name)
+    with pytest.raises(ClientError):
+        kin.describe_stream(StreamName="cfn-kinesis-policy-stream")
+
+
+def test_cfn_kinesis_resource_policy_rejected_by_kinesis_fails_the_stack(cfn):
+    stack_name = "cfn-kinesis-resource-policy-bad"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_kinesis_stream_policy_template(
+        "cfn-kinesis-policy-bad", ["kinesis:GetRecords"], resource="arn:aws:kinesis:us-east-1:000000000000:stream/other"))
+    stack = _wait_stack(cfn, stack_name)
+    assert stack["StackStatus"] in ("ROLLBACK_COMPLETE", "CREATE_FAILED"), stack["StackStatus"]
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    reason = next(e["ResourceStatusReason"] for e in events
+                  if e["LogicalResourceId"] == "StreamPolicy" and e["ResourceStatus"] == "CREATE_FAILED")
+    # Recorded on AWS (us-east-1): column 38 is the statement's start in the compact document.
+    assert re.fullmatch(
+        r'Resource handler returned message: "Policy validation error: Resource policy contains invalid statement '
+        r"at line 1, column 38: The resource policy's resource must be the same as the resource ARN\. "
+        r"\(Service: Kinesis, Status Code: 400, Request ID: [0-9a-f-]{36}, Extended Request ID: \S+\) "
+        r'\(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, HandlerErrorCode: InvalidRequest\)', reason), reason
+    cfn.delete_stack(StackName=stack_name)
+    _wait_stack(cfn, stack_name)
+
+
+def _failed_reason(cfn, stack_name, logical_id):
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    return next(e["ResourceStatusReason"] for e in events
+                if e["LogicalResourceId"] == logical_id and e["ResourceStatus"].endswith("_FAILED"))
+
+
+def test_cfn_kinesis_resource_policy_on_a_missing_stream_is_not_found(cfn):
+    stack_name = "cfn-kinesis-resource-policy-missing"
+    arn = {"Fn::Sub": "arn:aws:kinesis:${AWS::Region}:${AWS::AccountId}:stream/cfn-kinesis-policy-missing"}
+    cfn.create_stack(StackName=stack_name, OnFailure="DO_NOTHING", TemplateBody=json.dumps({"Resources": {
+        "Policy": {"Type": "AWS::Kinesis::ResourcePolicy", "Properties": {"ResourceArn": arn, "ResourcePolicy": {
+            "Version": "2012-10-17", "Statement": [{
+                "Effect": "Allow", "Principal": {"AWS": {"Fn::Sub": "arn:aws:iam::${AWS::AccountId}:root"}},
+                "Action": "kinesis:GetRecords", "Resource": arn}]}}}}}))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_FAILED"
+        reason = _failed_reason(cfn, stack_name, "Policy")
+        # Recorded on AWS (us-east-1).
+        assert re.fullmatch(
+            r'Resource handler returned message: "Stream cfn-kinesis-policy-missing under account \d{12} not found\. '
+            r"\(Service: Kinesis, Status Code: 400, Request ID: [0-9a-f-]{36}, Extended Request ID: \S+\) "
+            r'\(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, HandlerErrorCode: NotFound\)', reason), reason
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
+def test_cfn_kinesis_resource_policy_refuses_a_stream_that_already_has_one(cfn, kin):
+    stack_name = "cfn-kinesis-resource-policy-existing"
+    stream_name = "cfn-kinesis-policy-existing"
+    stream_only = json.dumps({"Resources": {
+        "Stream": {"Type": "AWS::Kinesis::Stream", "Properties": {"Name": stream_name, "ShardCount": 1}}}})
+    cfn.create_stack(StackName=stack_name, TemplateBody=stream_only)
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        arn = kin.describe_stream_summary(StreamName=stream_name)["StreamDescriptionSummary"]["StreamARN"]
+        existing = json.dumps({"Version": "2012-10-17", "Statement": [{
+            "Sid": "OutOfBand", "Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{arn.split(':')[4]}:root"},
+            "Action": "kinesis:GetRecords", "Resource": arn}]})
+        kin.put_resource_policy(ResourceARN=arn, Policy=existing)
+
+        cfn.update_stack(StackName=stack_name,
+                         TemplateBody=_kinesis_stream_policy_template(stream_name, ["kinesis:GetRecords"]))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        # Recorded on AWS (us-east-1); the stream keeps the policy it had.
+        assert re.fullmatch(
+            r"Resource handler returned message: \"Resource of type 'AWS::Kinesis::ResourcePolicy' with identifier "
+            rf"'{re.escape(arn)}' already exists\.\" \(RequestToken: [0-9a-f-]{{36}}, HandlerErrorCode: AlreadyExists\)",
+            _failed_reason(cfn, stack_name, "StreamPolicy"))
+        assert json.loads(kin.get_resource_policy(ResourceARN=arn)["Policy"])["Statement"][0]["Sid"] == "OutOfBand"
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
 def test_cfn_fn_sub(cfn, ssm):
     template = {
         "AWSTemplateFormatVersion": "2010-09-09",
@@ -10553,6 +10755,127 @@ def test_cfn_update_pipe_cross_region_target_is_refused(cfn):
         assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
         assert _pipes.CROSS_REGION_PIPE_ERROR in _stack_event_reasons(cfn, name)
         assert pipes.describe_pipe(Name=name)["Target"] == target
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+def _cfn_bus_pipe_template(name, batch_size=5, filter_pattern=None, template=None, source="orders.cfn"):
+    """A DynamoDB stream -> event bus pipe whose bus sends every event to an SQS queue; names are ``name``."""
+    source_params = {"DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": batch_size}}
+    if filter_pattern:
+        source_params["FilterCriteria"] = {"Filters": [{"Pattern": json.dumps(filter_pattern)}]}
+    target_params = {"EventBridgeEventBusParameters": {"Source": source, "DetailType": "OutboxEvent"}}
+    if template:
+        target_params["InputTemplate"] = template
+    return json.dumps({"Resources": {
+        "Table": {"Type": "AWS::DynamoDB::Table", "Properties": {
+            "TableName": name, "BillingMode": "PAY_PER_REQUEST",
+            "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+            "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+            "StreamSpecification": {"StreamViewType": "NEW_AND_OLD_IMAGES"}}},
+        "Bus": {"Type": "AWS::Events::EventBus", "Properties": {"Name": name}},
+        "Queue": {"Type": "AWS::SQS::Queue", "Properties": {"QueueName": name}},
+        "Rule": {"Type": "AWS::Events::Rule", "Properties": {
+            "EventBusName": {"Ref": "Bus"}, "EventPattern": {"source": [{"prefix": ""}]},
+            "Targets": [{"Id": "q", "Arn": {"Fn::GetAtt": ["Queue", "Arn"]}}]}},
+        "Pipe": {"Type": "AWS::Pipes::Pipe", "DependsOn": "Rule", "Properties": {
+            "Name": name,
+            "RoleArn": "arn:aws:iam::000000000000:role/test-pipe-role",
+            "Source": {"Fn::GetAtt": ["Table", "StreamArn"]},
+            "Target": {"Fn::GetAtt": ["Bus", "Arn"]},
+            "SourceParameters": source_params,
+            "TargetParameters": target_params}},
+    }})
+
+
+def _cfn_bus_events(sqs, queue_url, expected):
+    events, deadline = [], time.time() + 10
+    while len(events) < expected and time.time() < deadline:
+        for msg in sqs.receive_message(
+                QueueUrl=queue_url, MaxNumberOfMessages=10, WaitTimeSeconds=1).get("Messages", []):
+            sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+            events.append(json.loads(msg["Body"]))
+    return events
+
+
+def test_cfn_pipe_keeps_its_source_and_target_parameters(cfn, ddb, sqs):
+    """FilterCriteria, BatchSize, InputTemplate and EventBridgeEventBusParameters apply to the pipe, change in
+    place, and come off when the template drops them."""
+    pipes = make_client("pipes")
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    insert_only = {"eventName": [{"equals-ignore-case": "insert"}]}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+        name, filter_pattern=insert_only, template='{"queue": <$.dynamodb.NewImage.Queue.S>}'))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        first = pipes.describe_pipe(Name=name)
+        assert first["SourceParameters"] == {
+            "FilterCriteria": {"Filters": [{"Pattern": json.dumps(insert_only)}]},
+            "DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": 5}}
+        assert first["TargetParameters"] == {
+            "InputTemplate": '{"queue": <$.dynamodb.NewImage.Queue.S>}',
+            "EventBridgeEventBusParameters": {"Source": "orders.cfn", "DetailType": "OutboxEvent"}}
+        queue_url = sqs.get_queue_url(QueueName=name)["QueueUrl"]
+        for pk, queue in (("a", "Confirm"), ("a", "Confirm-modified"), ("b", "Cancel")):
+            ddb.put_item(TableName=name, Item={"pk": {"S": pk}, "Queue": {"S": queue}})
+        events = _cfn_bus_events(sqs, queue_url, 2)
+        assert sorted(e["detail"]["queue"] for e in events) == ["Cancel", "Confirm"]
+        assert {(e["source"], e["detail-type"]) for e in events} == {("orders.cfn", "OutboxEvent")}
+
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+            name, batch_size=7, filter_pattern={"eventName": ["MODIFY"]},
+            template='{"updated": <$.dynamodb.NewImage.Queue.S>}', source="orders.updated"))
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        pipe = pipes.describe_pipe(Name=name)
+        assert pipe["CreationTime"] == first["CreationTime"]
+        assert pipe["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 7
+        ddb.put_item(TableName=name, Item={"pk": {"S": "b"}, "Queue": {"S": "Cancel-modified"}})
+        [event] = _cfn_bus_events(sqs, queue_url, 1)
+        assert (event["source"], event["detail"]) == ("orders.updated", {"updated": "Cancel-modified"})
+
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(
+            name, batch_size=7, source="orders.updated"))
+        assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+        pipe = pipes.describe_pipe(Name=name)
+        assert pipe["SourceParameters"] == {
+            "DynamoDBStreamParameters": {"StartingPosition": "TRIM_HORIZON", "BatchSize": 7}}
+        assert pipe["TargetParameters"] == {
+            "EventBridgeEventBusParameters": {"Source": "orders.updated", "DetailType": "OutboxEvent"}}
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+_PIPE_BATCH_SIZE_REASON = re.compile(
+    r'Resource handler returned message: "\{"ValidationErrorFields":\[\{"Name":"BatchSize","Message":'
+    r'"The configured batch size 11 is greater than the max supported batch size 10 for target events\."\}\]\} '
+    r'\(Service: Pipes, Status Code: 400, Request ID: [0-9a-f-]+\) \(SDK Attempt Count: 1\)" '
+    r'\(RequestToken: [0-9a-f-]+, HandlerErrorCode: InvalidRequest\)')
+
+
+def test_cfn_pipe_create_refuses_what_create_pipe_refuses(cfn):
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=11))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        assert _PIPE_BATCH_SIZE_REASON.search(_stack_event_reasons(cfn, name))
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+def test_cfn_pipe_update_refuses_what_update_pipe_refuses(cfn):
+    pipes = make_client("pipes")
+    name = f"cfn-pipe-params-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=7))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+        cfn.update_stack(StackName=name, TemplateBody=_cfn_bus_pipe_template(name, batch_size=11))
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        assert _PIPE_BATCH_SIZE_REASON.search(_stack_event_reasons(cfn, name))
+        assert pipes.describe_pipe(Name=name)["SourceParameters"]["DynamoDBStreamParameters"]["BatchSize"] == 7
     finally:
         _delete_cfn_test_stack(cfn, name)
 
@@ -19947,7 +20270,10 @@ def test_cfn_opensearch_domain_create_update_replace_and_idempotent_delete(
     assert status["EngineVersion"] == "OpenSearch_2.17"
     assert status["ClusterConfig"]["InstanceCount"] == 2
     assert status["EBSOptions"]["VolumeSize"] == 10
-    assert status["AdvancedOptions"] == {}
+    assert status["AdvancedOptions"] == {
+        "override_main_response_version": "false",
+        "rest.action.multi.allow_explicit_index": "true",
+    }
     assert status["OffPeakWindowOptions"] == {"Enabled": False}
     tags = opensearch.list_tags(ARN=expected_arn)["TagList"]
     assert _template_tags({t["Key"]: t["Value"] for t in tags}) == {

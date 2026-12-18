@@ -273,6 +273,322 @@ def test_opensearch_update_domain_config_persists(os_client):
         os_client.delete_domain(DomainName=name)
 
 
+def test_opensearch_update_domain_config_partial_merge(os_client):
+    name = f"merge-{_uid()}"
+    os_client.create_domain(
+        DomainName=name,
+        VPCOptions={"SubnetIds": ["subnet-a"], "SecurityGroupIds": ["sg-1"]},
+    )
+    try:
+        out = os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"InstanceCount": 3},
+            EBSOptions={"VolumeSize": 25},
+            DomainEndpointOptions={"EnforceHTTPS": False},
+            DryRun=False,
+        )["DomainConfig"]
+        assert out["ClusterConfig"]["Options"]["InstanceCount"] == 3
+        assert out["ClusterConfig"]["Options"]["InstanceType"] == "m5.large.search"
+        assert out["ClusterConfig"]["Options"]["DedicatedMasterEnabled"] is False
+        assert out["EBSOptions"]["Options"] == {
+            "EBSEnabled": True,
+            "VolumeType": "gp3",
+            "VolumeSize": 25,
+            "Iops": 3000,
+            "Throughput": 125,
+        }
+        assert out["DomainEndpointOptions"]["Options"] == {
+            "EnforceHTTPS": False,
+            "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07",
+            "CustomEndpointEnabled": False,
+        }
+
+        progress = os_client.describe_domain_change_progress(DomainName=name)["ChangeProgressStatus"]
+        completed = progress["CompletedProperties"]
+        assert not any(p.startswith("DryRun") for p in completed)
+        assert "ClusterConfig.InstanceCount : {\"InstanceCount\":3}" in completed
+        assert (
+            'EBSOptions : {"EBSEnabled":true,"Iops":3000,"Throughput":125,'
+            '"VolumeSize":25,"VolumeType":"gp3"}'
+        ) in completed
+        assert (
+            'DomainEndpointOptions : {"CustomEndpointEnabled":false,"EnforceHTTPS":false,'
+            '"TLSSecurityPolicy":"Policy-Min-TLS-1-2-2019-07"}'
+        ) in completed
+
+        nested = os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"ColdStorageOptions": {"Enabled": True}},
+            VPCOptions={"SubnetIds": ["subnet-a", "subnet-b"]},
+        )["DomainConfig"]
+        assert nested["ClusterConfig"]["Options"]["InstanceCount"] == 3
+        assert nested["ClusterConfig"]["Options"]["ColdStorageOptions"] == {"Enabled": True}
+        assert nested["VPCOptions"]["Options"]["SubnetIds"] == ["subnet-a", "subnet-b"]
+        assert nested["VPCOptions"]["Options"]["SecurityGroupIds"] == ["sg-1"]
+        assert len(nested["VPCOptions"]["Options"]["AvailabilityZones"]) == 2
+
+        os_client.update_domain_config(
+            DomainName=name,
+            AdvancedOptions={"rest.action.multi.allow_explicit_index": "true"},
+        )
+        merged_adv = os_client.update_domain_config(
+            DomainName=name,
+            AdvancedOptions={"indices.fielddata.cache.size": "20"},
+        )["DomainConfig"]
+        assert merged_adv["AdvancedOptions"]["Options"] == {
+            "override_main_response_version": "false",
+            "rest.action.multi.allow_explicit_index": "true",
+            "indices.fielddata.cache.size": "20",
+        }
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_update_domain_config_dry_run(os_client):
+    name = f"dry-{_uid()}"
+    created = os_client.create_domain(DomainName=name)["DomainStatus"]
+    initial_change_id = created["ChangeProgressDetails"]["ChangeId"]
+    bg_msg = "This change will require a blue/green deployment."
+    dyn_msg = "This change will be applied dynamically and will not require a blue/green deployment."
+    none_msg = "No configuration change detected. No deployment action will take place."
+    cases = [
+        ({"ClusterConfig": {"InstanceType": "r6g.large.search"}}, "Blue/Green", bg_msg),
+        ({"AdvancedOptions": {"indices.fielddata.cache.size": "20"}}, "Blue/Green", bg_msg),
+        ({"ClusterConfig": {"InstanceCount": 3}}, "DynamicUpdate", dyn_msg),
+        ({"EBSOptions": {"VolumeSize": 25}}, "DynamicUpdate", dyn_msg),
+        ({"EBSOptions": {"VolumeType": "gp2"}}, "DynamicUpdate", dyn_msg),
+        ({"DomainEndpointOptions": {"EnforceHTTPS": False}}, "DynamicUpdate", dyn_msg),
+        ({"AccessPolicies": '{"Version":"2012-10-17","Statement":[]}'}, "DynamicUpdate", dyn_msg),
+        ({"EBSOptions": {"VolumeSize": 10}}, "None", none_msg),
+    ]
+    try:
+        for kwargs, dep_type, message in cases:
+            out = os_client.update_domain_config(DomainName=name, DryRun=True, **kwargs)
+            assert out["DryRunResults"] == {"DeploymentType": dep_type, "Message": message}
+
+        preview = os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"InstanceCount": 3},
+            DryRun=True,
+        )["DomainConfig"]["ClusterConfig"]["Options"]
+        assert preview["InstanceCount"] == 3
+        assert preview["InstanceType"] == "m5.large.search"
+
+        live = os_client.describe_domain(DomainName=name)["DomainStatus"]
+        assert live["ClusterConfig"]["InstanceCount"] == 1
+        assert live["ClusterConfig"]["InstanceType"] == "m5.large.search"
+        assert live["EBSOptions"]["VolumeSize"] == 10
+        assert live["EBSOptions"]["VolumeType"] == "gp3"
+        assert live["DomainEndpointOptions"]["EnforceHTTPS"] is True
+        assert live["AccessPolicies"] == ""
+        assert live["AdvancedOptions"] == {
+            "override_main_response_version": "false",
+            "rest.action.multi.allow_explicit_index": "true",
+        }
+        assert live["ChangeProgressDetails"]["ChangeId"] == initial_change_id
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_domain_defaults_match_aws(os_client):
+    name = f"defaults-{_uid()}"
+    os_client.create_domain(
+        DomainName=name,
+        EngineVersion="OpenSearch_2.19",
+        ClusterConfig={"InstanceType": "t3.small.search", "InstanceCount": 1},
+        EBSOptions={"EBSEnabled": True, "VolumeType": "gp3", "VolumeSize": 10},
+        AdvancedOptions={"indices.fielddata.cache.size": "40"},
+        DomainEndpointOptions={"EnforceHTTPS": False, "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07"},
+    )
+    try:
+        cfg = os_client.describe_domain_config(DomainName=name)["DomainConfig"]
+        assert cfg["AdvancedOptions"]["Options"] == {
+            "indices.fielddata.cache.size": "40",
+            "override_main_response_version": "false",
+            "rest.action.multi.allow_explicit_index": "true",
+        }
+        assert cfg["EBSOptions"]["Options"] == {
+            "EBSEnabled": True, "Iops": 3000, "Throughput": 125, "VolumeSize": 10, "VolumeType": "gp3",
+        }
+        assert cfg["ClusterConfig"]["Options"]["MultiAZWithStandbyEnabled"] is False
+        assert "NodeOptions" not in cfg["ClusterConfig"]["Options"]
+        assert cfg["DomainEndpointOptions"]["Options"]["CustomEndpointEnabled"] is False
+        assert cfg["SoftwareUpdateOptions"]["Options"] == {
+            "AutoSoftwareUpdateEnabled": False, "UseLatestServiceSoftwareForBlueGreen": True,
+        }
+
+        gp2 = os_client.update_domain_config(
+            DomainName=name, EBSOptions={"VolumeType": "gp2"}, DryRun=True,
+        )["DomainConfig"]["EBSOptions"]["Options"]
+        assert gp2 == {"EBSEnabled": True, "VolumeSize": 10, "VolumeType": "gp2"}
+
+        with pytest.raises(ClientError) as exc:
+            os_client.update_domain_config(DomainName=name, EBSOptions={"VolumeSize": 5}, DryRun=True)
+        assert exc.value.response["Error"]["Code"] == "LimitExceededException"
+        assert exc.value.response["Error"]["Message"] == (
+            "Volume size must be between 10 and 100 for t3.small.search instance type "
+            "and version OpenSearch_2.19"
+        )
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 409
+
+        count = os_client.update_domain_config(
+            DomainName=name, ClusterConfig={"InstanceCount": 2}, DryRun=True,
+        )["DomainConfig"]["ClusterConfig"]["Options"]
+        assert count["InstanceCount"] == 2
+        assert count["NodeOptions"] == [{"NodeType": "coordinator", "NodeConfig": {"Enabled": False}}]
+
+        with pytest.raises(ClientError) as exc:
+            os_client.create_domain(DomainName=f"small-{_uid()}", EngineVersion="OpenSearch_2.19",
+                                    ClusterConfig={"InstanceType": "t3.small.search"},
+                                    EBSOptions={"EBSEnabled": True, "VolumeType": "gp3", "VolumeSize": 101})
+        assert exc.value.response["Error"]["Code"] == "LimitExceededException"
+
+        policy = json.dumps({"Version": "2012-10-17", "Statement": []})
+        stored = os_client.update_domain_config(DomainName=name, AccessPolicies=policy)
+        assert stored["DomainConfig"]["AccessPolicies"]["Options"] == '{"Version":"2012-10-17","Statement":[]}'
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_change_progress_stages_and_snapshot_update(os_client):
+    name = f"stages-{_uid()}"
+    os_client.create_domain(DomainName=name)
+    try:
+        os_client.update_domain_config(DomainName=name, EBSOptions={"VolumeSize": 11})
+        progress = os_client.describe_domain_change_progress(DomainName=name)["ChangeProgressStatus"]
+        assert progress["CompletedProperties"] == [
+            'EBSOptions : {"EBSEnabled":true,"Iops":3000,"Throughput":125,"VolumeSize":11,"VolumeType":"gp3"}'
+        ]
+        assert progress["TotalNumberOfStages"] == 2
+        assert [(s["Name"], s["Status"], s["Description"]) for s in progress["ChangeProgressStages"]] == [
+            ("Validation", "COMPLETED", "Validation Succeeded."),
+            ("Applying volume related changes", "COMPLETED", "Successfully applied volume related changes."),
+        ]
+
+        change_id = progress["ChangeId"]
+        out = os_client.update_domain_config(
+            DomainName=name, SnapshotOptions={"AutomatedSnapshotStartHour": 3},
+        )["DomainConfig"]
+        assert out["SnapshotOptions"]["Options"] == {"AutomatedSnapshotStartHour": 3}
+        status = os_client.describe_domain(DomainName=name)["DomainStatus"]
+        assert status["ChangeProgressDetails"]["ChangeId"] == change_id
+        after = os_client.describe_domain_change_progress(DomainName=name)["ChangeProgressStatus"]
+        assert after["ChangeId"] == change_id
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_verbose_dry_run_progress(os_client):
+    name = f"verbose-{_uid()}"
+    os_client.create_domain(DomainName=name)
+    try:
+        basic = os_client.update_domain_config(
+            DomainName=name, ClusterConfig={"InstanceCount": 2}, DryRun=True, DryRunMode="Basic",
+        )
+        assert "DryRunProgressStatus" not in basic
+        verbose = os_client.update_domain_config(
+            DomainName=name, ClusterConfig={"InstanceCount": 2}, DryRun=True, DryRunMode="Verbose",
+        )
+        started = verbose["DryRunProgressStatus"]
+        assert started["DryRunStatus"] == "pending"
+        assert started["CreationDate"] == started["UpdateDate"]
+        assert started["CreationDate"].endswith("Z")
+
+        progress = os_client.describe_dry_run_progress(DomainName=name, DryRunId=started["DryRunId"])
+        assert progress["DryRunProgressStatus"] == {**started, "DryRunStatus": "succeeded"}
+        assert progress["DryRunResults"] == verbose["DryRunResults"]
+        assert "DryRunConfig" not in progress
+
+        latest = os_client.describe_dry_run_progress(DomainName=name, LoadDryRunConfig=True)
+        assert latest["DryRunProgressStatus"]["DryRunId"] == started["DryRunId"]
+        assert latest["DryRunConfig"]["ClusterConfig"]["InstanceCount"] == 2
+
+        live = os_client.describe_domain(DomainName=name)["DomainStatus"]
+        assert live["ClusterConfig"]["InstanceCount"] == 1
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_update_domain_config_dry_run_blue_green_edge_cases(os_client):
+    name = f"dry-edge-{_uid()}"
+    os_client.create_domain(
+        DomainName=name,
+        ClusterConfig={
+            "InstanceType": "m5.large.search",
+            "InstanceCount": 2,
+            "DedicatedMasterEnabled": True,
+            "DedicatedMasterType": "m5.large.search",
+            "DedicatedMasterCount": 2,
+            "ZoneAwarenessEnabled": True,
+        },
+        AutoTuneOptions={"DesiredState": "ENABLED"},
+    )
+    try:
+        rollback = os_client.update_domain_config(
+            DomainName=name,
+            AutoTuneOptions={
+                "DesiredState": "DISABLED",
+                "RollbackOnDisable": "DEFAULT_ROLLBACK",
+            },
+            DryRun=True,
+        )
+        assert rollback["DryRunResults"]["DeploymentType"] == "Blue/Green"
+
+        no_rollback = os_client.update_domain_config(
+            DomainName=name,
+            AutoTuneOptions={
+                "DesiredState": "DISABLED",
+                "RollbackOnDisable": "NO_ROLLBACK",
+            },
+            DryRun=True,
+        )
+        assert no_rollback["DryRunResults"]["DeploymentType"] == "DynamicUpdate"
+
+        two_to_three = os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"DedicatedMasterCount": 3},
+            DryRun=True,
+        )
+        assert two_to_three["DryRunResults"]["DeploymentType"] == "Blue/Green"
+
+        os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"DedicatedMasterCount": 3},
+        )
+        three_to_five = os_client.update_domain_config(
+            DomainName=name,
+            ClusterConfig={"DedicatedMasterCount": 5},
+            DryRun=True,
+        )
+        assert three_to_five["DryRunResults"]["DeploymentType"] == "DynamicUpdate"
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_domain_processing_status_lifecycle(os_client):
+    name = f"proc-{_uid()}"
+    created = os_client.create_domain(DomainName=name)["DomainStatus"]
+    assert created["Processing"] is False
+    assert created["DomainProcessingStatus"] == "Active"
+
+    described = os_client.describe_domain(DomainName=name)["DomainStatus"]
+    assert described["DomainProcessingStatus"] == "Active"
+
+    deleted = os_client.delete_domain(DomainName=name)["DomainStatus"]
+    assert deleted["Deleted"] is True
+    assert deleted["Processing"] is True
+    assert deleted["DomainProcessingStatus"] == "Deleting"
+
+
+def test_opensearch_describe_domain_change_progress_missing(os_client):
+    with pytest.raises(ClientError) as exc:
+        os_client.describe_domain_change_progress(DomainName=f"missing-{_uid()}")
+    err = exc.value.response["Error"]
+    assert err["Code"] == "BaseException"
+    assert err["Message"] == "No progress information found"
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+
+
 def test_opensearch_unsigned_update_domain_config_does_not_route_to_s3(os_client):
     """CDK custom-resource REST requests route by path when SigV4 is unavailable."""
     name = f"raw-{_uid()}"
@@ -303,7 +619,7 @@ def test_opensearch_describe_domain_change_progress(os_client):
         os_client.update_domain_config(DomainName=name, AccessPolicies="{}")
         p1 = os_client.describe_domain_change_progress(DomainName=name)["ChangeProgressStatus"]
         assert p1["Status"] == "COMPLETED"
-        assert "AccessPolicies" in p1["CompletedProperties"]
+        assert p1["CompletedProperties"] == ["AccessPolicies : {}"]
         assert p1["ChangeId"]
     finally:
         os_client.delete_domain(DomainName=name)
@@ -413,19 +729,28 @@ def test_opensearch_tag_lifecycle(os_client):
 
 
 @pytest.mark.parametrize(
-    ("arn", "code"),
+    ("arn", "message"),
     [
-        ("arn:aws:es:us-east-1:000000000000", "ValidationException"),
-        ("arn:aws:sqs:us-east-1:000000000000:domain/missing", "ValidationException"),
-        ("arn:aws:es:us-west-2:000000000000:domain/missing", "ValidationException"),
-        ("arn:aws:es:us-east-1:000000000000:domain/missing", "ResourceNotFoundException"),
+        ("not-a-valid-arn-at-all", "Invalid ARN format."),
+        ("arn:aws:es:us-east-1:000000000000", "Invalid ARN format."),
+        ("arn:aws:sqs:us-east-1:000000000000:domain/missing", "Invalid ARN provided."),
+        ("arn:aws:es:us-west-2:000000000000:domain/missing", "Invalid ARN provided."),
+        ("arn:aws:es:us-east-1:111111111111:domain/missing", "Invalid ARN provided."),
+        ("arn:aws:es:us-east-1:000000000000:other/missing", "Invalid ARN provided."),
+        ("arn:aws:es:us-east-1:000000000000:domain/missing", "Invalid ARN. Domain not found."),
     ],
 )
-def test_opensearch_tags_require_local_domain_arn(os_client, arn, code):
-    with pytest.raises(ClientError) as exc:
-        os_client.add_tags(ARN=arn, TagList=[{"Key": "Env", "Value": "Test"}])
-
-    assert exc.value.response["Error"]["Code"] == code
+def test_opensearch_tags_require_local_domain_arn(os_client, arn, message):
+    for call in (
+        lambda: os_client.list_tags(ARN=arn),
+        lambda: os_client.add_tags(ARN=arn, TagList=[{"Key": "Env", "Value": "Test"}]),
+        lambda: os_client.remove_tags(ARN=arn, TagKeys=["Env"]),
+    ):
+        with pytest.raises(ClientError) as exc:
+            call()
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == message
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
 
 
 def test_opensearch_create_with_tag_list(os_client):
@@ -743,6 +1068,79 @@ def test_opensearch_cold_image_publishes_the_real_endpoint(fake_docker, monkeypa
         f"readers prefer _Endpoint and it still says {rec['_Endpoint']!r}"
     )
     assert rec["Endpoint"] == "localhost:19200"
+    assert rec["DomainProcessingStatus"] == "Active"
+
+
+@pytest.mark.serial
+def test_opensearch_cold_image_vpc_endpoint_and_dry_run_while_creating(fake_docker, monkeypatch):
+    """Deferred VPC starts report Creating + DryRun=Undetermined, then update Endpoints['vpc']."""
+    import threading
+
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    release = threading.Event()
+    done = threading.Event()
+
+    def blocked_spawn(name, ver):
+        release.wait(timeout=10)
+        return ("localhost", 19201, "cid-vpc-os", None, None)
+
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker, raising=False)
+    monkeypatch.setattr(os_, "_image_is_local", lambda *_a: False, raising=False)
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True, raising=False)
+    monkeypatch.setattr(os_, "_spawn_dataplane", blocked_spawn)
+
+    orig = os_.spawn_background
+
+    def tracked(fn, *a, **kw):
+        t = orig(fn, *a, **kw)
+        threading.Thread(target=lambda: (t.join(), done.set()), daemon=True).start()
+        return t
+
+    monkeypatch.setattr(os_, "spawn_background", tracked)
+
+    name = f"cold-vpc-{_uid()}"
+    try:
+        os_.create_domain_record({
+            "DomainName": name,
+            "VPCOptions": {"SubnetIds": ["subnet-a"], "SecurityGroupIds": ["sg-1"]},
+        })
+        creating = os_._public(os_._domains[name])
+        assert creating["Processing"] is True
+        assert creating["DomainProcessingStatus"] == "Creating"
+        assert "Endpoint" not in creating
+        assert creating["Endpoints"]["vpc"]
+
+        status, _headers, body = os_._update_domain_config(
+            name, {"DryRun": True, "EBSOptions": {"VolumeSize": 30}}
+        )
+        assert status == 200
+        dry = json.loads(body)
+        assert dry["DryRunResults"] == {
+            "DeploymentType": "Undetermined",
+            "Message": (
+                "Domain is currently processing other updates. "
+                "Please try after the current update is complete."
+            ),
+        }
+        assert dry["DomainConfig"]["EBSOptions"]["Options"]["VolumeSize"] == 30
+        assert os_._domains[name]["EBSOptions"]["VolumeSize"] == 10
+
+        release.set()
+        assert done.wait(timeout=10), "deferred finisher never completed"
+
+        active = os_._public(os_._domains[name])
+        assert active["Processing"] is False
+        assert active["DomainProcessingStatus"] == "Active"
+        assert "Endpoint" not in active
+        assert active["Endpoints"] == {"vpc": "localhost:19201"}
+        assert os_._domains[name]["_Endpoint"] == "localhost:19201"
+    finally:
+        release.set()
+        os_.delete_domain_record(name, missing_ok=True)
 
 
 @pytest.mark.serial
