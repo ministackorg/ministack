@@ -29,11 +29,14 @@ import os
 import random
 import re
 import socket
+import ssl
 import string
+import struct
+import tempfile
 import time
 import warnings
 from email.utils import formatdate
-from urllib.parse import parse_qs, unquote, urlencode
+from urllib.parse import parse_qs, quote, unquote, urlencode
 from xml.sax.saxutils import escape as _esc
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -121,6 +124,7 @@ _tags = AccountScopedDict()       # res_arn  -> [{Key, Value}] (ARN key embeds r
 _lb_attrs = AccountScopedDict()   # lb_arn   -> [{Key, Value}] (ARN key embeds region)
 _tg_attrs = AccountScopedDict()   # tg_arn   -> [{Key, Value}] (ARN key embeds region)
 _listener_attrs = AccountScopedDict()  # l_arn -> [{Key, Value}] (ARN key embeds region)
+_trust_stores = AccountRegionScopedDict()  # ts_arn -> TrustStore record plus its "Bundle" PEM text
 
 # authenticate-oidc: in-flight authorization requests, keyed by the opaque
 # `state` value handed to the identity provider. Holds only the URL to return
@@ -142,6 +146,7 @@ def get_state():
         "_tg_attrs": _tg_attrs,
         "_listener_attrs": _listener_attrs,
         "_oidc_pending": _oidc_pending,
+        "_trust_stores": _trust_stores,
     })
 
 
@@ -188,6 +193,7 @@ def _restore_state(data):
     _tg_attrs.update(data.get("_tg_attrs", {}))
     _listener_attrs.update(data.get("_listener_attrs", {}))
     _oidc_pending.update(data.get("_oidc_pending", {}))
+    _restore_region_scoped(_trust_stores, data.get("_trust_stores", {}))
 
 
 
@@ -282,6 +288,7 @@ def _resolve_taggable_elbv2_arn(arn: str):
         ("targetgroup/", _tgs, "TargetGroupNotFound", "Target group"),
         ("listener/", _listeners, "ListenerNotFound", "Listener"),
         ("listener-rule/", _rules, "RuleNotFound", "Rule"),
+        ("truststore/", _trust_stores, "TrustStoreNotFound", "Trust store"),
     )
     for prefix, store, code, label in resources:
         if spec.resource.startswith(prefix):
@@ -1402,6 +1409,10 @@ def _create_listener(params):
     err = _cognito_action_error(actions, _p(params, "Protocol", "HTTP"))
     if err:
         return err
+    members = _listener_members(params)
+    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    if err:
+        return err
     for action in actions:
         for tg_arn in _action_target_groups(action):
             if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
@@ -1412,7 +1423,7 @@ def _create_listener(params):
         "Port": int(_p(params, "Port", "80") or 80),
         "Protocol": _p(params, "Protocol", "HTTP"),
         "DefaultActions": actions,
-        **_listener_members(params),
+        **members,
     }
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
     _listeners[l_arn] = listener
@@ -1440,8 +1451,28 @@ def _listener_members(params):
         if value is not None:
             out[member] = value
     if "MutualAuthentication" in out:
-        out["MutualAuthentication"].setdefault("Mode", "off")
+        mutual = out["MutualAuthentication"]
+        mutual.setdefault("Mode", "off")
+        if mutual["Mode"] == "verify":
+            # DescribeListeners on AWS reports these for a verify listener (us-west-2, 2026-12-17).
+            mutual.setdefault("IgnoreClientCertificateExpiry", False)
+            mutual["TrustStoreAssociationStatus"] = "active"
+            mutual.setdefault("AdvertiseTrustStoreCaNames", "off")
     return out
+
+
+def _mutual_authentication_error(mutual):
+    """The listener errors AWS returns for a MutualAuthentication it can't apply (us-west-2, 2026-12-17)."""
+    if not mutual:
+        return None
+    mode, store = mutual.get("Mode"), mutual.get("TrustStoreArn")
+    if mode == "verify" and not store:
+        return _error("ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+    if mode == "passthrough" and store:
+        return _error("ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+    if mode == "verify" and store not in _trust_stores:
+        return _error("TrustStoreNotFound", f"Trust store '{store}' not found")
+    return None
 
 
 def _describe_listeners(params):
@@ -1473,13 +1504,17 @@ def _modify_listener(params):
         err = _cognito_action_error([{"Type": "authenticate-cognito"}], protocol)
     if err:
         return err
+    members = _listener_members(params)
+    err = _mutual_authentication_error(members.get("MutualAuthentication"))
+    if err:
+        return err
     port = _p(params, "Port")
     if port:
         listener["Port"] = int(port)
     if protocol:
         listener["Protocol"] = protocol
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
-    listener.update(_listener_members(params))
+    listener.update(members)
     if actions:
         listener["DefaultActions"] = actions
         # CreateListener snapshots the default actions into an auto-created
@@ -1593,6 +1628,145 @@ def _modify_listener_attrs(params):
 # ---------------------------------------------------------------------------
 # Rule handlers
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Trust stores: the CA bundle a verify listener checks client certificates
+# against. Names, messages and statuses are as AWS answered (us-west-2,
+# 2026-12-17).
+# ---------------------------------------------------------------------------
+
+_TRUST_STORE_NAME_RE = re.compile(r"^([a-zA-Z0-9]+-)*[a-zA-Z0-9]+$")
+_PEM_CERTIFICATE_RE = re.compile(
+    r"-----BEGIN CERTIFICATE-----\s+([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----")
+
+
+def _bundle_certificate_count(pem):
+    """How many certificates a PEM bundle holds; blank lines between them are allowed, as on AWS."""
+    count = 0
+    for block in _PEM_CERTIFICATE_RE.findall(pem):
+        try:
+            base64.b64decode("".join(block.split()), validate=True)
+        except ValueError:
+            return 0
+        count += 1
+    return count
+
+
+def _read_trust_store_bundle(params):
+    """The bundle text from ministack's S3, or an error response."""
+    from ministack.services import s3
+
+    data = s3._get_object_data_for_caller(
+        _p(params, "CaCertificatesBundleS3Bucket"), _p(params, "CaCertificatesBundleS3Key"),
+        _p(params, "CaCertificatesBundleS3ObjectVersion") or None)
+    if data is None:
+        return None, _error("CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
+    pem = data.decode("utf-8", errors="replace")
+    if not _bundle_certificate_count(pem):
+        return None, _error("InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+    return pem, None
+
+
+def _trust_store_xml(ts, status=None):
+    return (
+        f"<member>"
+        f"<TrustStoreArn>{_esc(ts['TrustStoreArn'])}</TrustStoreArn>"
+        f"<NumberOfCaCertificates>{ts['NumberOfCaCertificates']}</NumberOfCaCertificates>"
+        f"<Name>{_esc(ts['Name'])}</Name>"
+        f"<TotalRevokedEntries>0</TotalRevokedEntries>"
+        f"<Status>{status or ts['Status']}</Status>"
+        f"</member>"
+    )
+
+
+def _trust_store_not_found(arn):
+    return _error("TrustStoreNotFound", f"Trust store ARN '{arn}' not found")
+
+
+def _create_trust_store(params):
+    name = _p(params, "Name")
+    if not _TRUST_STORE_NAME_RE.match(name):
+        return _error("ValidationError", f"1 validation error detected: Value '{name}' at 'name' failed to satisfy "
+                                         f"constraint: Member must satisfy regular expression pattern: "
+                                         f"{_TRUST_STORE_NAME_RE.pattern}")
+    if any(ts["Name"] == name for ts in _trust_stores.values()):
+        return _error("DuplicateTrustStoreName", f"A trust store with the name '{name}' already exists")
+    pem, err = _read_trust_store_bundle(params)
+    if err:
+        return err
+    arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
+           f":truststore/{name}/{''.join(random.choices('0123456789abcdef', k=16))}")
+    ts = {"TrustStoreArn": arn, "Name": name, "Status": "ACTIVE",
+          "NumberOfCaCertificates": _bundle_certificate_count(pem), "Bundle": pem}
+    _trust_stores[arn] = ts
+    _tags[arn] = _parse_tags(params)
+    # AWS answers CREATING here and ACTIVE on the next read.
+    return _xml(200, "CreateTrustStore", f"<TrustStores>{_trust_store_xml(ts, 'CREATING')}</TrustStores>")
+
+
+def _describe_trust_stores(params):
+    arns = _parse_member_list(params, "TrustStoreArns")
+    names = _parse_member_list(params, "Names")
+    for arn in arns:
+        if arn not in _trust_stores:
+            return _trust_store_not_found(arn)
+    known = {ts["Name"] for ts in _trust_stores.values()}
+    for name in names:
+        if name not in known:
+            return _error("TrustStoreNotFound", f"Trust store name '{name}' not found")
+    results = [ts for ts in _trust_stores.values()
+               if (not arns or ts["TrustStoreArn"] in arns) and (not names or ts["Name"] in names)]
+    results, next_xml = _page(params, results)
+    return _xml(200, "DescribeTrustStores",
+                f"<TrustStores>{''.join(_trust_store_xml(ts) for ts in results)}</TrustStores>{next_xml}")
+
+
+def _modify_trust_store(params):
+    arn = _p(params, "TrustStoreArn")
+    ts = _trust_stores.get(arn)
+    if not ts:
+        return _trust_store_not_found(arn)
+    pem, err = _read_trust_store_bundle(params)
+    if err:
+        return err
+    ts["Bundle"] = pem
+    ts["NumberOfCaCertificates"] = _bundle_certificate_count(pem)
+    _trust_stores[arn] = ts
+    return _xml(200, "ModifyTrustStore", f"<TrustStores>{_trust_store_xml(ts)}</TrustStores>")
+
+
+def _delete_trust_store(params):
+    arn = _p(params, "TrustStoreArn")
+    if arn not in _trust_stores:
+        return _trust_store_not_found(arn)
+    if any((l.get("MutualAuthentication") or {}).get("TrustStoreArn") == arn for l in _listeners.values()):
+        return _error("TrustStoreInUse", f"Trust store with ARN '{arn}' is currently associated")
+    _trust_stores.pop(arn, None)
+    _tags.pop(arn, None)
+    return _empty("DeleteTrustStore")
+
+
+def _get_trust_store_ca_certificates_bundle(params):
+    arn = _p(params, "TrustStoreArn")
+    ts = _trust_stores.get(arn)
+    if not ts:
+        return _trust_store_not_found(arn)
+    # AWS answers a presigned URL to its own bucket; ministack serves the stored bundle itself.
+    from ministack.core.tls import use_ssl_enabled
+
+    scheme = "https" if use_ssl_enabled() else "http"
+    host = os.environ.get("MINISTACK_HOST", "localhost")
+    port = os.environ.get("GATEWAY_PORT", "4566")
+    name, ts_id = arn.split(":truststore/", 1)[1].split("/", 1)
+    location = f"{scheme}://{host}:{port}/_ministack/elb/trust-stores/{name}/{ts_id}/cacertificatesbundle"
+    return _xml(200, "GetTrustStoreCaCertificatesBundle", f"<Location>{_esc(location)}</Location>")
+
+
+def trust_store_bundle(name, ts_id):
+    """The stored bundle PEM of the trust store with this name and id, in any account and region, or None."""
+    tail = f":truststore/{name}/{ts_id}"
+    return next((ts["Bundle"] for ts in _trust_stores.all_values() if ts["TrustStoreArn"].endswith(tail)), None)
+
 
 def _load_balancer_missing(arn):
     """Whether a listener or rule ARN names a load balancer that doesn't
@@ -1950,6 +2124,11 @@ _ACTION_MAP = {
     "AddTags": _add_tags,
     "RemoveTags": _remove_tags,
     "DescribeTags": _describe_tags,
+    "CreateTrustStore": _create_trust_store,
+    "DescribeTrustStores": _describe_trust_stores,
+    "ModifyTrustStore": _modify_trust_store,
+    "DeleteTrustStore": _delete_trust_store,
+    "GetTrustStoreCaCertificatesBundle": _get_trust_store_ca_certificates_bundle,
 }
 
 
@@ -1968,7 +2147,10 @@ async def handle_request(method, path, headers, body, query_params):
     handler = _ACTION_MAP.get(action)
     if not handler:
         return _error("InvalidAction", f"Unknown ELBv2 action: {action}", 400)
-    return handler(params)
+    response = handler(params)
+    if action in ("CreateListener", "ModifyListener", "DeleteListener", "DeleteLoadBalancer"):
+        await mtls_sync()
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -3034,13 +3216,14 @@ def _target_host_header(host, listener_port):
     return name if int(listener_port) in (80, 443) else f"{name}:{listener_port}"
 
 
-def _target_headers(lb_arn, listener, headers, client_ip):
+def _target_headers(lb_arn, listener, headers, client_ip, client_cert=None):
     """The request fields a target receives: X-Forwarded-* and X-Amzn-Trace-Id set by the load balancer.
 
     https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html
     https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-request-tracing.html
     """
-    out = {k.lower(): v for k, v in (headers or {}).items()}
+    # AWS drops every caller-sent X-Amzn-Mtls-* header on every listener, so a target can trust the ones it gets.
+    out = {k.lower(): v for k, v in (headers or {}).items() if not k.lower().startswith("x-amzn-mtls-")}
     mode = _lb_attr(lb_arn, "routing.http.xff_header_processing.mode", "append")
     xff = out.pop("x-forwarded-for", None)
     if mode == "preserve" and xff:
@@ -3059,7 +3242,26 @@ def _target_headers(lb_arn, listener, headers, client_ip):
     else:
         fields.insert(0, f"Root={_trace_id()}")
     out["x-amzn-trace-id"] = ";".join(fields)
+    if client_cert:
+        out.update(_mtls_headers(client_cert["leaf_der"]))
     return out
+
+
+def _mtls_headers(leaf_der):
+    """The five headers a verify listener adds, in the encoding AWS sent (us-west-2, 2026-12-17)."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    cert = x509.load_der_x509_certificate(leaf_der)
+    not_before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
+    not_after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
+    return {
+        "x-amzn-mtls-clientcert-serial-number": format(cert.serial_number, "X"),
+        "x-amzn-mtls-clientcert-issuer": cert.issuer.rfc4514_string(),
+        "x-amzn-mtls-clientcert-subject": cert.subject.rfc4514_string(),
+        "x-amzn-mtls-clientcert-validity": f"NotBefore={not_before:%Y-%m-%dT%H:%M:%SZ};NotAfter={not_after:%Y-%m-%dT%H:%M:%SZ}",
+        "x-amzn-mtls-clientcert-leaf": quote(cert.public_bytes(Encoding.PEM).decode(), safe="+=/"),
+    }
 
 
 # Listener attributes that add a response header; an empty value leaves the response alone.
@@ -3119,14 +3321,14 @@ def listeners_of(lb):
 
 
 async def dispatch_request(lb, method, path, headers, body, query_params, port=80, client_ip=None,
-                           raw_query_string=None, raw_path=None):
+                           raw_query_string=None, raw_path=None, client_cert=None):
     with _lb_scope(lb):
         return await _dispatch_request(lb, method, path, headers, body, query_params, port, client_ip,
-                                       raw_query_string, raw_path)
+                                       raw_query_string, raw_path, client_cert)
 
 
 async def _dispatch_request(lb, method, path, headers, body, query_params, port, client_ip,
-                            raw_query_string, raw_path):
+                            raw_query_string, raw_path, client_cert=None):
     lb_arn = lb["LoadBalancerArn"]
 
     candidates = [l for l in _listeners.values() if l["LoadBalancerArn"] == lb_arn]
@@ -3155,7 +3357,7 @@ async def _dispatch_request(lb, method, path, headers, body, query_params, port,
             actions = rule.get("Actions") or listener.get("DefaultActions", [])
             if actions:
                 target_headers = _target_headers(lb_arn, listener, headers,
-                                                 client_ip or get_request_client_ip())
+                                                 client_ip or get_request_client_ip(), client_cert)
                 target_host = target_headers.get("host")
                 if target_host and _lb_attr(lb_arn, "routing.http.preserve_host_header.enabled", "false") != "true":
                     target_host = _target_host_header(target_host, listener.get("Port", 80))
@@ -3170,6 +3372,369 @@ async def _dispatch_request(lb, method, path, headers, body, query_params, port,
             json.dumps({"message": "No matching ALB rule found"}).encode()), l_arn)
 
 
+# ---------------------------------------------------------------------------
+# Mutual TLS verify listeners. Each port an HTTPS verify listener uses gets a
+# TLS socket that asks the caller for a certificate, checks it against the
+# listener's trust store, and hands the request to dispatch_request with the
+# certificate. Like the IoT listener, it needs the cryptography package.
+# ---------------------------------------------------------------------------
+
+_MTLS_NO_CHECK_TIME = 0x200000  # OpenSSL's X509_V_FLAG_NO_CHECK_TIME
+_mtls_servers = {}    # port -> (listening socket, accept task)
+_mtls_sessions = {}   # port -> set of open transports
+_mtls_contexts = {}   # listener ARN -> (what the context was built from, SSLContext)
+_mtls_minted = {}     # load balancer ARN -> (cert PEM, key PEM) when its listener has no usable certificate
+_mtls_tasks = set()
+_mtls_loop = None
+_mtls_warned = False
+
+
+def _mtls_available():
+    try:
+        import cryptography  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _verify_listeners():
+    """(load balancer, listener) for every HTTPS listener in verify mode, in every account and region."""
+    found = []
+    for (account, region, _arn), listener in _listeners.all_items():
+        if (listener.get("Protocol") == "HTTPS"
+                and (listener.get("MutualAuthentication") or {}).get("Mode") == "verify"):
+            lb = _lbs.get_scoped(account, region, listener["LoadBalancerArn"])
+            if lb:
+                found.append((lb, listener))
+    return found
+
+
+async def mtls_sync():
+    """Open a TLS socket for every port a verify listener uses, and close the ones no listener uses."""
+    global _mtls_loop, _mtls_warned
+    _mtls_loop = asyncio.get_running_loop()
+    wanted = {int(listener.get("Port", 443)) for _lb, listener in _verify_listeners()}
+    if wanted and not _mtls_available():
+        if not _mtls_warned:
+            logger.warning("ELBv2 mutual TLS: the cryptography package is missing; verify listeners get no TLS socket")
+            _mtls_warned = True
+        wanted = set()
+    for port in [p for p in _mtls_servers if p not in wanted]:
+        _mtls_close(port)
+    for port in sorted(wanted - set(_mtls_servers)):
+        try:
+            sock = socket.create_server(("0.0.0.0", port))
+        except OSError as e:
+            logger.warning("ELBv2 mutual TLS: can't bind port %d (%s); its verify listener gets no TLS socket", port, e)
+            continue
+        sock.setblocking(False)
+        _mtls_servers[port] = (sock, asyncio.create_task(_mtls_accept(sock, port)))
+        logger.info("ELBv2 mutual TLS: verify listener socket on port %d", port)
+    live = {listener["ListenerArn"] for _lb, listener in _verify_listeners()}
+    for arn in [a for a in _mtls_contexts if a not in live]:
+        _mtls_contexts.pop(arn, None)
+
+
+def mtls_ports():
+    """The ports with a verify listener socket open."""
+    return sorted(_mtls_servers)
+
+
+def _mtls_close(port):
+    sock, task = _mtls_servers.pop(port)
+    task.cancel()
+    sock.close()
+    for transport in _mtls_sessions.pop(port, set()):
+        transport.abort()
+
+
+async def mtls_stop():
+    for port in list(_mtls_servers):
+        _mtls_close(port)
+    _mtls_contexts.clear()
+
+
+def _mtls_spawn(coro):
+    task = asyncio.create_task(coro)
+    _mtls_tasks.add(task)
+    task.add_done_callback(_mtls_tasks.discard)
+
+
+async def _mtls_accept(sock, port):
+    loop = asyncio.get_running_loop()
+    while True:
+        conn, addr = await loop.sock_accept(sock)
+        _mtls_spawn(_mtls_connection(conn, addr, port))
+
+
+async def _mtls_peek_client_hello(conn, timeout=10.0):
+    """The caller's first TLS record, read without taking it off the socket, or None."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        try:
+            data = conn.recv(16389, socket.MSG_PEEK)
+        except BlockingIOError:
+            data = None
+        except OSError:
+            return None
+        if data == b"":
+            return None
+        if data and len(data) >= 5:
+            if data[0] != 0x16 or len(data) >= 5 + int.from_bytes(data[3:5], "big"):
+                return data
+        if data:
+            await asyncio.sleep(0.01)
+            continue
+        ready = loop.create_future()
+        loop.add_reader(conn.fileno(), lambda: ready.done() or ready.set_result(None))
+        try:
+            await asyncio.wait_for(ready, max(deadline - loop.time(), 0))
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            loop.remove_reader(conn.fileno())
+    return None
+
+
+def _client_hello_server_name(data):
+    """The server name a TLS ClientHello asks for, or None."""
+    try:
+        if data[0] != 0x16 or data[5] != 0x01:
+            return None
+        i = 5 + 4 + 2 + 32
+        i += 1 + data[i]
+        i += 2 + int.from_bytes(data[i:i + 2], "big")
+        i += 1 + data[i]
+        end = i + 2 + int.from_bytes(data[i:i + 2], "big")
+        i += 2
+        while i + 4 <= end:
+            kind, size = int.from_bytes(data[i:i + 2], "big"), int.from_bytes(data[i + 2:i + 4], "big")
+            i += 4
+            if kind == 0:
+                length = int.from_bytes(data[i + 3:i + 5], "big")
+                return data[i + 5:i + 5 + length].decode("ascii").lower()
+            i += size
+    except (IndexError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _mtls_pick(port, server_name):
+    """The verify listener a caller reaches. On AWS each load balancer has its own address and the name never
+    refuses a caller, so a lone listener on the port serves any name; with several, the name picks one."""
+    candidates = [(lb, l) for lb, l in _verify_listeners() if int(l.get("Port", 443)) == port]
+    if len(candidates) == 1:
+        return candidates[0]
+    for lb, listener in candidates:
+        if server_name in (f"{lb['LoadBalancerName']}.alb.localhost".lower(), lb["DNSName"].lower()):
+            return lb, listener
+    return None, None
+
+
+def _mtls_server_certificate(lb, listener):
+    """The listener's ACM certificate when it was imported with its key; otherwise one minted for the load balancer."""
+    from ministack.services import acm
+
+    owner = parse_arn(listener["ListenerArn"])
+    for cert_arn in listener.get("Certificates", [])[:1]:
+        record = acm._certificates.get_scoped(owner.account_id, owner.region, cert_arn) or {}
+        if record.get("_private_key") and record.get("_pem_body"):
+            return record["_pem_body"] + (record.get("_pem_chain") or ""), record["_private_key"]
+    if lb["LoadBalancerArn"] not in _mtls_minted:
+        _mtls_minted[lb["LoadBalancerArn"]] = _mtls_mint_certificate(lb)
+    return _mtls_minted[lb["LoadBalancerArn"]]
+
+
+def _mtls_mint_certificate(lb):
+    import datetime
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    names = [f"{lb['LoadBalancerName']}.alb.localhost".lower(), lb["DNSName"].lower(), "localhost"]
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject).public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=825))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.DNSName(n) for n in names] + [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+                critical=False)
+            .sign(key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM).decode(),
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                              serialization.NoEncryption()).decode())
+
+
+def _mtls_context(lb, listener):
+    """The listener's TLS context: its server certificate, its trust store as the only anchors, and expiry
+    ignored only when IgnoreClientCertificateExpiry is set."""
+    mutual = listener["MutualAuthentication"]
+    owner = parse_arn(listener["ListenerArn"])
+    store = _trust_stores.get_scoped(owner.account_id, owner.region, mutual.get("TrustStoreArn"))
+    if not store:
+        return None
+    cert_pem, key_pem = _mtls_server_certificate(lb, listener)
+    ignore_expiry = str(mutual.get("IgnoreClientCertificateExpiry")).lower() == "true"
+    source = (store["Bundle"], cert_pem, ignore_expiry)
+    cached = _mtls_contexts.get(listener["ListenerArn"])
+    if cached and cached[0] == source:
+        return cached[1]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as fh:
+        fh.write(cert_pem + key_pem)
+    try:
+        ctx.load_cert_chain(fh.name)
+    finally:
+        os.unlink(fh.name)
+    ctx.verify_mode = ssl.CERT_OPTIONAL
+    ctx.load_verify_locations(cadata=store["Bundle"])
+    if ignore_expiry:
+        ctx.verify_flags |= _MTLS_NO_CHECK_TIME
+    _mtls_contexts[listener["ListenerArn"]] = (source, ctx)
+    return ctx
+
+
+async def _mtls_connection(conn, addr, port):
+    loop = asyncio.get_running_loop()
+    hello = await _mtls_peek_client_hello(conn)
+    lb, listener = _mtls_pick(port, _client_hello_server_name(hello) if hello else None)
+    ctx = _mtls_context(lb, listener) if listener else None
+    if ctx is None:
+        conn.close()
+        return
+    reader = asyncio.StreamReader(limit=2 ** 20)
+    protocol = asyncio.StreamReaderProtocol(reader)
+    # A second handle keeps the socket open after a failed handshake, so it can be reset rather than closed.
+    spare = conn.dup()
+    try:
+        transport, _ = await loop.connect_accepted_socket(lambda: protocol, sock=conn, ssl=ctx,
+                                                          ssl_handshake_timeout=10)
+    except (ssl.SSLError, OSError, asyncio.TimeoutError):
+        # AWS resets the connection when it refuses a certificate, untrusted or expired (us-west-2, 2026-12-17).
+        spare.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        spare.close()
+        conn.close()
+        return
+    spare.close()
+    writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+    _mtls_sessions.setdefault(port, set()).add(transport)
+    try:
+        leaf = transport.get_extra_info("ssl_object").getpeercert(binary_form=True)
+        if leaf:
+            await _mtls_serve_http(reader, writer, lb, listener, port, addr[0], leaf)
+        # No certificate: AWS finishes the handshake, then sends close_notify with no HTTP answer.
+    except (ConnectionError, ssl.SSLError, asyncio.IncompleteReadError):
+        pass
+    except Exception:
+        logger.exception("ELBv2 mutual TLS: request on port %d failed", port)
+    finally:
+        _mtls_sessions.get(port, set()).discard(transport)
+        writer.close()
+
+
+async def _h11_next(conn, reader):
+    import h11
+
+    while True:
+        event = conn.next_event()
+        if event is h11.NEED_DATA:
+            conn.receive_data(await reader.read(65536))
+            continue
+        return event
+
+
+async def _mtls_serve_http(reader, writer, lb, listener, port, client_ip, leaf):
+    """HTTP/1.1 over the verified connection, one request at a time, through the same dispatch as the gateway."""
+    import h11
+
+    conn = h11.Connection(h11.SERVER)
+    while True:
+        try:
+            request = await _h11_next(conn, reader)
+            if not isinstance(request, h11.Request):
+                return
+            body = bytearray()
+            while True:
+                event = await _h11_next(conn, reader)
+                if isinstance(event, h11.Data):
+                    body += event.data
+                elif isinstance(event, h11.EndOfMessage):
+                    break
+                else:
+                    return
+        except h11.RemoteProtocolError:
+            return
+        headers = {}
+        for name, value in request.headers:
+            key, text = name.decode("latin-1").lower(), value.decode("latin-1")
+            headers[key] = f"{headers[key]}{'; ' if key == 'cookie' else ', '}{text}" if key in headers else text
+        target = request.target.decode("latin-1")
+        raw_path, _, raw_query = target.partition("?")
+        method = request.method.decode("ascii")
+        response = await dispatch_request(lb, method, unquote(raw_path), headers, bytes(body),
+                                          parse_qs(raw_query, keep_blank_values=True), port=port, client_ip=client_ip,
+                                          raw_query_string=raw_query, raw_path=raw_path,
+                                          client_cert={"leaf_der": leaf})
+        await _mtls_write_response(conn, writer, method, response)
+        if conn.our_state is h11.MUST_CLOSE or conn.their_state is h11.MUST_CLOSE:
+            return
+        conn.start_next_cycle()
+
+
+async def _mtls_write_response(conn, writer, method, response):
+    import http
+
+    import h11
+
+    from ministack.core.responses import StreamingResponse
+
+    status, headers, body = response
+    try:
+        reason = http.HTTPStatus(status).phrase.encode()
+    except ValueError:
+        reason = b""
+    fields = [(k, str(v)) for k, v in headers.items() if k.lower() != "transfer-encoding"]
+    if isinstance(body, StreamingResponse):
+        writer.write(conn.send(h11.Response(status_code=status, headers=fields, reason=reason)))
+        closed = asyncio.Event()
+
+        async def send(message):
+            if message.get("type") != "http.response.body":
+                return
+            if message.get("body") and method != "HEAD":
+                writer.write(conn.send(h11.Data(data=message["body"])))
+            if not message.get("more_body"):
+                writer.write(conn.send(h11.EndOfMessage()))
+            await writer.drain()
+
+        async def receive():
+            await closed.wait()
+            return {"type": "http.disconnect"}
+
+        await body.runner(send, receive)
+        return
+    data = body.encode() if isinstance(body, str) else bytes(body or b"")
+    fields = [(k, v) for k, v in fields if k.lower() != "content-length"] + [("Content-Length", str(len(data)))]
+    writer.write(conn.send(h11.Response(status_code=status, headers=fields, reason=reason)))
+    if data and method != "HEAD":
+        writer.write(conn.send(h11.Data(data=data)))
+    writer.write(conn.send(h11.EndOfMessage()))
+    await writer.drain()
+
+
+def _mtls_schedule_sync():
+    """Bring the sockets in line with the listeners from any thread: reset() runs in a worker thread."""
+    if _mtls_loop is not None and not _mtls_loop.is_closed():
+        _mtls_loop.call_soon_threadsafe(lambda: _mtls_spawn(mtls_sync()))
+
+
 def reset():
     _lbs.clear()
     _tgs.clear()
@@ -3180,3 +3745,6 @@ def reset():
     _lb_attrs.clear()
     _tg_attrs.clear()
     _listener_attrs.clear()
+    _trust_stores.clear()
+    _mtls_minted.clear()
+    _mtls_schedule_sync()
