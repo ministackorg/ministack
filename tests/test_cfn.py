@@ -3610,6 +3610,71 @@ def test_cfn_kinesis_stream(cfn, kin):
         kin.describe_stream(StreamName=stream_name)
 
 
+def _kinesis_encrypted_streams_template(prefix, encryptions):
+    streams = {}
+    for logical_id, encryption in encryptions.items():
+        props = {"Name": f"{prefix}-{logical_id.lower()}", "ShardCount": 1}
+        if encryption is not None:
+            props["StreamEncryption"] = encryption
+        streams[logical_id] = {"Type": "AWS::Kinesis::Stream", "Properties": props}
+    return json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": {"StreamKey": {"Type": "AWS::KMS::Key", "Properties": {}}, **streams},
+        "Outputs": {"KeyArn": {"Value": {"Fn::GetAtt": ["StreamKey", "Arn"]}},
+                    "KeyId": {"Value": {"Ref": "StreamKey"}}},
+    })
+
+
+def test_cfn_kinesis_stream_encryption(cfn, kin):
+    # Recorded on AWS (us-east-1): the KeyId is kept as written, and adding, changing or removing
+    # StreamEncryption updates the stream in place.
+    stack_name, prefix = "cfn-t-kinesis-enc", "cfn-kinesis-enc"
+    managed = {"EncryptionType": "KMS", "KeyId": "alias/aws/kinesis"}
+    by_id = {"EncryptionType": "KMS", "KeyId": {"Ref": "StreamKey"}}
+
+    def encryption(logical_id):
+        s = kin.describe_stream_summary(StreamName=f"{prefix}-{logical_id.lower()}")["StreamDescriptionSummary"]
+        return s["EncryptionType"], s.get("KeyId")
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_kinesis_encrypted_streams_template(prefix, {
+        "Plain": None,
+        "CmkArn": {"EncryptionType": "KMS", "KeyId": {"Fn::GetAtt": ["StreamKey", "Arn"]}},
+        "CmkId": by_id,
+        "Managed": managed,
+    }))
+    stack = _wait_stack(cfn, stack_name)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+        streams = ("Plain", "CmkArn", "CmkId", "Managed")
+        assert {s: encryption(s) for s in streams} == {
+            "Plain": ("NONE", None),
+            "CmkArn": ("KMS", outputs["KeyArn"]),
+            "CmkId": ("KMS", outputs["KeyId"]),
+            "Managed": ("KMS", "alias/aws/kinesis"),
+        }
+        for s in streams:
+            kin.put_record(StreamName=f"{prefix}-{s.lower()}", Data=b"before", PartitionKey="k")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_kinesis_encrypted_streams_template(prefix, {
+            "Plain": managed, "CmkArn": managed, "CmkId": by_id, "Managed": None}))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert {s: encryption(s) for s in streams} == {
+            "Plain": ("KMS", "alias/aws/kinesis"),
+            "CmkArn": ("KMS", "alias/aws/kinesis"),
+            "CmkId": ("KMS", outputs["KeyId"]),
+            "Managed": ("NONE", None),
+        }
+        for s in streams:
+            iterator = kin.get_shard_iterator(StreamName=f"{prefix}-{s.lower()}", ShardId="shardId-000000000000",
+                                              ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
+            assert [r["Data"] for r in kin.get_records(ShardIterator=iterator)["Records"]] == [b"before"], s
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
 def _kinesis_stream_policy_template(stream_name, actions, resource=None):
     """A stream and the AWS::Kinesis::ResourcePolicy CDK's Stream.grantRead(AccountPrincipal)
     synthesizes for it."""
@@ -20084,7 +20149,10 @@ def test_cfn_opensearch_domain_create_update_replace_and_idempotent_delete(
     assert status["EngineVersion"] == "OpenSearch_2.17"
     assert status["ClusterConfig"]["InstanceCount"] == 2
     assert status["EBSOptions"]["VolumeSize"] == 10
-    assert status["AdvancedOptions"] == {}
+    assert status["AdvancedOptions"] == {
+        "override_main_response_version": "false",
+        "rest.action.multi.allow_explicit_index": "true",
+    }
     assert status["OffPeakWindowOptions"] == {"Enabled": False}
     tags = opensearch.list_tags(ARN=expected_arn)["TagList"]
     assert _template_tags({t["Key"]: t["Value"] for t in tags}) == {
