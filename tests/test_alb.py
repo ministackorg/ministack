@@ -1109,6 +1109,27 @@ def test_elbv2_dataplane_forwards_the_client_host_header(elbv2):
         _stop_server(server)
 
 
+def test_elbv2_dataplane_strips_caller_sent_mtls_headers(elbv2):
+    """A caller can't forge the mutual TLS headers: AWS removes every caller-sent X-Amzn-Mtls-* header on a plain
+    HTTP listener and keeps the rest. Observed on AWS (us-west-2, 2026-12-17)."""
+    server = _start_echo_server()
+    lb_name = "dp-alb-mtls-strip"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    try:
+        req = _req.Request(f"{_endpoint}/_alb/{lb_name}/", headers={
+            "X-Amzn-Mtls-Clientcert-Leaf": "forged-leaf",
+            "X-Amzn-Mtls-Clientcert": "forged-chain",
+            "X-Amzn-Mtls-Clientcert-Subject": "CN=forged",
+            "X-Some-Other": "kept",
+        })
+        received = json.loads(_req.urlopen(req).read())["headers"]
+        assert not [name for name in received if name.startswith("x-amzn-mtls-")]
+        assert received["x-some-other"] == ["kept"]
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
 def test_elbv2_dataplane_https_target_group_speaks_tls_without_validating(elbv2):
     """An HTTPS target group reaches its target over TLS and accepts a certificate it cannot validate."""
     server = _start_echo_server(tls=True)
@@ -4161,3 +4182,456 @@ def test_elbv2_lambda_target_group_refuses_a_second_target(elbv2, lam):
                 lam.delete_function(FunctionName=f"lambda-one-target-{tag}")
             except ClientError:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Mutual TLS. Expected answers are the ones AWS gave (us-west-2, 2026-12-17).
+# ---------------------------------------------------------------------------
+
+def _mtls_cert(common_name, issuer=None, ca=False, ec=False, days=1, expired=False, san_uri=None):
+    """A certificate and its key. With no issuer it signs itself."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec as _ec
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = _ec.generate_private_key(_ec.SECP256R1()) if ec else rsa.generate_private_key(65537, 2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    issuer_cert, issuer_key = issuer if issuer else (None, key)
+    start = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0) - datetime.timedelta(minutes=5)
+    if expired:
+        start -= datetime.timedelta(days=days + 30)
+    builder = (x509.CertificateBuilder()
+               .subject_name(name)
+               .issuer_name(issuer_cert.subject if issuer_cert else name)
+               .public_key(key.public_key())
+               .serial_number(x509.random_serial_number())
+               .not_valid_before(start)
+               .not_valid_after(start + datetime.timedelta(days=days))
+               .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True))
+    if ca:
+        builder = builder.add_extension(x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False, data_encipherment=False,
+            key_agreement=False, key_cert_sign=True, crl_sign=True, encipher_only=False, decipher_only=False),
+            critical=True)
+    else:
+        builder = builder.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+    if san_uri:
+        builder = builder.add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(san_uri)]),
+                                        critical=False)
+    return builder.sign(issuer_key, hashes.SHA256()), key
+
+
+def _mtls_pem(*certs):
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    return "".join(c.public_bytes(Encoding.PEM).decode() for c in certs)
+
+
+def _mtls_bucket(s3, objects):
+    bucket = f"mtls-{_uuid_mod.uuid4().hex[:10]}"
+    s3.create_bucket(Bucket=bucket)
+    for key, body in objects.items():
+        s3.put_object(Bucket=bucket, Key=key, Body=body.encode())
+    return bucket
+
+
+def _mtls_error(call, **kwargs):
+    with pytest.raises(ClientError) as raised:
+        call(**kwargs)
+    return raised.value.response["Error"]["Code"], raised.value.response["Error"]["Message"]
+
+
+def _free_port():
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_elbv2_trust_store_round_trip_and_captured_errors(elbv2, s3):
+    ca_a, _ = _mtls_cert("ca-a", ca=True)
+    ca_b, _ = _mtls_cert("ca-b", ca=True)
+    bucket = _mtls_bucket(s3, {
+        "one.pem": _mtls_pem(ca_a),
+        "two.pem": _mtls_pem(ca_a) + "\n" + _mtls_pem(ca_b),
+        "junk.pem": "not a certificate\n",
+    })
+    name = f"ts-{_uuid_mod.uuid4().hex[:8]}"
+    created = elbv2.create_trust_store(Name=name, CaCertificatesBundleS3Bucket=bucket,
+                                       CaCertificatesBundleS3Key="one.pem",
+                                       Tags=[{"Key": "team", "Value": "edge"}])["TrustStores"][0]
+    arn = created["TrustStoreArn"]
+    assert re.fullmatch(rf"arn:aws:elasticloadbalancing:us-east-1:\d{{12}}:truststore/{name}/[0-9a-f]{{16}}", arn)
+    assert (created["Status"], created["NumberOfCaCertificates"], created["TotalRevokedEntries"]) == ("CREATING", 1, 0)
+    try:
+        assert elbv2.describe_trust_stores(TrustStoreArns=[arn])["TrustStores"][0]["Status"] == "ACTIVE"
+        assert elbv2.describe_trust_stores(Names=[name])["TrustStores"][0]["TrustStoreArn"] == arn
+        assert elbv2.describe_tags(ResourceArns=[arn])["TagDescriptions"][0]["Tags"] == [{"Key": "team", "Value": "edge"}]
+
+        create = elbv2.create_trust_store
+        assert _mtls_error(create, Name=name, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "DuplicateTrustStoreName", f"A trust store with the name '{name}' already exists")
+        assert _mtls_error(create, Name="bad_name!", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "ValidationError", "1 validation error detected: Value 'bad_name!' at 'name' failed to satisfy constraint: "
+                               "Member must satisfy regular expression pattern: ^([a-zA-Z0-9]+-)*[a-zA-Z0-9]+$")
+        assert _mtls_error(create, Name="a" * 33, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem") == (
+            "ValidationError", f"1 validation error detected: Value '{'a' * 33}' at 'name' failed to satisfy "
+                               "constraint: Member must have length less than or equal to 32")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="missing.pem") == (
+            "CaCertificatesBundleNotFound", "Provided CA certificate bundle was not found")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="one.pem",
+                           CaCertificatesBundleS3ObjectVersion="3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY") == (
+            "CaCertificatesBundleNotFound", "Provided bucket, key, or version is not in right format")
+        assert _mtls_error(create, Name=f"{name}-x", CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="junk.pem") == (
+            "InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+
+        unknown = arn[:-16] + "0" * 16
+        assert _mtls_error(elbv2.describe_trust_stores, TrustStoreArns=[unknown]) == (
+            "TrustStoreNotFound", f"Trust store ARN '{unknown}' not found")
+        assert _mtls_error(elbv2.describe_trust_stores, Names=["nosuch"]) == (
+            "TrustStoreNotFound", "Trust store name 'nosuch' not found")
+
+        # A blank line between certificates is accepted, as AWS accepted it.
+        modified = elbv2.modify_trust_store(TrustStoreArn=arn, CaCertificatesBundleS3Bucket=bucket,
+                                            CaCertificatesBundleS3Key="two.pem")["TrustStores"][0]
+        assert (modified["Status"], modified["NumberOfCaCertificates"]) == ("ACTIVE", 2)
+        assert _mtls_error(elbv2.modify_trust_store, TrustStoreArn=arn, CaCertificatesBundleS3Bucket=bucket,
+                           CaCertificatesBundleS3Key="junk.pem") == (
+            "InvalidCaCertificatesBundle", "CA certificate bundle does not contain any certificates")
+
+        location = elbv2.get_trust_store_ca_certificates_bundle(TrustStoreArn=arn)["Location"]
+        fetched = urlparse(location)
+        assert fetched.path.endswith(f"/{name}/{arn[-16:]}/cacertificatesbundle")
+        assert _req.urlopen(f"{_endpoint}{fetched.path}").read().decode() == _mtls_pem(ca_a) + "\n" + _mtls_pem(ca_b)
+    finally:
+        elbv2.delete_trust_store(TrustStoreArn=arn)
+    assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=arn) == (
+        "TrustStoreNotFound", f"Trust store ARN '{arn}' not found")
+
+
+def test_elbv2_listener_mutual_authentication_checks_its_trust_store(elbv2, s3):
+    ca, _ = _mtls_cert("ca-listener", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    store = elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                                     CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+    lb_arn = elbv2.create_load_balancer(Name=f"mtls-chk-{_uuid_mod.uuid4().hex[:6]}")["LoadBalancers"][0]["LoadBalancerArn"]
+    listener = None
+    try:
+        listener = elbv2.create_listener(
+            LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=_free_port(),
+            DefaultActions=[{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}],
+            MutualAuthentication={"Mode": "verify", "TrustStoreArn": store})["Listeners"][0]
+        assert listener["MutualAuthentication"] == {
+            "Mode": "verify", "TrustStoreArn": store, "IgnoreClientCertificateExpiry": False,
+            "TrustStoreAssociationStatus": "active", "AdvertiseTrustStoreCaNames": "off"}
+        l_arn = listener["ListenerArn"]
+
+        modify = elbv2.modify_listener
+        unknown = store[:-16] + "0123456789abcdef"
+        assert _mtls_error(modify, ListenerArn=l_arn, MutualAuthentication={"Mode": "verify"}) == (
+            "ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+        assert _mtls_error(modify, ListenerArn=l_arn,
+                           MutualAuthentication={"Mode": "passthrough", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+        unknown = store[:-16] + "0123456789abcdef"
+        assert _mtls_error(modify, ListenerArn=l_arn,
+                           MutualAuthentication={"Mode": "verify", "TrustStoreArn": unknown}) == (
+            "TrustStoreNotFound", f"Trust store '{unknown}' not found")
+        assert _mtls_error(elbv2.delete_trust_store, TrustStoreArn=store) == (
+            "TrustStoreInUse", f"Trust store with ARN '{store}' is currently associated")
+        assert elbv2.describe_trust_store_associations(TrustStoreArn=store)["TrustStoreAssociations"] == [
+            {"ResourceArn": lb_arn}]
+        assert _mtls_error(elbv2.describe_trust_store_associations, TrustStoreArn=unknown) == (
+            "TrustStoreNotFound", f"Trust store ARN '{unknown}' not found")
+
+        create = elbv2.create_listener
+        listener_args = {"LoadBalancerArn": lb_arn, "Protocol": "HTTPS", "Port": _free_port(),
+                         "DefaultActions": [{"Type": "fixed-response", "FixedResponseConfig": {"StatusCode": "200"}}]}
+        assert _mtls_error(create, **listener_args, MutualAuthentication={"Mode": "verify"}) == (
+            "ValidationError", "Mutual Authentication mode verify requires a trust store arn")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "passthrough", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode passthrough does not support trust store arn")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "verify", "TrustStoreArn": unknown}) == (
+            "TrustStoreNotFound", f"Trust store '{unknown}' not found")
+        assert _mtls_error(create, **listener_args,
+                           MutualAuthentication={"Mode": "off", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication mode off does not support trust store arn")
+        http_args = {**listener_args, "Protocol": "HTTP"}
+        assert _mtls_error(create, **http_args, MutualAuthentication={"Mode": "verify", "TrustStoreArn": store}) == (
+            "ValidationError", "Mutual Authentication cannot be set for non secure listeners")
+        assert _mtls_error(create, **http_args, MutualAuthentication={"Mode": "passthrough"}) == (
+            "ValidationError", "Mutual Authentication cannot be set for non secure listeners")
+
+        plain = create(**listener_args)["Listeners"][0]
+        assert "MutualAuthentication" not in plain
+        described = elbv2.describe_listeners(ListenerArns=[plain["ListenerArn"]])["Listeners"][0]
+        assert described["MutualAuthentication"] == {"Mode": "off"}
+        elbv2.delete_listener(ListenerArn=plain["ListenerArn"])
+
+        moved = modify(ListenerArn=l_arn, MutualAuthentication={"Mode": "passthrough"})["Listeners"][0]
+        assert moved["MutualAuthentication"] == {"Mode": "passthrough"}
+        elbv2.delete_trust_store(TrustStoreArn=store)
+        store = None
+    finally:
+        if listener:
+            elbv2.delete_listener(ListenerArn=listener["ListenerArn"])
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        if store:
+            elbv2.delete_trust_store(TrustStoreArn=store)
+
+
+def test_elbv2_trust_stores_stay_in_their_account_and_region(elbv2, s3):
+    import boto3
+
+    ca, _ = _mtls_cert("ca-scope", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    name = f"ts-{_uuid_mod.uuid4().hex[:8]}"
+    arn = elbv2.create_trust_store(Name=name, CaCertificatesBundleS3Bucket=bucket,
+                                   CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+    west = boto3.client("elbv2", endpoint_url=_endpoint, aws_access_key_id="test",
+                        aws_secret_access_key="test", region_name="us-west-2")
+    other = boto3.client("elbv2", endpoint_url=_endpoint, aws_access_key_id="111122223333",
+                         aws_secret_access_key="test", region_name="us-east-1")
+    try:
+        for client in (west, other):
+            assert arn not in [t["TrustStoreArn"] for t in client.describe_trust_stores()["TrustStores"]]
+            assert _mtls_error(client.describe_trust_stores, Names=[name])[0] == "TrustStoreNotFound"
+    finally:
+        elbv2.delete_trust_store(TrustStoreArn=arn)
+
+
+def test_elbv2_reset_clears_trust_stores(elbv2, s3):
+    ca, _ = _mtls_cert("ca-reset", ca=True)
+    bucket = _mtls_bucket(s3, {"ca.pem": _mtls_pem(ca)})
+    elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                             CaCertificatesBundleS3Key="ca.pem")
+    _req.urlopen(_req.Request(f"{_endpoint}/_ministack/reset", data=b"", method="POST"))
+    assert elbv2.describe_trust_stores()["TrustStores"] == []
+
+
+def _mtls_serial(serial):
+    digits = format(serial, "X")
+    return digits.zfill(len(digits) + len(digits) % 2)
+
+
+def test_elbv2_mtls_serial_number_keeps_whole_bytes():
+    from ministack.services.alb import _mtls_serial_hex
+
+    # AWS sent 09B4A783... and 0F048FDF... for 39-digit serials.
+    assert _mtls_serial_hex(0x9B4A783C52F714E32DF774FF9475E1AFF97780A) == "09B4A783C52F714E32DF774FF9475E1AFF97780A"
+    assert _mtls_serial_hex(0x2C86AFB36F1816D258295480479D565E37C20998) == "2C86AFB36F1816D258295480479D565E37C20998"
+    assert _mtls_serial_hex(0x3A5B1) == "03A5B1"
+
+
+def _mtls_expected_headers(cert):
+    """The five verify headers for a certificate, in the encoding AWS sent."""
+    from urllib.parse import quote
+
+    return {
+        "x-amzn-mtls-clientcert-serial-number": [_mtls_serial(cert.serial_number)],
+        "x-amzn-mtls-clientcert-issuer": [cert.issuer.rfc4514_string()],
+        "x-amzn-mtls-clientcert-subject": [cert.subject.rfc4514_string()],
+        "x-amzn-mtls-clientcert-validity": [
+            f"NotBefore={cert.not_valid_before_utc:%Y-%m-%dT%H:%M:%SZ};"
+            f"NotAfter={cert.not_valid_after_utc:%Y-%m-%dT%H:%M:%SZ}"],
+        "x-amzn-mtls-clientcert-leaf": [quote(_mtls_pem(cert), safe="+=/")],
+    }
+
+
+def _mtls_headers_received(received):
+    return {k: v for k, v in received.items() if k.startswith("x-amzn-mtls-")}
+
+
+def _mtls_call(port, pair=None, chain=(), headers=None, server_name="localhost"):
+    """One HTTPS request to a verify listener. Returns (status line, headers the target got), ("closed", None) when
+    the handshake finished and the server closed with no answer, or ("refused", reason) when the certificate was
+    refused. With TLS 1.3 the client finishes its side first and learns of the refusal on its first read."""
+    import socket
+    import ssl
+    import tempfile
+
+    from cryptography.hazmat.primitives import serialization
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if pair:
+        cert, key = pair
+        with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as fh:
+            fh.write(_mtls_pem(cert, *chain) + key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()).decode())
+        ctx.load_cert_chain(fh.name)
+        os.unlink(fh.name)
+    raw = socket.create_connection((urlparse(_endpoint).hostname, port), timeout=10)
+    try:
+        tls = ctx.wrap_socket(raw, server_hostname=server_name)
+    except (ssl.SSLError, ConnectionError) as e:
+        raw.close()
+        return "refused", repr(e)
+    try:
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+        tls.sendall(f"GET /mtls HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n{extra}\r\n".encode())
+        data = b""
+        while True:
+            chunk = tls.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except (ssl.SSLError, ConnectionError) as e:
+        return "refused", repr(e)
+    finally:
+        tls.close()
+    if not data:
+        return "closed", None
+    head, _, body = data.partition(b"\r\n\r\n")
+    return head.split(b"\r\n")[0].decode(), json.loads(body)["headers"]
+
+
+@pytest.fixture
+def mtls_listener(elbv2, s3):
+    """A load balancer whose HTTPS listener in verify mode forwards to an echo target. Call it with the bundle."""
+    made = []
+
+    def make(bundle_pem, ignore_expiry=False):
+        server = _start_echo_server()
+        bucket = _mtls_bucket(s3, {"ca.pem": bundle_pem})
+        store = elbv2.create_trust_store(Name=f"ts-{_uuid_mod.uuid4().hex[:8]}", CaCertificatesBundleS3Bucket=bucket,
+                                         CaCertificatesBundleS3Key="ca.pem")["TrustStores"][0]["TrustStoreArn"]
+        lb_name = f"mtls-{_uuid_mod.uuid4().hex[:6]}"
+        lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+        port = _free_port()
+        verify_arn = elbv2.create_listener(
+            LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=port,
+            DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+            MutualAuthentication={"Mode": "verify", "TrustStoreArn": store,
+                                  "IgnoreClientCertificateExpiry": ignore_expiry})["Listeners"][0]["ListenerArn"]
+        made.append((server, store, lb_arn, tg_arn, l_arn, verify_arn))
+        return {"port": port, "listener": verify_arn, "store": store, "lb_name": lb_name}
+
+    yield make
+    for server, store, lb_arn, tg_arn, l_arn, verify_arn in made:
+        elbv2.delete_listener(ListenerArn=verify_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        elbv2.delete_trust_store(TrustStoreArn=store)
+        _stop_server(server)
+
+
+def test_elbv2_mtls_verify_forwards_a_trusted_certificate_in_the_five_headers(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    client = _mtls_cert("client-a", issuer=ca)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    status, received = _mtls_call(listener["port"], client)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(client[0])
+
+
+def test_elbv2_mtls_verify_refuses_another_authoritys_certificate(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    stranger = _mtls_cert("client-b", issuer=_mtls_cert("ca-other", ca=True))
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"], stranger)[0] == "refused"
+
+
+def test_elbv2_mtls_verify_closes_a_caller_with_no_certificate_without_answering(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"]) == ("closed", None)
+
+
+def test_elbv2_mtls_verify_refuses_an_expired_certificate_unless_expiry_is_ignored(elbv2, mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    expired = _mtls_cert("client-old", issuer=ca, expired=True)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    assert _mtls_call(listener["port"], expired)[0] == "refused"
+    elbv2.modify_listener(ListenerArn=listener["listener"], MutualAuthentication={
+        "Mode": "verify", "TrustStoreArn": listener["store"], "IgnoreClientCertificateExpiry": True})
+    status, received = _mtls_call(listener["port"], expired)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(expired[0])
+
+
+def test_elbv2_mtls_mode_off_opens_no_socket_and_adds_no_header(elbv2):
+    import socket
+
+    server = _start_echo_server()
+    lb_name = f"mtls-off-{_uuid_mod.uuid4().hex[:6]}"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", server.server_address[1])
+    port = _free_port()
+    off_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTPS", Port=port,
+                                    DefaultActions=[{"Type": "forward", "TargetGroupArn": tg_arn}],
+                                    MutualAuthentication={"Mode": "off"})["Listeners"][0]["ListenerArn"]
+    try:
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection((urlparse(_endpoint).hostname, port), timeout=5).close()
+        received = json.loads(_req.urlopen(f"{_endpoint}/_alb/{lb_name}/").read())["headers"]
+        assert _mtls_headers_received(received) == {}
+    finally:
+        elbv2.delete_listener(ListenerArn=off_arn)
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        _stop_server(server)
+
+
+def test_elbv2_mtls_verify_replaces_forged_headers_with_the_real_ones(mtls_listener):
+    ca = _mtls_cert("ca-trusted", ca=True)
+    client = _mtls_cert("client-a", issuer=ca)
+    listener = mtls_listener(_mtls_pem(ca[0]))
+    status, received = _mtls_call(listener["port"], client, headers={
+        "X-Amzn-Mtls-Clientcert-Leaf": "forged-leaf", "X-Amzn-Mtls-Clientcert": "forged-chain",
+        "X-Amzn-Mtls-Clientcert-Subject": "CN=forged", "X-Amzn-Mtls-Clientcert-Serial-Number": "00FORGED"})
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(client[0])
+
+
+def _step_shaped_chain():
+    """root -> intermediate -> 24-hour ECDSA P-256 client certificate with a spiffe:// name: what step-ca issues."""
+    root = _mtls_cert("Capture Root CA", ca=True, ec=True, days=3650)
+    intermediate = _mtls_cert("Capture Intermediate CA", issuer=root, ca=True, ec=True, days=3650)
+    leaf = _mtls_cert("client-a", issuer=intermediate, ec=True, days=1, san_uri="spiffe://capture.test/client-a")
+    return root, intermediate, leaf
+
+
+def test_elbv2_mtls_verify_step_chain_carries_identity_and_hash_in_the_leaf(mtls_listener):
+    import hashlib
+    from urllib.parse import unquote
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    root, intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0]))
+    status, received = _mtls_call(listener["port"], leaf, chain=(intermediate[0],))
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(leaf[0])
+    forwarded = x509.load_pem_x509_certificate(unquote(received["x-amzn-mtls-clientcert-leaf"][0]).encode())
+    names = forwarded.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert names.get_values_for_type(x509.UniformResourceIdentifier) == ["spiffe://capture.test/client-a"]
+    assert (hashlib.sha256(forwarded.public_bytes(Encoding.DER)).hexdigest()
+            == hashlib.sha256(leaf[0].public_bytes(Encoding.DER)).hexdigest())
+
+
+def test_elbv2_mtls_verify_refuses_a_leaf_without_its_intermediate(mtls_listener):
+    root, _intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0]))
+    assert _mtls_call(listener["port"], leaf)[0] == "refused"
+
+
+def test_elbv2_mtls_verify_accepts_a_lone_leaf_when_the_store_holds_its_intermediate(mtls_listener):
+    root, intermediate, leaf = _step_shaped_chain()
+    listener = mtls_listener(_mtls_pem(root[0], intermediate[0]))
+    status, received = _mtls_call(listener["port"], leaf)
+    assert status == "HTTP/1.1 200 OK"
+    assert _mtls_headers_received(received) == _mtls_expected_headers(leaf[0])

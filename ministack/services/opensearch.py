@@ -113,6 +113,45 @@ _OPTIONAL_DOMAIN_OPTIONS = (
     "EngineMode",
 )
 
+_UPDATABLE_DOMAIN_OPTIONS = frozenset({
+    "ClusterConfig",
+    "EBSOptions",
+    "AccessPolicies",
+    "SnapshotOptions",
+    "VPCOptions",
+    "CognitoOptions",
+    "AdvancedOptions",
+    "DomainEndpointOptions",
+    "AdvancedSecurityOptions",
+    "EncryptionAtRestOptions",
+    "NodeToNodeEncryptionOptions",
+    "AutoTuneOptions",
+    "OffPeakWindowOptions",
+    "SoftwareUpdateOptions",
+    *_OPTIONAL_DOMAIN_OPTIONS,
+})
+
+# Options whose modification triggers a Blue/Green deployment on AWS OpenSearch.
+_ALWAYS_BLUE_GREEN_OPTIONS = frozenset({
+    "VPCOptions",
+    "CognitoOptions",
+    "EncryptionAtRestOptions",
+    "NodeToNodeEncryptionOptions",
+    "AdvancedSecurityOptions",
+    "AdvancedOptions",
+    "IPAddressType",
+    "IdentityCenterOptions",
+    "AIMLOptions",
+    "DeploymentStrategyOptions",
+})
+
+_DYNAMIC_CLUSTER_CONFIG_KEYS = frozenset({
+    "InstanceCount",
+    "WarmCount",
+    "DedicatedMasterCount",
+    "DedicatedMasterType",
+})
+
 # AWS allows lowercase letters, digits, hyphens; first character must be
 # lowercase letter; 3-28 chars.
 _NAME_RE = re.compile(r"^[a-z][a-z0-9\-]{2,27}$")
@@ -284,29 +323,29 @@ def _resolve_taggable_opensearch_arn(arn):
     try:
         spec = parse_arn(arn)
     except ArnParseError:
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
+        return None, _error(400, "ValidationException", "Invalid ARN format.")
 
-    if (
-        spec.partition != "aws"
-        or spec.service != "es"
-        or spec.region != get_region()
-        or spec.account_id != get_account_id()
-    ):
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
-
+    expected_scope = ("aws", "es", get_region(), get_account_id())
+    actual_scope = (spec.partition, spec.service, spec.region, spec.account_id)
     prefix = "domain/"
-    if not spec.resource.startswith(prefix):
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
+    if actual_scope != expected_scope or not spec.resource.startswith(prefix):
+        return None, _error(400, "ValidationException", "Invalid ARN provided.")
 
     name = spec.resource[len(prefix):]
     rec = _domains.get(name)
     if not rec or rec.get("ARN") != arn:
-        return None, _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return None, _error(400, "ValidationException", "Invalid ARN. Domain not found.")
     return arn, None
 
 
 def _engine_type(version: str) -> str:
     return "Elasticsearch" if version.lower().startswith("elasticsearch") else "OpenSearch"
+
+
+def _default_processing_status(rec: dict) -> str:
+    if rec.get("Deleted"):
+        return "Deleting"
+    return "Creating" if rec.get("Processing") else "Active"
 
 
 def _public(d: dict) -> dict:
@@ -320,6 +359,7 @@ def _public(d: dict) -> dict:
         advanced_security.pop("MasterUserOptions", None)
     if not out.get("VPCOptions"):
         out.pop("VPCOptions", None)
+    out.setdefault("DomainProcessingStatus", _default_processing_status(out))
     return out
 
 
@@ -614,6 +654,7 @@ def _default_cluster_config(override=None):
         "ZoneAwarenessEnabled": False,
         "WarmEnabled": False,
         "ColdStorageOptions": {"Enabled": False},
+        "MultiAZWithStandbyEnabled": False,
     }
     if override:
         base.update(override)
@@ -624,7 +665,140 @@ def _default_ebs_options(override=None):
     base = {"EBSEnabled": True, "VolumeType": "gp3", "VolumeSize": 10}
     if override:
         base.update(override)
+    return _normalise_ebs_options(base)
+
+
+def _normalise_ebs_options(ebs):
+    """gp3 carries its 3000 IOPS / 125 MiB/s baseline; other types drop what they don't use."""
+    volume_type = ebs.get("VolumeType")
+    if volume_type == "gp3":
+        ebs.setdefault("Iops", 3000)
+        ebs.setdefault("Throughput", 125)
+    elif volume_type in ("gp2", "standard"):
+        ebs.pop("Iops", None)
+        ebs.pop("Throughput", None)
+    elif volume_type in ("io1", "io2"):
+        ebs.pop("Throughput", None)
+    return ebs
+
+
+# Instance type -> (min GiB, max gp2 GiB, max gp3 GiB), OpenSearch Service EBS volume size quotas.
+_EBS_VOLUME_LIMITS = {
+    "t2.micro": (10, 35, None), "t2.small": (10, 35, None), "t2.medium": (10, 35, None),
+    "t3.small": (10, 100, 100), "t3.medium": (10, 200, 200), "m3.medium": (10, 100, None),
+    "m3.large": (10, 512, None), "m3.xlarge": (10, 512, None), "m3.2xlarge": (10, 512, None),
+    "m4.large": (10, 512, None), "m4.xlarge": (10, 1024, None), "m4.2xlarge": (10, 1536, None),
+    "m4.4xlarge": (10, 1536, None), "m4.10xlarge": (10, 1536, None), "m5.large": (10, 512, 1024),
+    "m5.xlarge": (10, 1024, 2048), "m5.2xlarge": (10, 1536, 3072), "m5.4xlarge": (10, 3072, 6144),
+    "m5.12xlarge": (10, 9216, 18432), "m6g.large": (10, 512, 1024), "m6g.xlarge": (10, 1024, 2048),
+    "m6g.2xlarge": (10, 1536, 3072), "m6g.4xlarge": (10, 3072, 6144),
+    "m6g.8xlarge": (10, 6144, 12288), "m6g.12xlarge": (10, 9216, 18432),
+    "c4.large": (10, 100, None), "c4.xlarge": (10, 512, None), "c4.2xlarge": (10, 1024, None),
+    "c4.4xlarge": (10, 1536, None), "c4.8xlarge": (10, 1536, None), "c5.large": (10, 256, 256),
+    "c5.xlarge": (10, 512, 512), "c5.2xlarge": (10, 1024, 1024), "c5.4xlarge": (10, 1536, 1536),
+    "c5.9xlarge": (10, 3584, 3584), "c5.18xlarge": (10, 7168, 7168), "c6g.large": (10, 256, 256),
+    "c6g.xlarge": (10, 512, 512), "c6g.2xlarge": (10, 1024, 1024), "c6g.4xlarge": (10, 1536, 1536),
+    "c6g.8xlarge": (10, 3072, 3072), "c6g.12xlarge": (10, 4608, 4608), "r3.large": (10, 512, None),
+    "r3.xlarge": (10, 512, None), "r3.2xlarge": (10, 512, None), "r3.4xlarge": (10, 512, None),
+    "r3.8xlarge": (10, 512, None), "r4.large": (10, 1024, None), "r4.xlarge": (10, 1536, None),
+    "r4.2xlarge": (10, 1536, None), "r4.4xlarge": (10, 1536, None), "r4.8xlarge": (10, 1536, None),
+    "r4.16xlarge": (10, 1536, None), "r5.large": (10, 1024, 2048), "r5.xlarge": (10, 1536, 3072),
+    "r5.2xlarge": (10, 3072, 6144), "r5.4xlarge": (10, 6144, 12288),
+    "r5.12xlarge": (10, 12288, 24576), "r6g.large": (10, 1024, 2048),
+    "r6g.xlarge": (10, 1536, 3072), "r6g.2xlarge": (10, 3072, 6144),
+    "r6g.4xlarge": (10, 6144, 12288), "r6g.8xlarge": (10, 8192, 16384),
+    "r6g.12xlarge": (10, 12288, 24576), "i2.xlarge": (10, 512, None), "i2.2xlarge": (10, 512, None),
+    "or1.medium": (20, None, 768), "or1.large": (20, None, 1532), "or1.xlarge": (20, None, 3072),
+    "or1.2xlarge": (20, None, 6144), "or1.4xlarge": (20, None, 12288),
+    "or1.8xlarge": (20, None, 16384), "or1.12xlarge": (20, None, 24576),
+    "or1.16xlarge": (20, None, 36864), "or2.medium": (20, None, 768), "or2.large": (20, None, 1532),
+    "or2.xlarge": (20, None, 3072), "or2.2xlarge": (20, None, 6144),
+    "or2.4xlarge": (20, None, 12288), "or2.8xlarge": (20, None, 16384),
+    "or2.12xlarge": (20, None, 24576), "or2.16xlarge": (20, None, 36864),
+    "om2.large": (20, None, 768), "om2.xlarge": (20, None, 2048), "om2.2xlarge": (20, None, 3072),
+    "om2.4xlarge": (20, None, 6144), "om2.8xlarge": (20, None, 12288),
+    "om2.12xlarge": (20, None, 18432), "om2.16xlarge": (20, None, 24576),
+    "C7g.large": (10, None, 256), "C7g.xlarge": (10, None, 512), "C7g.2xlarge": (10, None, 1024),
+    "C7g.4xlarge": (10, None, 1536), "C7g.8xlarge": (10, None, 3072),
+    "C7g.12xlarge": (10, None, 4608), "C7g.16xlarge": (10, None, 6144),
+    "M7g.medium": (10, None, 512), "M7g.large": (10, None, 768), "M7g.xlarge": (10, None, 2048),
+    "M7g.2xlarge": (10, None, 3072), "M7g.4xlarge": (10, None, 6144),
+    "M7g.8xlarge": (10, None, 12288), "M7g.12xlarge": (10, None, 18432),
+    "M7g.16xlarge": (10, None, 24576), "R7g.medium": (10, None, 768), "R7g.large": (10, None, 1536),
+    "R7g.xlarge": (10, None, 3072), "R7g.2xlarge": (10, None, 6144),
+    "R7g.4xlarge": (10, None, 12288), "R7g.8xlarge": (10, None, 16384),
+    "R7g.12xlarge": (10, None, 24576), "R7g.16xlarge": (10, None, 36864),
+    "c7i.large": (10, None, 256), "c7i.xlarge": (10, None, 512), "c7i.2xlarge": (10, None, 1024),
+    "c7i.4xlarge": (10, None, 1536), "c7i.8xlarge": (10, None, 3072),
+    "c7i.12xlarge": (10, None, 4608), "c7i.16xlarge": (10, None, 6144),
+    "m7i.large": (10, None, 768), "m7i.xlarge": (10, None, 2048), "m7i.2xlarge": (10, None, 3072),
+    "m7i.4xlarge": (10, None, 6144), "m7i.8xlarge": (10, None, 12288),
+    "m7i.12xlarge": (10, None, 18432), "m7i.16xlarge": (10, None, 24576),
+    "r7i.large": (10, None, 1536), "r7i.xlarge": (10, None, 3072), "r7i.2xlarge": (10, None, 6144),
+    "r7i.4xlarge": (10, None, 12288), "r7i.8xlarge": (10, None, 16384),
+    "r7i.12xlarge": (10, None, 24576),
+    "c8g.large": (10, None, 256), "c8g.xlarge": (10, None, 512), "c8g.2xlarge": (10, None, 1024),
+    "c8g.4xlarge": (10, None, 1536), "c8g.8xlarge": (10, None, 3072),
+    "c8g.12xlarge": (10, None, 4608), "c8g.16xlarge": (10, None, 6144),
+    "m8g.medium": (10, None, 512), "m8g.large": (10, None, 768), "m8g.xlarge": (10, None, 2048),
+    "m8g.2xlarge": (10, None, 3072), "m8g.4xlarge": (10, None, 6144),
+    "m8g.8xlarge": (10, None, 12288), "m8g.12xlarge": (10, None, 18432),
+    "m8g.16xlarge": (10, None, 24576), "r8g.medium": (10, None, 768), "r8g.large": (10, None, 1532),
+    "r8g.xlarge": (10, None, 3072), "r8g.2xlarge": (10, None, 6144),
+    "r8g.4xlarge": (10, None, 12288), "r8g.8xlarge": (10, None, 16384),
+    "r8g.12xlarge": (10, None, 24576), "r8g.16xlarge": (10, None, 36864),
+}
+
+
+def _validate_ebs_volume(rec: dict) -> None:
+    ebs = rec.get("EBSOptions") or {}
+    if not ebs.get("EBSEnabled") or not isinstance(ebs.get("VolumeSize"), int):
+        return
+    instance_type = (rec.get("ClusterConfig") or {}).get("InstanceType", "")
+    limits = _EBS_VOLUME_LIMITS.get(instance_type.removesuffix(".search"))
+    column = {"gp2": 1, "gp3": 2}.get(ebs.get("VolumeType"))
+    if not limits or column is None or limits[column] is None:
+        return
+    low, high = limits[0], limits[column]
+    if not low <= ebs["VolumeSize"] <= high:
+        raise OpenSearchServiceError(
+            409, "LimitExceededException",
+            f"Volume size must be between {low} and {high} for {instance_type} "
+            f"instance type and version {rec.get('EngineVersion')}",
+        )
+
+
+_DEFAULT_ADVANCED_OPTIONS = {
+    "override_main_response_version": "false",
+    "rest.action.multi.allow_explicit_index": "true",
+}
+
+
+def _default_advanced_options(override=None):
+    return {**_DEFAULT_ADVANCED_OPTIONS, **(override or {})}
+
+
+def _default_endpoint_options(override=None):
+    base = dict(override) if override is not None else {
+        "EnforceHTTPS": True, "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07"}
+    base.setdefault("CustomEndpointEnabled", False)
     return base
+
+
+def _default_software_update_options(override=None):
+    base = dict(override) if override is not None else {"AutoSoftwareUpdateEnabled": False}
+    base.setdefault("UseLatestServiceSoftwareForBlueGreen", True)
+    return base
+
+
+def _normalise_access_policies(policy):
+    """AWS stores the policy document as compact JSON."""
+    if not isinstance(policy, str) or not policy.strip():
+        return policy
+    try:
+        return json.dumps(json.loads(policy), separators=(",", ":"))
+    except ValueError:
+        return policy
 
 
 def _normalise_vpc_options(options):
@@ -668,13 +842,46 @@ def _set_vpc_options(rec: dict, options) -> None:
         rec["Endpoint"] = endpoint
 
 
+def _publish_deferred_start(name, created_record, spawned):
+    host, port, cid, dash_endpoint, dash_cid = spawned
+    # Publish under the lock: a DeleteDomain must not land between the
+    # existence check and the write. Identity, not truthiness — a domain
+    # recreated under the same name is a different resource.
+    with resource_lock("opensearch", name):
+        live = _domains.get(name)
+        orphaned = live is not created_record or live.get("_deleting")
+        if not orphaned:
+            if host:
+                # Both `_Endpoint` and the public endpoint key (`Endpoints["vpc"]`
+                # for VPC domains, `Endpoint` otherwise). Create left the
+                # placeholder address, so updating only `Endpoint` left VPC
+                # domains with a stale `Endpoints["vpc"]` and a stray `Endpoint`.
+                endpoint = f"{host}:{port}"
+                live["_Endpoint"] = endpoint
+                live["_ContainerId"] = cid
+                if live.get("VPCOptions"):
+                    live["Endpoints"] = {"vpc": endpoint}
+                    live.pop("Endpoint", None)
+                else:
+                    live["Endpoint"] = endpoint
+            if dash_endpoint:
+                live["DashboardEndpoint"] = dash_endpoint
+            if dash_cid:
+                live["_DashboardsContainerId"] = dash_cid
+            live["Processing"] = False
+            live["DomainProcessingStatus"] = "Active"
+    if orphaned:
+        # Nothing references it and the reaper never touches a running
+        # container. Outside the lock: Docker calls never hold it.
+        _remove_container_by_id(cid)
+        _remove_container_by_id(dash_cid)
 
 
 def _new_domain_record(name, payload):
     engine_version = payload.get("EngineVersion", _DEFAULT_VERSION)
     cluster_cfg = _default_cluster_config(payload.get("ClusterConfig"))
     ebs_opts = _default_ebs_options(payload.get("EBSOptions"))
-    access_policies = payload.get("AccessPolicies", "")
+    access_policies = _normalise_access_policies(payload.get("AccessPolicies", ""))
 
     _dc = _get_docker() if DATAPLANE_ENABLED else None
     _deferred = bool(_dc) and not _image_is_local(_dc, apply_image_prefix(DEFAULT_IMAGE))
@@ -695,6 +902,7 @@ def _new_domain_record(name, payload):
         "Deleted": False,
         "Endpoint": endpoint,
         "Processing": _deferred,
+        "DomainProcessingStatus": "Creating" if _deferred else "Active",
         "UpgradeProcessing": False,
         "EngineVersion": engine_version,
         "ClusterConfig": cluster_cfg,
@@ -710,7 +918,7 @@ def _new_domain_record(name, payload):
         "NodeToNodeEncryptionOptions": payload.get(
             "NodeToNodeEncryptionOptions", {"Enabled": False}
         ),
-        "AdvancedOptions": payload.get("AdvancedOptions", {}),
+        "AdvancedOptions": _default_advanced_options(payload.get("AdvancedOptions")),
         "ServiceSoftwareOptions": {
             "CurrentVersion": engine_version,
             "NewVersion": "",
@@ -721,10 +929,7 @@ def _new_domain_record(name, payload):
             "AutomatedUpdateDate": 0,
             "OptionalDeployment": True,
         },
-        "DomainEndpointOptions": payload.get(
-            "DomainEndpointOptions",
-            {"EnforceHTTPS": True, "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07"},
-        ),
+        "DomainEndpointOptions": _default_endpoint_options(payload.get("DomainEndpointOptions")),
         "AdvancedSecurityOptions": payload.get(
             "AdvancedSecurityOptions",
             {"Enabled": False, "InternalUserDatabaseEnabled": False},
@@ -733,8 +938,8 @@ def _new_domain_record(name, payload):
         "OffPeakWindowOptions": payload.get(
             "OffPeakWindowOptions", {"Enabled": False}
         ),
-        "SoftwareUpdateOptions": payload.get(
-            "SoftwareUpdateOptions", {"AutoSoftwareUpdateEnabled": False}
+        "SoftwareUpdateOptions": _default_software_update_options(
+            payload.get("SoftwareUpdateOptions")
         ),
         "_Endpoint": endpoint,
         "_CreatedTime": _now(),
@@ -757,32 +962,11 @@ def _new_domain_record(name, payload):
 
         def _finish_domain_start():
             try:
-                h, pt, cid2, _dep, _dcid = _spawn_dataplane(name, engine_version)
+                spawned = _spawn_dataplane(name, engine_version)
             except Exception:
                 logger.warning("OpenSearch: deferred dataplane start failed for %s", name)
-                h = pt = cid2 = None
-            # Publish under the lock: a DeleteDomain must not land between the
-            # existence check and the write. Identity, not truthiness — a domain
-            # recreated under the same name is a different resource.
-            with resource_lock("opensearch", name):
-                live = _domains.get(name)
-                orphaned = live is not created_record or live.get("_deleting")
-                if not orphaned:
-                    if h:
-                        # Both keys. Readers prefer `_Endpoint`, and create left
-                        # it at the `localhost:BASE_PORT` placeholder, so
-                        # writing only `Endpoint` left Describe reporting an
-                        # address nothing listens on — the same defect reported
-                        # against ElastiCache.
-                        endpoint = f"{h}:{pt}"
-                        live["Endpoint"] = endpoint
-                        live["_Endpoint"] = endpoint
-                        live["_ContainerId"] = cid2
-                    live["Processing"] = False
-            if orphaned and cid2:
-                # Nothing references it and the reaper never touches a running
-                # container. Outside the lock: Docker calls never hold it.
-                _remove_container_by_id(cid2)
+                spawned = (None, None, None, None, None)
+            _publish_deferred_start(name, created_record, spawned)
 
         # Handed to the caller rather than started here: this function builds
         # the record, and `_domains[name]` is not assigned until afterwards. A
@@ -861,7 +1045,7 @@ def _desired_modeled_configuration(payload):
         "EngineVersion": copy.deepcopy(payload.get("EngineVersion", _DEFAULT_VERSION)),
         "ClusterConfig": _default_cluster_config(copy.deepcopy(payload.get("ClusterConfig"))),
         "EBSOptions": _default_ebs_options(copy.deepcopy(payload.get("EBSOptions"))),
-        "AccessPolicies": copy.deepcopy(payload.get("AccessPolicies", "")),
+        "AccessPolicies": _normalise_access_policies(payload.get("AccessPolicies", "")),
         "SnapshotOptions": copy.deepcopy(payload.get(
             "SnapshotOptions", {"AutomatedSnapshotStartHour": 0}
         )),
@@ -872,11 +1056,10 @@ def _desired_modeled_configuration(payload):
         "NodeToNodeEncryptionOptions": copy.deepcopy(payload.get(
             "NodeToNodeEncryptionOptions", {"Enabled": False}
         )),
-        "AdvancedOptions": copy.deepcopy(payload.get("AdvancedOptions", {})),
-        "DomainEndpointOptions": copy.deepcopy(payload.get(
-            "DomainEndpointOptions",
-            {"EnforceHTTPS": True, "TLSSecurityPolicy": "Policy-Min-TLS-1-2-2019-07"},
-        )),
+        "AdvancedOptions": _default_advanced_options(copy.deepcopy(payload.get("AdvancedOptions"))),
+        "DomainEndpointOptions": _default_endpoint_options(
+            copy.deepcopy(payload.get("DomainEndpointOptions"))
+        ),
         "AdvancedSecurityOptions": copy.deepcopy(payload.get(
             "AdvancedSecurityOptions",
             {"Enabled": False, "InternalUserDatabaseEnabled": False},
@@ -886,9 +1069,9 @@ def _desired_modeled_configuration(payload):
         "OffPeakWindowOptions": copy.deepcopy(payload.get(
             "OffPeakWindowOptions", {"Enabled": False}
         )),
-        "SoftwareUpdateOptions": copy.deepcopy(payload.get(
-            "SoftwareUpdateOptions", {"AutoSoftwareUpdateEnabled": False}
-        )),
+        "SoftwareUpdateOptions": _default_software_update_options(
+            copy.deepcopy(payload.get("SoftwareUpdateOptions"))
+        ),
     }
 
 
@@ -913,6 +1096,11 @@ def create_domain_record(payload, compatibility_properties=None):
         raise OpenSearchServiceError(
             409, "ResourceAlreadyExistsException", f"Domain already exists: {name}"
         )
+    _validate_ebs_volume({
+        "EBSOptions": _default_ebs_options(detached_payload.get("EBSOptions")),
+        "ClusterConfig": _default_cluster_config(detached_payload.get("ClusterConfig")),
+        "EngineVersion": detached_payload.get("EngineVersion", _DEFAULT_VERSION),
+    })
 
     rec = None
     try:
@@ -1004,23 +1192,57 @@ def update_domain_from_cloudformation(name, payload, compatibility_properties):
     return rec
 
 
+_CHANGE_STAGES = {
+    "DomainEndpointOptions": ("Applying endpoint related changes",
+                              "Successfully applied endpoint related changes."),
+    "EBSOptions": ("Applying volume related changes", "Successfully applied volume related changes."),
+}
+
+
+def _change_property_entries(rec, key):
+    """CompletedProperties entries as AWS writes them: "<Name> : <compact JSON>"."""
+    value = _option_snapshot(rec, key)
+    if value is None:
+        return [key]
+    if key == "ClusterConfig" and isinstance(value, dict):
+        return [f"ClusterConfig.{k} : {json.dumps({k: v}, separators=(',', ':'))}"
+                for k, v in sorted(value.items())]
+    if isinstance(value, (dict, list)):
+        return [f"{key} : {json.dumps(value, sort_keys=True, separators=(',', ':'))}"]
+    if isinstance(value, bool):
+        return [f"{key} : {json.dumps(value)}"]
+    return [f"{key} : {value}"]
+
+
 def _record_change(name, rec, completed_properties):
     """Record a completed configuration change, reported by DescribeDomainChangeProgress and
     summarized on the domain's ChangeProgressDetails under the same ChangeId. Earlier changes
     stay readable by their ChangeId (real AWS, us-west-2)."""
     now = _now()
     change_id = new_uuid()
-    _change_progress[name] = {
+    entries = []
+    for key in completed_properties:
+        entries.extend(_change_property_entries(rec, key))
+    progress = {
         "ChangeId": change_id,
         "StartTime": now,
         "LastUpdatedTime": now,
         "Status": "COMPLETED",
         "PendingProperties": [],
-        "CompletedProperties": completed_properties,
+        "CompletedProperties": entries,
         "TotalNumberOfStages": 0,
         "ConfigChangeStatus": "Completed",
         "InitiatedBy": "CUSTOMER",
     }
+    if len(completed_properties) == 1 and completed_properties[0] in _CHANGE_STAGES:
+        stage_name, description = _CHANGE_STAGES[completed_properties[0]]
+        progress["ChangeProgressStages"] = [
+            {"Name": "Validation", "Status": "COMPLETED", "Description": "Validation Succeeded.",
+             "LastUpdated": now},
+            {"Name": stage_name, "Status": "COMPLETED", "Description": description, "LastUpdated": now},
+        ]
+        progress["TotalNumberOfStages"] = 2
+    _change_progress[name] = progress
     rec.setdefault("_Changes", {})[change_id] = _change_progress[name]
     rec["ChangeProgressDetails"] = {
         "ChangeId": change_id,
@@ -1062,6 +1284,7 @@ _DOMAIN_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?domain(?:/(?P<name>[^/]+)
 _DOMAIN_INFO_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?domain-info/?$")
 _DOMAIN_CONFIG_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?domain/(?P<name>[^/]+)/config/?$")
 _DOMAIN_PROGRESS_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?domain/(?P<name>[^/]+)/progress/?$")
+_DOMAIN_DRY_RUN_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?domain/(?P<name>[^/]+)/dryRun/?$")
 _VERSIONS_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?versions/?$")
 _COMPAT_RE = re.compile(r"^/2021-01-01/(?:opensearch/)?compatibleVersions/?$")
 _TAGS_RE = re.compile(r"^/2021-01-01/tags/?$")
@@ -1116,6 +1339,8 @@ def _delete_domain(name):
         return _error(exc.status, exc.code, exc.message)
     out = dict(rec)
     out["Deleted"] = True
+    out["Processing"] = True
+    out["DomainProcessingStatus"] = "Deleting"
     return _json(200, {"DomainStatus": _public(out)})
 
 
@@ -1140,33 +1365,220 @@ def _describe_domains(payload):
     return _json(200, {"DomainStatusList": statuses})
 
 
+def _merge_option_dict(existing, update):
+    if not isinstance(existing, dict) or not isinstance(update, dict):
+        return copy.deepcopy(update)
+    merged = copy.deepcopy(existing)
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_option_dict(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _merge_vpc_options(rec: dict, update) -> None:
+    existing = rec.get("VPCOptions")
+    if not isinstance(existing, dict) or not isinstance(update, dict):
+        _set_vpc_options(rec, update)
+        return
+    if not update:
+        _set_vpc_options(rec, update)
+        return
+    merged = copy.deepcopy(existing)
+    if "SubnetIds" in update:
+        merged.pop("AvailabilityZones", None)
+    merged.update(copy.deepcopy(update))
+    _set_vpc_options(rec, merged)
+
+
+def _option_snapshot(rec: dict, key: str):
+    if key == "AutoTuneOptions":
+        return copy.deepcopy(_auto_tune_input(rec))
+    return copy.deepcopy(rec.get(key))
+
+
+def _apply_domain_config_updates(rec: dict, payload: dict) -> tuple[list[str], list[str]]:
+    requested = []
+    changed = []
+    for k, v in payload.items():
+        if k not in _UPDATABLE_DOMAIN_OPTIONS:
+            continue
+        requested.append(k)
+        before = _option_snapshot(rec, k)
+        if k == "VPCOptions":
+            _merge_vpc_options(rec, v)
+        elif k == "AutoTuneOptions":
+            _set_auto_tune(rec, v)
+        elif k == "AccessPolicies":
+            rec[k] = _normalise_access_policies(v)
+        else:
+            rec[k] = _merge_option_dict(rec.get(k), v)
+            if k == "EBSOptions" and isinstance(rec[k], dict):
+                _normalise_ebs_options(rec[k])
+        if _option_snapshot(rec, k) != before:
+            changed.append(k)
+    return requested, changed
+
+
+def _cluster_config_requires_blue_green(before: dict, after: dict) -> bool:
+    two_master_multi_az = (
+        bool(before.get("ZoneAwarenessEnabled"))
+        and before.get("DedicatedMasterCount") == 2
+    )
+    if two_master_multi_az and after.get("DedicatedMasterCount") != 2:
+        return True
+    for key in set(before) | set(after):
+        if before.get(key) != after.get(key) and key not in _DYNAMIC_CLUSTER_CONFIG_KEYS:
+            return True
+    return False
+
+
+def _ebs_options_requires_blue_green(before: dict, after: dict) -> bool:
+    if before.get("EBSEnabled") != after.get("EBSEnabled"):
+        return True
+    old_size = before.get("VolumeSize")
+    new_size = after.get("VolumeSize")
+    if isinstance(old_size, int) and isinstance(new_size, int):
+        return new_size < old_size
+    return False
+
+
+def _log_publishing_requires_blue_green(before: dict, after: dict) -> bool:
+    old_audit = (before.get("AUDIT_LOGS") or {}).get("Enabled", False)
+    new_audit = (after.get("AUDIT_LOGS") or {}).get("Enabled", False)
+    return not old_audit and bool(new_audit)
+
+
+def _auto_tune_requires_blue_green(before_rec: dict, after_rec: dict) -> bool:
+    before = _auto_tune_input(before_rec)
+    after = _auto_tune_input(after_rec)
+    if before.get("DesiredState") != "ENABLED":
+        return False
+    return (
+        after.get("DesiredState") == "DISABLED"
+        and after.get("RollbackOnDisable") == "DEFAULT_ROLLBACK"
+    )
+
+
+def _option_requires_blue_green(before_rec: dict, after_rec: dict, key: str) -> bool:
+    if key in _ALWAYS_BLUE_GREEN_OPTIONS:
+        return True
+    if key == "AutoTuneOptions":
+        return _auto_tune_requires_blue_green(before_rec, after_rec)
+    before = before_rec.get(key) or {}
+    after = after_rec.get(key) or {}
+    if key == "ClusterConfig":
+        return _cluster_config_requires_blue_green(before, after)
+    if key == "EBSOptions":
+        return _ebs_options_requires_blue_green(before, after)
+    if key == "LogPublishingOptions":
+        return _log_publishing_requires_blue_green(before, after)
+    return False
+
+
+def _evaluate_dry_run(rec: dict, payload: dict) -> tuple[dict, dict]:
+    candidate = copy.deepcopy(rec)
+    candidate.pop("_DryRuns", None)
+    _requested, changed = _apply_domain_config_updates(candidate, payload)
+    _validate_ebs_volume(candidate)
+    preview = copy.deepcopy(candidate)
+    if "ClusterConfig" in changed:
+        preview["ClusterConfig"].setdefault(
+            "NodeOptions", [{"NodeType": "coordinator", "NodeConfig": {"Enabled": False}}]
+        )
+    if rec.get("Processing"):
+        return preview, {
+            "DeploymentType": "Undetermined",
+            "Message": (
+                "Domain is currently processing other updates. "
+                "Please try after the current update is complete."
+            ),
+        }
+    if not changed:
+        return preview, {
+            "DeploymentType": "None",
+            "Message": "No configuration change detected. No deployment action will take place.",
+        }
+    if any(_option_requires_blue_green(rec, candidate, key) for key in changed):
+        return preview, {
+            "DeploymentType": "Blue/Green",
+            "Message": "This change will require a blue/green deployment.",
+        }
+    return preview, {
+        "DeploymentType": "DynamicUpdate",
+        "Message": "This change will be applied dynamically and will not require a blue/green deployment.",
+    }
+
+
 def _update_domain_config(name, payload):
+    with resource_lock("opensearch", name):
+        rec = _domains.get(name)
+        if not rec:
+            return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
+        if payload.get("DryRun"):
+            try:
+                preview_rec, dry_run_results = _evaluate_dry_run(rec, payload)
+            except OpenSearchServiceError as exc:
+                return _error(exc.status, exc.code, exc.message)
+            out = {"DomainConfig": _domain_config(preview_rec), "DryRunResults": dry_run_results}
+            if payload.get("DryRunMode") == "Verbose":
+                out["DryRunProgressStatus"] = _store_dry_run(rec, preview_rec, dry_run_results)
+            return _json(200, out)
+        candidate = copy.deepcopy(rec)
+        requested, changed = _apply_domain_config_updates(candidate, payload)
+        try:
+            _validate_ebs_volume(candidate)
+        except OpenSearchServiceError as exc:
+            return _error(exc.status, exc.code, exc.message)
+        _apply_domain_config_updates(rec, payload)
+        rec["_UpdatedTime"] = _now()
+
+        # Real AWS marks the domain Processing while config rollout happens; we
+        # complete immediately because the data plane (if any) doesn't actually
+        # re-provision. A snapshot-hour change starts no change on AWS.
+        if not requested or any(k != "SnapshotOptions" for k in requested):
+            _record_change(name, rec, [k for k in requested if k != "SnapshotOptions"])
+        return _json(200, {"DomainConfig": _domain_config(rec)})
+
+
+def _iso_ms(ts: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + f".{int(ts * 1000) % 1000:03d}Z"
+
+
+def _store_dry_run(rec: dict, candidate: dict, results: dict) -> dict:
+    """Verbose dry runs are kept for DescribeDryRunProgress; the validation completes at once."""
+    stamp = _iso_ms(time.time())
+    dry_run_id = new_uuid()
+    rec.setdefault("_DryRuns", {})[dry_run_id] = {
+        "DryRunProgressStatus": {
+            "DryRunId": dry_run_id,
+            "DryRunStatus": "succeeded",
+            "CreationDate": stamp,
+            "UpdateDate": stamp,
+        },
+        "DryRunConfig": _public(candidate),
+        "DryRunResults": copy.deepcopy(results),
+    }
+    rec["_LastDryRunId"] = dry_run_id
+    return {"DryRunId": dry_run_id, "DryRunStatus": "pending", "CreationDate": stamp, "UpdateDate": stamp}
+
+
+def _describe_dry_run_progress(name, query_params):
     rec = _domains.get(name)
     if not rec:
         return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
-    updatable = {
-        "ClusterConfig", "EBSOptions", "AccessPolicies", "SnapshotOptions",
-        "VPCOptions", "CognitoOptions", "AdvancedOptions",
-        "DomainEndpointOptions", "AdvancedSecurityOptions",
-        "EncryptionAtRestOptions", "NodeToNodeEncryptionOptions",
-        "AutoTuneOptions", "OffPeakWindowOptions", "SoftwareUpdateOptions",
-        *_OPTIONAL_DOMAIN_OPTIONS,
+    dry_run_id = _qp(query_params, "dryRunId") or rec.get("_LastDryRunId")
+    entry = (rec.get("_DryRuns") or {}).get(dry_run_id or "")
+    if not entry:
+        return _error(404, "ResourceNotFoundException", f"Dry run not found: {dry_run_id}")
+    out = {
+        "DryRunProgressStatus": copy.deepcopy(entry["DryRunProgressStatus"]),
+        "DryRunResults": copy.deepcopy(entry["DryRunResults"]),
     }
-    for k, v in payload.items():
-        if k in updatable:
-            if k == "VPCOptions":
-                _set_vpc_options(rec, v)
-            elif k == "AutoTuneOptions":
-                _set_auto_tune(rec, v)
-            else:
-                rec[k] = copy.deepcopy(v)
-    rec["_UpdatedTime"] = _now()
-
-    # Real AWS marks the domain Processing while config rollout happens; we
-    # complete immediately because the data plane (if any) doesn't actually
-    # re-provision.
-    _record_change(name, rec, list(payload.keys()))
-    return _json(200, {"DomainConfig": _domain_config(rec)})
+    if _qp(query_params, "loadDryRunConfig").lower() == "true":
+        out["DryRunConfig"] = copy.deepcopy(entry["DryRunConfig"])
+    return _json(200, out)
 
 
 def _describe_domain_config(name):
@@ -1179,7 +1591,7 @@ def _describe_domain_config(name):
 def _describe_domain_change_progress(name, query_params):
     rec = _domains.get(name)
     if not rec:
-        return _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return _error(400, "BaseException", "No progress information found")
     progress = (rec.get("_Changes") or {}).get(_qp(query_params, "changeid")) or _change_progress.get(name) or {
         "ChangeId": "",
         "StartTime": rec.get("_CreatedTime", _now()),
@@ -1485,6 +1897,9 @@ async def handle_request(method, path, headers, body_bytes, query_params):
     m = _DOMAIN_PROGRESS_RE.match(path)
     if method == "GET" and m:
         return _describe_domain_change_progress(m.group("name"), query_params)
+    m = _DOMAIN_DRY_RUN_RE.match(path)
+    if method == "GET" and m:
+        return _describe_dry_run_progress(m.group("name"), query_params)
 
     m = _DOMAIN_RE.match(path)
     if method == "POST" and m and m.group("name") is None:
