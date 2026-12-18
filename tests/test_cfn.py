@@ -3681,8 +3681,12 @@ def test_cfn_kinesis_resource_policy_rejected_by_kinesis_fails_the_stack(cfn):
     events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
     reason = next(e["ResourceStatusReason"] for e in events
                   if e["LogicalResourceId"] == "StreamPolicy" and e["ResourceStatus"] == "CREATE_FAILED")
-    assert "The resource policy's resource must be the same as the resource ARN." in reason
-    assert "(Service: Kinesis, Status Code: 400" in reason
+    # Recorded on AWS (us-east-1): column 38 is the statement's start in the compact document.
+    assert re.fullmatch(
+        r'Resource handler returned message: "Policy validation error: Resource policy contains invalid statement '
+        r"at line 1, column 38: The resource policy's resource must be the same as the resource ARN\. "
+        r"\(Service: Kinesis, Status Code: 400, Request ID: [0-9a-f-]{36}, Extended Request ID: \S+\) "
+        r'\(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, HandlerErrorCode: InvalidRequest\)', reason), reason
     cfn.delete_stack(StackName=stack_name)
     _wait_stack(cfn, stack_name)
 

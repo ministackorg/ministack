@@ -4663,15 +4663,21 @@ def _kinesis_stream_delete(physical_id, props):
 # --- Kinesis ResourcePolicy ---
 
 def _kinesis_resource_policy_put(props):
-    """PutResourcePolicy with the template's document; the ARN is the physical id (the schema's
-    primaryIdentifier) and the type has no Fn::GetAtt attributes."""
+    """PutResourcePolicy with the template's document, sent compact as the handler sends it (Kinesis's
+    error positions count from it); the ARN is the physical id and the type has no Fn::GetAtt attributes."""
     arn = props.get("ResourceArn")
     policy = props.get("ResourcePolicy")
     if not isinstance(policy, str):
-        policy = json.dumps(policy)
+        policy = json.dumps(policy, separators=(",", ":"))
     resp = _kinesis._put_resource_policy({"ResourceARN": arn, "Policy": policy}, {})
     if resp[0] >= 400:
-        raise ValueError(_sdk_error(json.loads(resp[2]).get("message", ""), "Kinesis", resp[0]))
+        # Recorded on AWS (us-east-1) for an InvalidArgumentException; the code is assumed for the rest.
+        message = json.loads(resp[2]).get("message", "")
+        extended_id = base64.b64encode(os.urandom(57)).decode()
+        raise ValueError(
+            f'Resource handler returned message: "{message} (Service: Kinesis, Status Code: {resp[0]}, '
+            f'Request ID: {new_uuid()}, Extended Request ID: {extended_id}) (SDK Attempt Count: 1)" '
+            f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
     return arn, {}
 
 
