@@ -4661,6 +4661,45 @@ def _kinesis_stream_delete(physical_id, props):
         del _kinesis._consumers[carn]
 
 
+# --- Kinesis ResourcePolicy ---
+
+def _kinesis_resource_policy_put(props):
+    """PutResourcePolicy with the template's document, sent compact as the handler sends it (Kinesis's
+    error positions count from it); the ARN is the physical id and the type has no Fn::GetAtt attributes.
+    A string document is sent as a JSON string, which Kinesis refuses; AWS refuses the template."""
+    arn = props.get("ResourceArn")
+    policy = json.dumps(props.get("ResourcePolicy"), separators=(",", ":"))
+    resp = _kinesis._put_resource_policy({"ResourceARN": arn, "Policy": policy}, {})
+    if resp[0] >= 400:
+        # Recorded on AWS (us-east-1): NotFound for a missing stream, InvalidRequest for a refused policy.
+        body = json.loads(resp[2])
+        code = "NotFound" if body.get("__type") == "ResourceNotFoundException" else "InvalidRequest"
+        extended_id = base64.b64encode(os.urandom(57)).decode()
+        raise ValueError(
+            f'Resource handler returned message: "{body.get("message", "")} (Service: Kinesis, '
+            f"Status Code: {resp[0]}, Request ID: {new_uuid()}, Extended Request ID: {extended_id}) "
+            f'(SDK Attempt Count: 1)" (RequestToken: {new_uuid()}, HandlerErrorCode: {code})')
+    return arn, {}
+
+
+def _kinesis_resource_policy_create(logical_id, props, stack_name):
+    arn = props.get("ResourceArn")
+    if _kinesis._resource_policies.get(arn):
+        raise ValueError(
+            "Resource handler returned message: \"Resource of type 'AWS::Kinesis::ResourcePolicy' with "
+            f"identifier '{arn}' already exists.\" (RequestToken: {new_uuid()}, HandlerErrorCode: AlreadyExists)")
+    return _kinesis_resource_policy_put(props)
+
+
+def _kinesis_resource_policy_update(physical_id, old_props, new_props, stack_name):
+    return _kinesis_resource_policy_put(new_props)
+
+
+def _kinesis_resource_policy_delete(physical_id, props):
+    # A policy already gone with its stream counts as deleted.
+    _kinesis._delete_resource_policy({"ResourceARN": physical_id}, {})
+
+
 # --- Lambda Permission ---
 
 def _lambda_function_for_cfn_ref(function_ref: str) -> tuple[dict | None, str, str, str | None]:
@@ -15734,6 +15773,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "FileSystemId", "IpAddress", "IpAddressType", "Ipv6Address", "SubnetId",
     ),
     "AWS::EFS::AccessPoint": ("ClientToken", "FileSystemId", "PosixUser", "RootDirectory"),
+    "AWS::Kinesis::ResourcePolicy": ("ResourceArn",),
     "AWS::KinesisAnalyticsV2::Application": ("ApplicationName", "ApplicationMode"),
     "AWS::KinesisAnalyticsV2::ApplicationCloudWatchLoggingOption": ("ApplicationName",),
     "AWS::Logs::LogStream": ("LogGroupName", "LogStreamName"),
@@ -16139,6 +16179,11 @@ _RESOURCE_HANDLERS = {
     "AWS::Events::EventBus": {"create": _eb_event_bus_create, "update": _eb_event_bus_update, "delete": _eb_event_bus_delete},
     "AWS::Events::Archive": {"create": _eb_archive_create, "update": _eb_archive_update, "delete": _eb_archive_delete},
     "AWS::Kinesis::Stream": {"create": _kinesis_stream_create, "update": _kinesis_stream_update, "delete": _kinesis_stream_delete},
+    "AWS::Kinesis::ResourcePolicy": {
+        "create": _kinesis_resource_policy_create,
+        "update": _kinesis_resource_policy_update,
+        "delete": _kinesis_resource_policy_delete,
+    },
     "AWS::Events::Rule": {
         "create": _eb_rule_create,
         "update": _eb_rule_update,

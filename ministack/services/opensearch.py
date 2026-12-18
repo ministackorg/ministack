@@ -113,6 +113,45 @@ _OPTIONAL_DOMAIN_OPTIONS = (
     "EngineMode",
 )
 
+_UPDATABLE_DOMAIN_OPTIONS = frozenset({
+    "ClusterConfig",
+    "EBSOptions",
+    "AccessPolicies",
+    "SnapshotOptions",
+    "VPCOptions",
+    "CognitoOptions",
+    "AdvancedOptions",
+    "DomainEndpointOptions",
+    "AdvancedSecurityOptions",
+    "EncryptionAtRestOptions",
+    "NodeToNodeEncryptionOptions",
+    "AutoTuneOptions",
+    "OffPeakWindowOptions",
+    "SoftwareUpdateOptions",
+    *_OPTIONAL_DOMAIN_OPTIONS,
+})
+
+# Options whose modification triggers a Blue/Green deployment on AWS OpenSearch.
+_ALWAYS_BLUE_GREEN_OPTIONS = frozenset({
+    "VPCOptions",
+    "CognitoOptions",
+    "EncryptionAtRestOptions",
+    "NodeToNodeEncryptionOptions",
+    "AdvancedSecurityOptions",
+    "AdvancedOptions",
+    "IPAddressType",
+    "IdentityCenterOptions",
+    "AIMLOptions",
+    "DeploymentStrategyOptions",
+})
+
+_DYNAMIC_CLUSTER_CONFIG_KEYS = frozenset({
+    "InstanceCount",
+    "WarmCount",
+    "DedicatedMasterCount",
+    "DedicatedMasterType",
+})
+
 # AWS allows lowercase letters, digits, hyphens; first character must be
 # lowercase letter; 3-28 chars.
 _NAME_RE = re.compile(r"^[a-z][a-z0-9\-]{2,27}$")
@@ -284,29 +323,29 @@ def _resolve_taggable_opensearch_arn(arn):
     try:
         spec = parse_arn(arn)
     except ArnParseError:
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
+        return None, _error(400, "ValidationException", "Invalid ARN format.")
 
-    if (
-        spec.partition != "aws"
-        or spec.service != "es"
-        or spec.region != get_region()
-        or spec.account_id != get_account_id()
-    ):
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
-
+    expected_scope = ("aws", "es", get_region(), get_account_id())
+    actual_scope = (spec.partition, spec.service, spec.region, spec.account_id)
     prefix = "domain/"
-    if not spec.resource.startswith(prefix):
-        return None, _error(400, "ValidationException", f"Invalid ARN: {arn}")
+    if actual_scope != expected_scope or not spec.resource.startswith(prefix):
+        return None, _error(400, "ValidationException", "Invalid ARN provided.")
 
     name = spec.resource[len(prefix):]
     rec = _domains.get(name)
     if not rec or rec.get("ARN") != arn:
-        return None, _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return None, _error(400, "ValidationException", "Invalid ARN. Domain not found.")
     return arn, None
 
 
 def _engine_type(version: str) -> str:
     return "Elasticsearch" if version.lower().startswith("elasticsearch") else "OpenSearch"
+
+
+def _default_processing_status(rec: dict) -> str:
+    if rec.get("Deleted"):
+        return "Deleting"
+    return "Creating" if rec.get("Processing") else "Active"
 
 
 def _public(d: dict) -> dict:
@@ -320,6 +359,7 @@ def _public(d: dict) -> dict:
         advanced_security.pop("MasterUserOptions", None)
     if not out.get("VPCOptions"):
         out.pop("VPCOptions", None)
+    out.setdefault("DomainProcessingStatus", _default_processing_status(out))
     return out
 
 
@@ -668,6 +708,39 @@ def _set_vpc_options(rec: dict, options) -> None:
         rec["Endpoint"] = endpoint
 
 
+def _publish_deferred_start(name, created_record, spawned):
+    host, port, cid, dash_endpoint, dash_cid = spawned
+    # Publish under the lock: a DeleteDomain must not land between the
+    # existence check and the write. Identity, not truthiness — a domain
+    # recreated under the same name is a different resource.
+    with resource_lock("opensearch", name):
+        live = _domains.get(name)
+        orphaned = live is not created_record or live.get("_deleting")
+        if not orphaned:
+            if host:
+                # Both `_Endpoint` and the public endpoint key (`Endpoints["vpc"]`
+                # for VPC domains, `Endpoint` otherwise). Create left the
+                # placeholder address, so updating only `Endpoint` left VPC
+                # domains with a stale `Endpoints["vpc"]` and a stray `Endpoint`.
+                endpoint = f"{host}:{port}"
+                live["_Endpoint"] = endpoint
+                live["_ContainerId"] = cid
+                if live.get("VPCOptions"):
+                    live["Endpoints"] = {"vpc": endpoint}
+                    live.pop("Endpoint", None)
+                else:
+                    live["Endpoint"] = endpoint
+            if dash_endpoint:
+                live["DashboardEndpoint"] = dash_endpoint
+            if dash_cid:
+                live["_DashboardsContainerId"] = dash_cid
+            live["Processing"] = False
+            live["DomainProcessingStatus"] = "Active"
+    if orphaned:
+        # Nothing references it and the reaper never touches a running
+        # container. Outside the lock: Docker calls never hold it.
+        _remove_container_by_id(cid)
+        _remove_container_by_id(dash_cid)
 
 
 def _new_domain_record(name, payload):
@@ -695,6 +768,7 @@ def _new_domain_record(name, payload):
         "Deleted": False,
         "Endpoint": endpoint,
         "Processing": _deferred,
+        "DomainProcessingStatus": "Creating" if _deferred else "Active",
         "UpgradeProcessing": False,
         "EngineVersion": engine_version,
         "ClusterConfig": cluster_cfg,
@@ -757,32 +831,11 @@ def _new_domain_record(name, payload):
 
         def _finish_domain_start():
             try:
-                h, pt, cid2, _dep, _dcid = _spawn_dataplane(name, engine_version)
+                spawned = _spawn_dataplane(name, engine_version)
             except Exception:
                 logger.warning("OpenSearch: deferred dataplane start failed for %s", name)
-                h = pt = cid2 = None
-            # Publish under the lock: a DeleteDomain must not land between the
-            # existence check and the write. Identity, not truthiness — a domain
-            # recreated under the same name is a different resource.
-            with resource_lock("opensearch", name):
-                live = _domains.get(name)
-                orphaned = live is not created_record or live.get("_deleting")
-                if not orphaned:
-                    if h:
-                        # Both keys. Readers prefer `_Endpoint`, and create left
-                        # it at the `localhost:BASE_PORT` placeholder, so
-                        # writing only `Endpoint` left Describe reporting an
-                        # address nothing listens on — the same defect reported
-                        # against ElastiCache.
-                        endpoint = f"{h}:{pt}"
-                        live["Endpoint"] = endpoint
-                        live["_Endpoint"] = endpoint
-                        live["_ContainerId"] = cid2
-                    live["Processing"] = False
-            if orphaned and cid2:
-                # Nothing references it and the reaper never touches a running
-                # container. Outside the lock: Docker calls never hold it.
-                _remove_container_by_id(cid2)
+                spawned = (None, None, None, None, None)
+            _publish_deferred_start(name, created_record, spawned)
 
         # Handed to the caller rather than started here: this function builds
         # the record, and `_domains[name]` is not assigned until afterwards. A
@@ -1116,6 +1169,8 @@ def _delete_domain(name):
         return _error(exc.status, exc.code, exc.message)
     out = dict(rec)
     out["Deleted"] = True
+    out["Processing"] = True
+    out["DomainProcessingStatus"] = "Deleting"
     return _json(200, {"DomainStatus": _public(out)})
 
 
@@ -1140,33 +1195,160 @@ def _describe_domains(payload):
     return _json(200, {"DomainStatusList": statuses})
 
 
-def _update_domain_config(name, payload):
-    rec = _domains.get(name)
-    if not rec:
-        return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
-    updatable = {
-        "ClusterConfig", "EBSOptions", "AccessPolicies", "SnapshotOptions",
-        "VPCOptions", "CognitoOptions", "AdvancedOptions",
-        "DomainEndpointOptions", "AdvancedSecurityOptions",
-        "EncryptionAtRestOptions", "NodeToNodeEncryptionOptions",
-        "AutoTuneOptions", "OffPeakWindowOptions", "SoftwareUpdateOptions",
-        *_OPTIONAL_DOMAIN_OPTIONS,
-    }
-    for k, v in payload.items():
-        if k in updatable:
-            if k == "VPCOptions":
-                _set_vpc_options(rec, v)
-            elif k == "AutoTuneOptions":
-                _set_auto_tune(rec, v)
-            else:
-                rec[k] = copy.deepcopy(v)
-    rec["_UpdatedTime"] = _now()
+def _merge_option_dict(existing, update):
+    if not isinstance(existing, dict) or not isinstance(update, dict):
+        return copy.deepcopy(update)
+    merged = copy.deepcopy(existing)
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_option_dict(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
 
-    # Real AWS marks the domain Processing while config rollout happens; we
-    # complete immediately because the data plane (if any) doesn't actually
-    # re-provision.
-    _record_change(name, rec, list(payload.keys()))
-    return _json(200, {"DomainConfig": _domain_config(rec)})
+
+def _merge_vpc_options(rec: dict, update) -> None:
+    existing = rec.get("VPCOptions")
+    if not isinstance(existing, dict) or not isinstance(update, dict):
+        _set_vpc_options(rec, update)
+        return
+    if not update:
+        _set_vpc_options(rec, update)
+        return
+    merged = copy.deepcopy(existing)
+    if "SubnetIds" in update:
+        merged.pop("AvailabilityZones", None)
+    merged.update(copy.deepcopy(update))
+    _set_vpc_options(rec, merged)
+
+
+def _option_snapshot(rec: dict, key: str):
+    if key == "AutoTuneOptions":
+        return copy.deepcopy(_auto_tune_input(rec))
+    return copy.deepcopy(rec.get(key))
+
+
+def _apply_domain_config_updates(rec: dict, payload: dict) -> tuple[list[str], list[str]]:
+    requested = []
+    changed = []
+    for k, v in payload.items():
+        if k not in _UPDATABLE_DOMAIN_OPTIONS:
+            continue
+        requested.append(k)
+        before = _option_snapshot(rec, k)
+        if k == "VPCOptions":
+            _merge_vpc_options(rec, v)
+        elif k == "AutoTuneOptions":
+            _set_auto_tune(rec, v)
+        else:
+            rec[k] = _merge_option_dict(rec.get(k), v)
+        if _option_snapshot(rec, k) != before:
+            changed.append(k)
+    return requested, changed
+
+
+def _cluster_config_requires_blue_green(before: dict, after: dict) -> bool:
+    two_master_multi_az = (
+        bool(before.get("ZoneAwarenessEnabled"))
+        and before.get("DedicatedMasterCount") == 2
+    )
+    if two_master_multi_az and after.get("DedicatedMasterCount") != 2:
+        return True
+    for key in set(before) | set(after):
+        if before.get(key) != after.get(key) and key not in _DYNAMIC_CLUSTER_CONFIG_KEYS:
+            return True
+    return False
+
+
+def _ebs_options_requires_blue_green(before: dict, after: dict) -> bool:
+    if before.get("EBSEnabled") != after.get("EBSEnabled"):
+        return True
+    old_size = before.get("VolumeSize")
+    new_size = after.get("VolumeSize")
+    if isinstance(old_size, int) and isinstance(new_size, int):
+        return new_size < old_size
+    return False
+
+
+def _log_publishing_requires_blue_green(before: dict, after: dict) -> bool:
+    old_audit = (before.get("AUDIT_LOGS") or {}).get("Enabled", False)
+    new_audit = (after.get("AUDIT_LOGS") or {}).get("Enabled", False)
+    return not old_audit and bool(new_audit)
+
+
+def _auto_tune_requires_blue_green(before_rec: dict, after_rec: dict) -> bool:
+    before = _auto_tune_input(before_rec)
+    after = _auto_tune_input(after_rec)
+    if before.get("DesiredState") != "ENABLED":
+        return False
+    return (
+        after.get("DesiredState") == "DISABLED"
+        and after.get("RollbackOnDisable") == "DEFAULT_ROLLBACK"
+    )
+
+
+def _option_requires_blue_green(before_rec: dict, after_rec: dict, key: str) -> bool:
+    if key in _ALWAYS_BLUE_GREEN_OPTIONS:
+        return True
+    if key == "AutoTuneOptions":
+        return _auto_tune_requires_blue_green(before_rec, after_rec)
+    before = before_rec.get(key) or {}
+    after = after_rec.get(key) or {}
+    if key == "ClusterConfig":
+        return _cluster_config_requires_blue_green(before, after)
+    if key == "EBSOptions":
+        return _ebs_options_requires_blue_green(before, after)
+    if key == "LogPublishingOptions":
+        return _log_publishing_requires_blue_green(before, after)
+    return False
+
+
+def _evaluate_dry_run(rec: dict, payload: dict) -> tuple[dict, dict]:
+    if rec.get("Processing"):
+        return rec, {
+            "DeploymentType": "Undetermined",
+            "Message": (
+                "Domain is currently processing other updates. "
+                "Please try after the current update is complete."
+            ),
+        }
+    candidate = copy.deepcopy(rec)
+    _requested, changed = _apply_domain_config_updates(candidate, payload)
+    if not changed:
+        return candidate, {
+            "DeploymentType": "None",
+            "Message": "No configuration change detected. No deployment action will take place.",
+        }
+    if any(_option_requires_blue_green(rec, candidate, key) for key in changed):
+        return candidate, {
+            "DeploymentType": "Blue/Green",
+            "Message": "This change will require a blue/green deployment.",
+        }
+    return candidate, {
+        "DeploymentType": "DynamicUpdate",
+        "Message": "This change will be applied dynamically and will not require a blue/green deployment.",
+    }
+
+
+def _update_domain_config(name, payload):
+    with resource_lock("opensearch", name):
+        rec = _domains.get(name)
+        if not rec:
+            return _error(404, "ResourceNotFoundException", f"Domain not found: {name}")
+        if payload.get("DryRun"):
+            preview_rec, dry_run_results = _evaluate_dry_run(rec, payload)
+            return _json(200, {
+                "DomainConfig": _domain_config(preview_rec),
+                "DryRunResults": dry_run_results,
+            })
+        requested, _changed = _apply_domain_config_updates(rec, payload)
+        rec["_UpdatedTime"] = _now()
+
+        # Real AWS marks the domain Processing while config rollout happens; we
+        # complete immediately because the data plane (if any) doesn't actually
+        # re-provision.
+        _record_change(name, rec, requested)
+        return _json(200, {"DomainConfig": _domain_config(rec)})
 
 
 def _describe_domain_config(name):
@@ -1179,7 +1361,7 @@ def _describe_domain_config(name):
 def _describe_domain_change_progress(name, query_params):
     rec = _domains.get(name)
     if not rec:
-        return _error(409, "ResourceNotFoundException", f"Domain not found: {name}")
+        return _error(400, "BaseException", "No progress information found")
     progress = (rec.get("_Changes") or {}).get(_qp(query_params, "changeid")) or _change_progress.get(name) or {
         "ChangeId": "",
         "StartTime": rec.get("_CreatedTime", _now()),
