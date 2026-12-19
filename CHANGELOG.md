@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge Scheduler — schedules created after `/_ministack/reset`** — the reset kept the last run of every schedule, so a one-time schedule whose name had already fired before the reset never fired again, and a re-created `rate()` or `cron()` schedule could fire early. The reset now clears them. Contributed by @jankreimeier.
+
 ## [1.6.3] — 2026-12-17
 
 ### Added

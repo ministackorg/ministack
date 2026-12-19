@@ -50,6 +50,7 @@ def reset():
     _schedules.clear()
     _schedule_groups.clear()
     _tags.clear()
+    _schedule_last_fired.clear()
 
 
 def get_state():

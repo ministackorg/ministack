@@ -800,6 +800,32 @@ def test_scheduler_ticker_dispatches_in_schedule_region_and_restores_context(mon
     assert (get_account_id(), get_region()) == ("111111111111", "eu-west-1")
 
 
+def test_scheduler_reset_clears_last_run_of_one_time_schedule(monkeypatch):
+    from ministack.services import eventbridge
+
+    calls = []
+    monkeypatch.setattr(
+        eventbridge, "_invoke_target",
+        lambda target, event, schedule, from_rule=True: calls.append(target["Input"]),
+    )
+
+    for text in ("before reset", "after reset"):
+        resp = _request("POST", "/schedules/one-time", {
+            "ScheduleExpression": "at(1970-01-01T00:00:01)",
+            "FlexibleTimeWindow": {"Mode": "OFF"},
+            "Target": {
+                "Arn": "arn:aws:sqs:us-east-1:000000000000:target",
+                "RoleArn": "arn:aws:iam::000000000000:role/test",
+                "Input": text,
+            },
+        })
+        assert resp[0] == 200
+        scheduler_mod._tick_schedules()
+        scheduler_mod.reset()
+
+    assert calls == ["before reset", "after reset"]
+
+
 def test_scheduler_start_scheduler_starts_daemon_once(monkeypatch):
     created_threads = []
 
