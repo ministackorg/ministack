@@ -15575,6 +15575,8 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
+    if "ScheduleExpression" in new_props:
+        _sched._forget_last_run_if_moved(key, schedule["ScheduleExpression"], new_props["ScheduleExpression"])
     for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                  "State", "Description"):
         if prop in new_props:
