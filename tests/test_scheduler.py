@@ -898,7 +898,7 @@ def test_scheduler_updated_one_time_schedule_fires_at_its_new_time(tick, updated
     tick(0)
     old = _schedule_props(first, "first")
     assert _request("POST", "/schedules/job", old)[0] == 200
-    assert tick(10) == (["first"] if first.startswith("at(") else [])
+    assert tick(10) == ["first"]
 
     new = _schedule_props("at(1970-01-01T00:00:30)", "new time")
     update(old, new)
@@ -912,6 +912,105 @@ def test_scheduler_updated_one_time_schedule_fires_at_its_new_time(tick, updated
     update(same, _schedule_props("at(1970-01-01T00:00:05)", "passed time"))
     assert tick(50) == ["passed time"]
     assert tick(60) == []
+
+
+def test_scheduler_rate_schedule_runs_at_once_then_every_interval(tick):
+    """#3027, observed on AWS (us-east-1, 2026-12-20): new rate() schedules without a StartDate first ran 41-42 s
+    after their creation; rate(2 minutes) ran 41, 132 and 252 s after it."""
+    tick(0)
+    assert _request("POST", "/schedules/job", _schedule_props("rate(1 hour)", "job"))[0] == 200
+    assert tick(10) == ["job"]
+    assert tick(20) == []
+    assert tick(3609) == []
+    assert tick(3610) == ["job"]
+
+
+@pytest.mark.parametrize("start, first_run", [(1100, 1100), (880, 1010)], ids=["ahead", "passed"])
+def test_scheduler_rate_schedule_runs_first_at_its_start_date(tick, start, first_run):
+    """#3027, observed on AWS (us-east-1, 2026-12-20): with a StartDate 150 s ahead, rate(1 hour) first ran
+    42 s after the StartDate; with one 2 minutes in the past, 41 s after its creation."""
+    tick(1000)
+    props = {**_schedule_props("rate(1 hour)", "job"), "StartDate": start}
+    assert _request("POST", "/schedules/job", props)[0] == 200
+    seconds = (1010, 1090, 1100)
+    assert [tick(second) for second in seconds] == [["job"] if second == first_run else [] for second in seconds]
+    assert tick(first_run + 3599) == []
+    assert tick(first_run + 3600) == ["job"]
+
+
+def test_scheduler_rate_schedule_created_disabled_runs_once_enabled(tick):
+    """#3027, observed on AWS (us-east-1, 2026-12-20): created DISABLED, rate(1 hour) did not run, and ran
+    42 s after an update to ENABLED."""
+    tick(0)
+    props = _schedule_props("rate(1 hour)", "job")
+    assert _request("POST", "/schedules/job", {**props, "State": "DISABLED"})[0] == 200
+    assert tick(50) == []
+    assert _request("PUT", "/schedules/job", {**props, "State": "ENABLED"})[0] == 200
+    assert tick(60) == ["job"]
+    assert tick(70) == []
+
+
+@pytest.mark.parametrize("updated_by", ["UpdateSchedule", "stack"])
+@pytest.mark.parametrize("first, update, runs_again", [
+    pytest.param("rate(1 hour)", ("rate(1 hour)", "job"), False, id="same request"),
+    pytest.param("rate(1 hour)", ("rate(1 hour)", "new input"), False, id="another Input"),
+    pytest.param("rate(1 hour)", ("rate(2 hours)", "job"), True, id="another rate"),
+    pytest.param("at(1970-01-01T00:00:05)", ("rate(1 hour)", "job"), True, id="at() to rate()"),
+])
+def test_scheduler_update_starts_a_schedule_over_only_with_another_expression(
+    tick, updated_by, first, update, runs_again
+):
+    """#3027, observed on AWS (us-east-1, 2026-12-20): after its first run, a schedule updated to rate(2 hours)
+    or from at() to rate(1 hour) ran again 41 s after the update. Updated with the same expression, also
+    with another Input, it did not run again."""
+    from ministack.services.cloudformation import provisioners
+
+    tick(0)
+    old = _schedule_props(first, "job")
+    assert _request("POST", "/schedules/job", old)[0] == 200
+    assert tick(10) == ["job"]
+    new = _schedule_props(*update)
+    if updated_by == "stack":
+        provisioners._scheduler_schedule_update("job", old, new, "stack")
+    else:
+        assert _request("PUT", "/schedules/job", new)[0] == 200
+    assert tick(20) == ([update[1]] if runs_again else [])
+    assert tick(30) == []
+
+
+def test_scheduler_recreated_rate_schedule_runs_at_once(tick):
+    """The last run of a deleted schedule does not delay a new one with the same name."""
+    tick(0)
+    for second in (10, 20):
+        assert _request("POST", "/schedules/job", _schedule_props("rate(1 hour)", "job"))[0] == 200
+        assert tick(second) == ["job"]
+        assert _request("DELETE", "/schedules/job")[0] == 200
+
+
+@pytest.mark.parametrize("updated_by", ["UpdateSchedule", "stack"])
+def test_scheduler_schedule_moved_to_another_cron_time(tick, monkeypatch, updated_by):
+    """It runs at the new time, also when that comes before the next tick, and not for a time that has passed."""
+    from ministack.services.cloudformation import provisioners
+
+    def update(second, old, new):
+        monkeypatch.setattr(scheduler_mod.time, "time", lambda: float(second))
+        if updated_by == "stack":
+            provisioners._scheduler_schedule_update("job", old, new, "stack")
+        else:
+            assert _request("PUT", "/schedules/job", new)[0] == 200
+
+    at_10, at_30, at_20 = (_schedule_props(f"cron({minute} * * * ? *)", f"at :{minute}") for minute in (10, 30, 20))
+    tick(0)
+    assert _request("POST", "/schedules/job", at_10)[0] == 200
+    assert tick(5) == []
+    assert tick(605) == ["at :10"]
+
+    update(1795, at_10, at_30)
+    assert tick(1802) == ["at :30"]
+
+    update(1810, at_30, at_20)
+    assert tick(1812) == []
+    assert tick(4805) == ["at :20"]
 
 
 def test_scheduler_start_scheduler_starts_daemon_once(monkeypatch):
