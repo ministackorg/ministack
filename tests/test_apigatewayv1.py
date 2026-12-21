@@ -4844,6 +4844,76 @@ def test_apigwv1_aws_iam_method_fills_caller_identity(apigw_v1, lam, cognito_idp
         lam.delete_function(FunctionName=fname)
 
 
+def test_apigwv1_aws_iam_identity_names_cross_account_callers_account(apigw_v1, lam):
+    import http.client as _http
+    import uuid as _uuid
+
+    from botocore.auth import SigV4Auth
+    from botocore.awsrequest import AWSRequest
+    from botocore.credentials import Credentials
+
+    caller_account = "444455556666"
+    fname = f"intg-v1-iam-xacct-{_uuid.uuid4().hex[:8]}"
+    code = (b"import json\n"
+            b"def handler(event, context):\n"
+            b"    rc = event['requestContext']\n"
+            b"    return {'statusCode': 200, 'body': json.dumps({'identity': rc['identity'], 'accountId': rc['accountId']})}\n")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("index.py", code)
+    iam_c = _account_client("iam", caller_account)
+    role_name = f"xacct-caller-{fname[-8:]}"
+    with contextlib.ExitStack() as cleanup:
+        lam.create_function(
+            FunctionName=fname, Runtime="python3.12",
+            Role="arn:aws:iam::000000000000:role/test-role",
+            Handler="index.handler", Code={"ZipFile": buf.getvalue()},
+        )
+        cleanup.callback(lam.delete_function, FunctionName=fname)
+        iam_c.create_role(RoleName=role_name, AssumeRolePolicyDocument=json.dumps({
+            "Version": "2012-10-17",
+            "Statement": [{"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{caller_account}:root"},
+                           "Action": "sts:AssumeRole"}],
+        }))
+        cleanup.callback(iam_c.delete_role, RoleName=role_name)
+        api_id = apigw_v1.create_rest_api(name=f"v1-iam-xacct-{fname}")["id"]
+        cleanup.callback(apigw_v1.delete_rest_api, restApiId=api_id)
+        root = next(r for r in apigw_v1.get_resources(restApiId=api_id)["items"] if r["path"] == "/")
+        resource_id = apigw_v1.create_resource(
+            restApiId=api_id, parentId=root["id"], pathPart="whoami",
+        )["id"]
+        apigw_v1.put_method(
+            restApiId=api_id, resourceId=resource_id, httpMethod="GET",
+            authorizationType="AWS_IAM",
+        )
+        apigw_v1.put_integration(
+            restApiId=api_id, resourceId=resource_id, httpMethod="GET",
+            type="AWS_PROXY", integrationHttpMethod="POST",
+            uri=(
+                f"arn:aws:apigateway:us-east-1:lambda:path/2015-03-31/functions/"
+                f"arn:aws:lambda:us-east-1:000000000000:function:{fname}/invocations"
+            ),
+        )
+        dep_id = apigw_v1.create_deployment(restApiId=api_id)["id"]
+        apigw_v1.create_stage(restApiId=api_id, stageName="dev", deploymentId=dep_id)
+
+        c = _account_client("sts", caller_account).assume_role(
+            RoleArn=f"arn:aws:iam::{caller_account}:role/{role_name}", RoleSessionName="xacct",
+        )["Credentials"]
+        host = f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"
+        req = AWSRequest(method="GET", url=f"http://{host}/dev/whoami", headers={"Host": host})
+        SigV4Auth(Credentials(c["AccessKeyId"], c["SecretAccessKey"], c["SessionToken"]),
+                  "execute-api", "us-east-1").add_auth(req)
+        conn = _http.HTTPConnection("127.0.0.1", _EXECUTE_PORT)
+        conn.request("GET", "/dev/whoami", headers=dict(req.headers))
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode())
+        assert resp.status == 200
+        assert body["identity"]["userArn"] == f"arn:aws:sts::{caller_account}:assumed-role/{role_name}/xacct"
+        assert body["identity"]["accountId"] == caller_account
+        assert body["accountId"] == "000000000000"
+
+
 @pytest.mark.auth_contract
 def test_apigwv1_methods_without_aws_iam_read_no_credentials(auth_enabled, iam_user, apigw_v1, apigw, cognito_idp):
     """NONE and COGNITO_USER_POOLS methods and an HTTP API route without authorization ignore the SigV4 signer."""
