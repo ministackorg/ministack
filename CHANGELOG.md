@@ -7,6 +7,10 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge Scheduler — schedules created after `/_ministack/reset`** — the reset kept the last run of every schedule, so a one-time schedule whose name had already fired before the reset never fired again, and a re-created `rate()` or `cron()` schedule could fire early. The reset now clears them. Contributed by @jankreimeier.
+- **EventBridge Scheduler — one-time schedules that fire again** — once an `at()` schedule had fired, its name never fired again after `DeleteSchedule` and `CreateSchedule`, `UpdateSchedule` with a new time, or a CloudFormation stack update or re-creation. A new schedule now starts without the last run of the old one, and an update to another `at()` time fires again, at once when that time has passed. Contributed by @jankreimeier.
+
 ## [1.6.3] — 2026-12-17
 
 ### Added

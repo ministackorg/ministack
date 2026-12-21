@@ -800,6 +800,120 @@ def test_scheduler_ticker_dispatches_in_schedule_region_and_restores_context(mon
     assert (get_account_id(), get_region()) == ("111111111111", "eu-west-1")
 
 
+def test_scheduler_reset_clears_last_run_of_one_time_schedule(monkeypatch):
+    from ministack.services import eventbridge
+
+    calls = []
+    monkeypatch.setattr(
+        eventbridge, "_invoke_target",
+        lambda target, event, schedule, from_rule=True: calls.append(target["Input"]),
+    )
+
+    for text in ("before reset", "after reset"):
+        resp = _request("POST", "/schedules/one-time", {
+            "ScheduleExpression": "at(1970-01-01T00:00:01)",
+            "FlexibleTimeWindow": {"Mode": "OFF"},
+            "Target": {
+                "Arn": "arn:aws:sqs:us-east-1:000000000000:target",
+                "RoleArn": "arn:aws:iam::000000000000:role/test",
+                "Input": text,
+            },
+        })
+        assert resp[0] == 200
+        scheduler_mod._tick_schedules()
+        scheduler_mod.reset()
+
+    assert calls == ["before reset", "after reset"]
+
+
+@pytest.fixture
+def tick(monkeypatch):
+    """Run the ticker at a given second of 1970 and return the inputs it delivered."""
+    from ministack.services import eventbridge
+
+    delivered = []
+    monkeypatch.setattr(
+        eventbridge, "_invoke_target",
+        lambda target, event, schedule, from_rule=True: delivered.append(target["Input"]),
+    )
+
+    def _tick(second):
+        delivered.clear()
+        monkeypatch.setattr(scheduler_mod.time, "time", lambda: float(second))
+        scheduler_mod._tick_schedules()
+        return list(delivered)
+
+    return _tick
+
+
+def _schedule_props(expression, text, group="default"):
+    return {
+        "GroupName": group,
+        "ScheduleExpression": expression,
+        "FlexibleTimeWindow": {"Mode": "OFF"},
+        "Target": {
+            "Arn": "arn:aws:sqs:us-east-1:000000000000:target",
+            "RoleArn": "arn:aws:iam::000000000000:role/test",
+            "Input": text,
+        },
+    }
+
+
+@pytest.mark.parametrize("removed_by", ["DeleteSchedule", "DeleteScheduleGroup", "stack", "stack with group"])
+def test_scheduler_recreated_one_time_schedule_fires(tick, removed_by):
+    """#3025, observed on AWS (us-east-1, 2026-12-20): a schedule that has fired fires again when it is
+    deleted and created with the same name, also through its group or its stack."""
+    from ministack.services.cloudformation import provisioners
+
+    remove = {
+        "DeleteSchedule": lambda: _request("DELETE", "/schedules/job", query={"groupName": "jobs"}),
+        "DeleteScheduleGroup": lambda: _request("DELETE", "/schedule-groups/jobs"),
+        "stack": lambda: provisioners._scheduler_schedule_delete("job", {"GroupName": "jobs"}),
+        "stack with group": lambda: provisioners._scheduler_group_delete("jobs", {}),
+    }[removed_by]
+
+    for text in ("first", "re-created"):
+        _request("POST", "/schedule-groups/jobs")
+        resp = _request("POST", "/schedules/job", _schedule_props("at(1970-01-01T00:00:10)", text, "jobs"))
+        assert resp[0] == 200
+        assert tick(10) == [text]
+        assert tick(20) == []
+        remove()
+        assert not scheduler_mod._schedules
+
+
+@pytest.mark.parametrize("updated_by", ["UpdateSchedule", "stack"])
+@pytest.mark.parametrize("first", ["at(1970-01-01T00:00:10)", "rate(1 hour)"])
+def test_scheduler_updated_one_time_schedule_fires_at_its_new_time(tick, updated_by, first):
+    """#3025, observed on AWS (us-east-1, 2026-12-20): an update to another at() time fires again, at once
+    when that time has passed. An update that keeps the time does not."""
+    from ministack.services.cloudformation import provisioners
+
+    def update(old, new):
+        if updated_by == "stack":
+            provisioners._scheduler_schedule_update("job", old, new, "stack")
+        else:
+            assert _request("PUT", "/schedules/job", new)[0] == 200
+
+    tick(0)
+    old = _schedule_props(first, "first")
+    assert _request("POST", "/schedules/job", old)[0] == 200
+    assert tick(10) == (["first"] if first.startswith("at(") else [])
+
+    new = _schedule_props("at(1970-01-01T00:00:30)", "new time")
+    update(old, new)
+    assert tick(20) == []
+    assert tick(30) == ["new time"]
+
+    same = _schedule_props("at(1970-01-01T00:00:30)", "same time")
+    update(new, same)
+    assert tick(40) == []
+
+    update(same, _schedule_props("at(1970-01-01T00:00:05)", "passed time"))
+    assert tick(50) == ["passed time"]
+    assert tick(60) == []
+
+
 def test_scheduler_start_scheduler_starts_daemon_once(monkeypatch):
     created_threads = []
 

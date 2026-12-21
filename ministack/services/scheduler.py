@@ -50,6 +50,7 @@ def reset():
     _schedules.clear()
     _schedule_groups.clear()
     _tags.clear()
+    _schedule_last_fired.clear()
 
 
 def get_state():
@@ -246,6 +247,8 @@ def _create_schedule(name, body):
     now = _now()
     arn = _schedule_arn(group, name)
 
+    # A deleted schedule may have left its last run behind under the same name.
+    _schedule_last_fired.pop((get_account_id(), get_region(), key), None)
     _schedules[key] = {
         "Arn": arn,
         "Name": name,
@@ -265,6 +268,13 @@ def _create_schedule(name, body):
     }
 
     return _json_resp(200, {"ScheduleArn": arn})
+
+
+def _forget_last_run_if_moved(key, old_expr, new_expr):
+    """A one-time schedule with a new time runs again, at once when that time has passed."""
+    at_epoch = _at_time_epoch(new_expr)
+    if at_epoch is not None and at_epoch != _at_time_epoch(old_expr):
+        _schedule_last_fired.pop((get_account_id(), get_region(), key), None)
 
 
 def _update_schedule(name, body):
@@ -289,6 +299,7 @@ def _update_schedule(name, body):
     existing = _schedules[key]
     arn = existing["Arn"]
 
+    _forget_last_run_if_moved(key, existing["ScheduleExpression"], body["ScheduleExpression"])
     _schedules[key] = {
         "Arn": arn,
         "Name": name,
