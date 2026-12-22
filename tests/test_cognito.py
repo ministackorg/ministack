@@ -15703,7 +15703,7 @@ def _authorize_with(client_id, cookie, **extra):
 
 
 def test_cognito_hosted_ui_session_cookie_skips_the_form(cognito_idp):
-    """A managed-login sign-in sets the `cognito` cookie (Max-Age 3600); with it /oauth2/authorize answers a code for
+    """A hosted UI sign-in sets the `cognito` cookie (Max-Age 3600); with it the classic hosted UI answers a code for
     any client of the pool and any prompt, never for another pool, and /logout clears it (AWS capture)."""
     pid, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
     cid = client["ClientId"]
@@ -15738,6 +15738,31 @@ def test_cognito_hosted_ui_session_cookie_skips_the_form(cognito_idp):
     finally:
         cognito_idp.delete_user_pool(UserPoolId=pid)
         cognito_idp.delete_user_pool(UserPoolId=pid2)
+
+
+def test_cognito_managed_login_honors_prompt(cognito_idp):
+    """Captured on AWS (eu-north-1, 2026-12-22): on a ManagedLoginVersion 2 domain, prompt=login shows the sign-in
+    again despite a session, and prompt=none without a session answers login_required; branding plays no part."""
+    pid, client = _setup_pool_with_user(cognito_idp, generate_secret=False)
+    cid = client["ClientId"]
+    domain = f"ml-{_uuid_mod.uuid4().hex[:8]}"
+    cognito_idp.create_user_pool_domain(UserPoolId=pid, Domain=domain, ManagedLoginVersion=2)
+    try:
+        status, headers = _authorize_with(cid, "", prompt="none", state="st")
+        location = urllib.parse.urlparse(headers["location"])
+        assert status == 302 and location.path == "/callback"
+        assert urllib.parse.parse_qs(location.query) == {
+            "error": ["login_required"], "error_description": ["Login required"], "state": ["st"]}
+        assert _authorize_with(cid, "", prompt="login")[0] == 200
+
+        cookie = _hosted_sign_in(cid)[1]["set-cookie"].split(";", 1)[0]
+        for extra in ({}, {"prompt": "none"}):
+            status, headers = _authorize_with(cid, cookie, **extra)
+            assert status == 302 and _code_from(headers), extra
+        assert _authorize_with(cid, cookie, prompt="login")[0] == 200
+    finally:
+        cognito_idp.delete_user_pool_domain(UserPoolId=pid, Domain=domain)
+        cognito_idp.delete_user_pool(UserPoolId=pid)
 
 
 def test_cognito_session_code_carries_the_new_request(cognito_idp):
