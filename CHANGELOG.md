@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **ECS — FireLens log routing** — in an `awsvpc` task, the output of a container with `logDriver` `awsfirelens` never reached the `fluentbit` log router. The router now starts first, with a generated configuration that sends each such container to the output in its `options` and `secretOptions`, and records carry the task metadata. Contributed by @kharabasz.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
