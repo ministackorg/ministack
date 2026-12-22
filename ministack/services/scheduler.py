@@ -271,10 +271,15 @@ def _create_schedule(name, body):
 
 
 def _forget_last_run_if_moved(key, old_expr, new_expr):
-    """A one-time schedule with a new time runs again, at once when that time has passed."""
-    at_epoch = _at_time_epoch(new_expr)
-    if at_epoch is not None and at_epoch != _at_time_epoch(old_expr):
-        _schedule_last_fired.pop((get_account_id(), get_region(), key), None)
+    """A schedule updated to another expression starts over, as a new one does. A cron() schedule counts
+    from the update, so that a run due before the next tick is not missed."""
+    if new_expr == old_expr:
+        return
+    state_key = (get_account_id(), get_region(), key)
+    if new_expr.startswith("cron("):
+        _schedule_last_fired[state_key] = _now()
+    else:
+        _schedule_last_fired.pop(state_key, None)
 
 
 def _update_schedule(name, body):
@@ -658,10 +663,10 @@ def _tick_schedules():
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
-                    # rate(): countdown anchored to creation, then every interval.
-                    if state_key not in _schedule_last_fired:
-                        _schedule_last_fired[state_key] = sched.get("CreationDate", now)
-                    if now - _schedule_last_fired[state_key] < interval:
+                    # rate(): first run at the StartDate, or right away without one,
+                    # then one interval after the last run.
+                    last_fired = _schedule_last_fired.get(state_key)
+                    if last_fired is not None and now - last_fired < interval:
                         continue
                 else:
                     fields = _eb._parse_cron_fields(expr)

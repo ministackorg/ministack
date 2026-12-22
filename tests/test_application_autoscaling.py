@@ -84,6 +84,21 @@ def test_register_describe_deregister(appautoscaling, cluster):
         f"No scalable target found for service namespace: ecs, resource ID: {rid}, scalable dimension: {D}")
 
 
+def test_register_moves_desired_count_into_range(appautoscaling, ecs, cluster):
+    ecs.update_service(cluster=cluster, service="sa", desiredCount=3)
+    steps = (("sb", 1, 2, 1), ("sb", 0, 2, 1), ("sb", 0, 0, 0), ("sb", 2, 3, 2), ("sb", 1, 1, 1), ("sa", 1, 2, 2))
+    try:
+        for name, lo, hi, want in steps:
+            appautoscaling.register_scalable_target(
+                ResourceId=f"service/{cluster}/{name}", MinCapacity=lo, MaxCapacity=hi, **BASE)
+            [svc] = ecs.describe_services(cluster=cluster, services=[name])["services"]
+            assert svc["desiredCount"] == want, (name, lo, hi)
+            assert len(ecs.list_tasks(cluster=cluster, serviceName=name)["taskArns"]) == want, (name, lo, hi)
+    finally:
+        for name in ("sa", "sb"):
+            appautoscaling.deregister_scalable_target(ResourceId=f"service/{cluster}/{name}", **BASE)
+
+
 def test_scaling_policies(appautoscaling, cluster):
     rid = f"service/{cluster}/sa"
     put = appautoscaling.put_scaling_policy
