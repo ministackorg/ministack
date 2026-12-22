@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **S3 Tables — `CreateTable` writes the first metadata file** — `GetObject` on the `metadataLocation` of a new table answered `NoSuchKey`. `CreateTable` with `metadata` now writes the file, with its `partitionSpec` and `writeOrder`, and a table created without `metadata` has no `metadataLocation` until its first commit. Reported by @anatollius.
 - **API Gateway — `AWS_IAM` caller account** — a Lambda proxy event for an `AWS_IAM` REST API method called by an assumed role from another account had the API owner's account in `requestContext.identity.accountId`. It now has the role's account, the one `userArn` names, and `requestContext.accountId` stays the API owner's. Contributed by @kharabasz.
 - **EventBridge Scheduler — schedules created after `/_ministack/reset`** — the reset kept the last run of every schedule, so a one-time schedule whose name had already fired before the reset never fired again, and a re-created `rate()` or `cron()` schedule could fire early. The reset now clears them. Contributed by @jankreimeier.
 - **EventBridge Scheduler — one-time schedules that fire again** — once an `at()` schedule had fired, its name never fired again after `DeleteSchedule` and `CreateSchedule`, `UpdateSchedule` with a new time, or a CloudFormation stack update or re-creation. A new schedule now starts without the last run of the old one, and an update to another `at()` time fires again, at once when that time has passed. Contributed by @jankreimeier.

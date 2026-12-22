@@ -312,6 +312,48 @@ def test_s3tables_get_update_table_metadata_location(s3tables):
 
 # ── Multi-tenancy isolation ─────────────────────────────────
 
+def test_s3tables_create_table_writes_first_metadata_file(s3tables, s3):
+    """Captured on AWS (eu-north-1, 2026-12-22): CreateTable with metadata writes its metadata file, with the
+    partition spec and sort order; without metadata the table has no metadataLocation."""
+    arn = s3tables.create_table_bucket(name=f"tb-first-{_uuid_mod.uuid4().hex[:8]}")["arn"]
+    ns = f"ns_{_uuid_mod.uuid4().hex[:6]}"
+    schema = {"fields": [{"id": 1, "name": "id", "type": "long", "required": True},
+                         {"id": 2, "name": "day", "type": "date"}]}
+    try:
+        s3tables.create_namespace(tableBucketARN=arn, namespace=[ns])
+        s3tables.create_table(tableBucketARN=arn, namespace=ns, name="sorted", format="ICEBERG", metadata={"iceberg": {
+            "schema": schema,
+            "partitionSpec": {"specId": 0, "fields": [{"sourceId": 2, "transform": "day", "name": "day_part"}]},
+            "writeOrder": {"orderId": 1, "fields": [
+                {"sourceId": 1, "transform": "identity", "direction": "asc", "nullOrder": "nulls-first"}]},
+        }})
+        loc = s3tables.get_table_metadata_location(tableBucketARN=arn, namespace=ns, name="sorted")["metadataLocation"]
+        bucket, key = loc[len("s3://"):].split("/", 1)
+        meta = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+        assert meta["schemas"][0]["fields"] == [
+            {"id": 1, "name": "id", "required": True, "type": "long"},
+            {"id": 2, "name": "day", "required": False, "type": "date"}]
+        assert meta["partition-specs"] == [
+            {"spec-id": 0, "fields": [{"name": "day_part", "transform": "day", "source-id": 2, "field-id": 1000}]}]
+        assert (meta["default-spec-id"], meta["last-partition-id"]) == (0, 1000)
+        assert meta["sort-orders"] == [{"order-id": 1, "fields": [
+            {"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"}]}]
+        assert meta["default-sort-order-id"] == 1
+        assert meta["properties"] == {"write.parquet.compression-codec": "zstd"}
+        assert meta["partition-statistics"] == [] and "next-row-id" not in meta
+
+        s3tables.create_table(tableBucketARN=arn, namespace=ns, name="bare", format="ICEBERG")
+        assert "metadataLocation" not in s3tables.get_table(tableBucketARN=arn, namespace=ns, name="bare")
+        assert "metadataLocation" not in s3tables.get_table_metadata_location(
+            tableBucketARN=arn, namespace=ns, name="bare")
+    finally:
+        for name in ("sorted", "bare"):
+            with contextlib.suppress(ClientError):
+                s3tables.delete_table(tableBucketARN=arn, namespace=ns, name=name)
+        s3tables.delete_namespace(tableBucketARN=arn, namespace=ns)
+        s3tables.delete_table_bucket(tableBucketARN=arn)
+
+
 def test_s3tables_buckets_are_account_scoped(s3tables):
     """Same bucket name under two different account IDs must not collide.
 
