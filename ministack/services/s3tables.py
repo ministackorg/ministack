@@ -325,6 +325,41 @@ def _initial_iceberg_metadata(table_name, schema_fields, location):
     }
 
 
+def _created_table_metadata(table_name, schema_fields, location, iceberg_meta):
+    """The first metadata file CreateTable writes, as captured on AWS."""
+    metadata = _initial_iceberg_metadata(table_name, schema_fields, location)
+    metadata.pop("next-row-id", None)
+    metadata["properties"] = {"write.parquet.compression-codec": "zstd"}
+    metadata["partition-statistics"] = []
+    spec = iceberg_meta.get("partitionSpec")
+    if spec and spec.get("fields"):
+        fields = [{"name": f["name"], "transform": f["transform"], "source-id": f["source-id"],
+                   "field-id": f.get("field-id", 1000 + i)} for i, f in enumerate(spec["fields"])]
+        spec_id = spec.get("spec-id", 0)
+        metadata["partition-specs"] = [{"spec-id": spec_id, "fields": fields}]
+        metadata["default-spec-id"] = spec_id
+        metadata["last-partition-id"] = max(999, *(f["field-id"] for f in fields))
+    order = iceberg_meta.get("writeOrder")
+    if order and order.get("fields"):
+        fields = [{"transform": f["transform"], "source-id": f["source-id"], "direction": f["direction"],
+                   "null-order": f["null-order"]} for f in order["fields"]]
+        metadata["sort-orders"] = [{"order-id": order["order-id"], "fields": fields}]
+        metadata["default-sort-order-id"] = order["order-id"]
+    return metadata
+
+
+def _write_metadata_file(location, metadata):
+    """Store a metadata.json at its s3:// location so readers by location (DuckDB, Spark) see it."""
+    bucket_name, key = location[len("s3://"):].split("/", 1)
+    try:
+        import ministack.services.s3 as _s3
+
+        _s3._buckets.setdefault(bucket_name, {"created": now_iso(), "objects": {}, "region": get_region()})
+        _s3._put_object(bucket_name, key, json.dumps(metadata).encode("utf-8"), {"content-type": "application/json"})
+    except Exception as exc:
+        logger.debug("s3tables: failed to write %s: %s", location, exc)
+
+
 # ── S3 Tables control plane ───────────────────────────────
 
 
@@ -510,7 +545,7 @@ def _create_table(bucket_arn, namespace, data):
 
     bucket_name = bucket_arn.rsplit("/", 1)[-1]
     location = f"s3://{bucket_name}/{namespace}/{table_name}"
-    iceberg_metadata = _initial_iceberg_metadata(table_name, schema_fields, location)
+    iceberg_metadata = _created_table_metadata(table_name, schema_fields, location, iceberg_meta)
     # Preserve field names from the input but ensure the schema has the
     # Iceberg-required structure: {"type": "struct", "schema-id": 0, "fields": [
     #   {"id": 1, "name": "...", "type": "string", "required": false}, ...]}
@@ -528,7 +563,9 @@ def _create_table(bucket_arn, namespace, data):
             )
         iceberg_metadata["schemas"] = [{"type": "struct", "schema-id": 0, "fields": fields}]
         iceberg_metadata["last-column-id"] = len(fields)
-    metadata_location = f"s3://{bucket_name}/{namespace}/{table_name}/metadata/v0.metadata.json"
+    # A table created without metadata has no metadata file until its first commit.
+    metadata_location = (f"s3://{bucket_name}/{namespace}/{table_name}/metadata/v0.metadata.json"
+                         if iceberg_meta else None)
     arn = _table_arn(bucket_arn, namespace, table_name)
 
     bucket_record = _find_bucket_by_arn(bucket_arn) or {}
@@ -555,6 +592,8 @@ def _create_table(bucket_arn, namespace, data):
         "_metadata_version": 0,
         "_schema_fields": schema_fields,
     }
+    if metadata_location:
+        _write_metadata_file(metadata_location, iceberg_metadata)
 
     for b in _table_buckets.values():
         if b["arn"] == bucket_arn:
@@ -923,12 +962,14 @@ def _current_iceberg_metadata(table):
     LoadTable and a REST commit must start from this, or a commit lands on a
     stale base."""
     metadata = table.get("_iceberg_metadata", {})
-    meta_loc = table.get("metadataLocation", "")
-    if meta_loc and meta_loc.startswith("s3://"):
+    meta_loc = table.get("metadataLocation")
+    # A table created without metadata has no location yet; writers still put files under its warehouse.
+    probe = meta_loc or f"{table.get('warehouseLocation', '')}/metadata/"
+    if probe.startswith("s3://"):
         try:
             import ministack.services.s3 as _s3
 
-            rest = meta_loc[len("s3://") :]
+            rest = probe[len("s3://") :]
             bkt, key = rest.split("/", 1)
             meta_dir = "/".join(key.split("/")[:-1]) + "/"
             bucket_data = _s3._ensure_bucket(bkt)
@@ -1170,18 +1211,7 @@ def _iceberg_commit_table(namespace, table_name, data, allow_cross_region, bucke
         new_loc = f"s3://{bucket_name}/{namespace}/{table_name}/metadata/v{v}.metadata.json"
         table["metadataLocation"] = new_loc
         table["modifiedAt"] = now_iso()
-        # Write the metadata.json to S3 so clients reading by location
-        # (DuckDB, Spark) see the committed state.
-        try:
-            import ministack.services.s3 as _s3
-
-            _s3._buckets.setdefault(bucket_name, {"created": now_iso(), "objects": {}, "region": get_region()})
-            meta_key = f"{namespace}/{table_name}/metadata/v{v}.metadata.json"
-            _s3._put_object(
-                bucket_name, meta_key, json.dumps(metadata).encode("utf-8"), {"content-type": "application/json"}
-            )
-        except Exception as exc:
-            logger.debug("s3tables: failed to write metadata.json for %s.%s: %s", namespace, table_name, exc)
+        _write_metadata_file(new_loc, metadata)
         return json_response({"metadata-location": new_loc, "metadata": metadata})
 
     return _iceberg_error(f"Table {namespace}.{table_name} not found", "NoSuchTableException", 404)
