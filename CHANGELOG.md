@@ -10,6 +10,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ### Fixed
 - **EventBridge Scheduler — schedules created after `/_ministack/reset`** — the reset kept the last run of every schedule, so a one-time schedule whose name had already fired before the reset never fired again, and a re-created `rate()` or `cron()` schedule could fire early. The reset now clears them. Contributed by @jankreimeier.
 - **EventBridge Scheduler — one-time schedules that fire again** — once an `at()` schedule had fired, its name never fired again after `DeleteSchedule` and `CreateSchedule`, `UpdateSchedule` with a new time, or a CloudFormation stack update or re-creation. A new schedule now starts without the last run of the old one, and an update to another `at()` time fires again, at once when that time has passed. Contributed by @jankreimeier.
+- **Application Auto Scaling — ECS service capacity** — `RegisterScalableTarget` left an ECS service's `desiredCount` outside the new `MinCapacity` and `MaxCapacity`. It now moves the count to the nearest bound, which starts or stops the service's tasks. Contributed by @kharabasz.
 - **EventBridge Scheduler — `rate()` schedules run right away** — a new `rate()` schedule waited one full interval before it first ran, and a schedule updated to another expression kept counting from its last run. As on AWS, a new `rate()` schedule now runs right away, or at its `StartDate`, and an update to another expression starts a schedule over. Contributed by @jankreimeier.
 
 ## [1.6.3] — 2026-12-17

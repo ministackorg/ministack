@@ -3,7 +3,8 @@
 """
 Application Auto Scaling, JSON 1.1 with X-Amz-Target prefix ``AnyScaleFrontendService``.
 
-Scalable targets and scaling policies for ECS service desired count. Nothing scales.
+Scalable targets and scaling policies for ECS service desired count. Registering a target moves the
+service's desired count into its range; policies never scale.
 """
 
 import copy
@@ -152,7 +153,17 @@ def register_scalable_target(p):
         existing["RoleARN"] = role
     existing["SuspendedState"].update(p.get("SuspendedState") or {})
     _targets[key] = existing
+    _clamp_desired_count(resource_id, min_c, max_c)
     return _json({"ScalableTargetARN": existing["ScalableTargetARN"]})
+
+
+def _clamp_desired_count(resource_id, min_c, max_c):
+    from ministack.services import ecs
+    _, cluster, service = resource_id.split("/")
+    current = ecs._services[f"{cluster}/{service}"]["desiredCount"]
+    clamped = min(max(current, min_c), max_c)
+    if clamped != current:
+        ecs._update_service({"cluster": cluster, "service": service, "desiredCount": clamped})
 
 
 def _page(items, p):
