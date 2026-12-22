@@ -1686,6 +1686,55 @@ def test_scheduler_round_trip():
         set_request_region(original_region)
 
 
+def test_scheduler_restart_keeps_the_last_run(monkeypatch):
+    """A completed at() schedule does not run again after a restart, a rate() schedule runs one interval after
+    its last run, and a cron() schedule does not make up for the runs it missed."""
+    from ministack.core.responses import get_region, set_request_region
+    from ministack.services import eventbridge
+
+    mod = _module("scheduler")
+    original_region = get_region()
+    delivered = []
+    monkeypatch.setattr(
+        eventbridge, "_invoke_target",
+        lambda target, event, schedule, from_rule=True: delivered.append(schedule["Name"]),
+    )
+
+    def tick(second):
+        delivered.clear()
+        monkeypatch.setattr(mod.time, "time", lambda: float(second))
+        mod._tick_schedules()
+        return sorted(delivered)
+
+    mod.reset()
+    try:
+        # Not the region of the request scope in which the state is restored.
+        set_request_region("eu-west-1")
+        for name, expression in (
+            ("done", "at(1970-01-01T00:00:10)"),
+            ("due-while-down", "at(1970-01-01T02:00:00)"),
+            ("hourly", "rate(1 hour)"),
+            ("cron", "cron(0 * * * ? *)"),
+        ):
+            mod._schedules[f"default/{name}"] = {
+                "Name": name, "ScheduleExpression": expression, "State": "ENABLED", "CreationDate": 0.0,
+                "Target": {"Arn": "arn:aws:sqs:eu-west-1:000000000000:target"},
+            }
+        set_request_region("us-east-1")
+        tick(10)
+        assert tick(3610) == ["cron", "hourly"]
+
+        _round_trip_dict(mod, "scheduler")
+        assert tick(5000) == []
+
+        _round_trip_dict(mod, "scheduler")
+        assert tick(7300) == ["due-while-down", "hourly"]
+        assert tick(10810) == ["cron"]
+    finally:
+        mod.reset()
+        set_request_region(original_region)
+
+
 def test_scheduler_legacy_account_scoped_state_uses_resource_arn_region():
     from ministack.core.responses import (
         AccountScopedDict,

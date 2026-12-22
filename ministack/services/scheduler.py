@@ -61,7 +61,19 @@ def get_state():
         "schedules": copy.deepcopy(_schedules),
         "schedule_groups": copy.deepcopy(_schedule_groups),
         "tags": copy.deepcopy(_tags),
+        "last_fired": _last_fired_state(),
     }
+
+
+def _last_fired_state():
+    """The last runs that must survive a restart: without them a completed at() schedule runs again and a
+    rate() schedule runs early. A cron() schedule starts over, so it does not make up for missed runs."""
+    last_fired = AccountRegionScopedDict()
+    for state_key, fired_at in list(_schedule_last_fired.items()):
+        schedule = _schedules._data.get(state_key)
+        if schedule and not schedule.get("ScheduleExpression", "").startswith("cron("):
+            last_fired._data[state_key] = fired_at
+    return last_fired
 
 
 def load_persisted_state(data):
@@ -72,8 +84,8 @@ def _restore_state(data):
     _schedules.update(data.get("schedules", {}))
     _schedule_groups.update(data.get("schedule_groups", {}))
     _tags.update(data.get("tags", {}))
-
-
+    if "last_fired" in data:
+        _schedule_last_fired.update(data["last_fired"]._data)
 
 
 # ---------------------------------------------------------------------------
@@ -586,7 +598,7 @@ async def handle_request(method, path, headers, body_bytes, query_params):
 # ``ActionAfterCompletion`` one-shot delete, ``State`` and ``StartDate``/``EndDate``.
 
 _SCHEDULE_TICK_INTERVAL = 10  # seconds between sweeps
-_schedule_last_fired: dict = {}  # (account_id, region, "group/name") -> epoch; not persisted
+_schedule_last_fired: dict = {}  # (account_id, region, "group/name") -> epoch
 _ticker_thread: "threading.Thread | None" = None
 
 
