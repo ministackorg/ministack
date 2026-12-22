@@ -8385,8 +8385,8 @@ def _oauth2_authorize_federation(query_params):
     return 302, {"Location": redirect_url, "Content-Type": "text/html"}, b""
 
 
-def _binds_resource(pool, headers):
-    """Managed login (version 2) binds an RFC 8707 resource to the sign-in; the classic hosted UI ignores it.
+def _managed_login(pool, headers):
+    """Whether the request is served by managed login (version 2) rather than the classic hosted UI.
 
     MiniStack serves every domain on one host, so the domain is the request's host when it names one of
     the pool's (a custom domain exactly, a prefix domain as its first label), else any of them.
@@ -8453,10 +8453,19 @@ def handle_oauth2_authorize(method, path, headers, query_params):
     if pkce_error:
         return pkce_error
 
-    resource = _qp(query_params, "resource") if _binds_resource(pool, headers) else ""
-    # A live sign-in session of this pool skips the form, for any of its clients and any prompt (AWS capture).
+    # Managed login binds an RFC 8707 resource and honors prompt; the classic hosted UI ignores both.
+    managed = _managed_login(pool, headers)
+    resource = _qp(query_params, "resource") if managed else ""
+    prompt = _qp(query_params, "prompt").split() if managed else []
+    # A live sign-in session of this pool skips the form for any of its clients, unless prompt=login (AWS capture).
     session_user = _hosted_session_user(headers, pool_id)
-    if session_user:
+    if not session_user and "none" in prompt:
+        sep = "&" if "?" in redirect_uri else "?"
+        location = f"{redirect_uri}{sep}error=login_required&error_description=Login+required"
+        if state:
+            location += f"&state={quote(state)}"
+        return 302, {"Location": location, "Cache-Control": "no-store"}, b""
+    if session_user and "login" not in prompt:
         return _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, session_user, nonce,
                                          code_challenge, code_challenge_method, state, resource=resource,
                                          from_session=True)
@@ -9312,7 +9321,7 @@ def _handle_login_submit(headers, body):
     np_token = form.get("np_token", "")
     if np_token:
         return _handle_new_password_submit(np_token, form)
-    if form.get("resource") and not _binds_resource(_find_pool_by_client_id(form.get("client_id", ""))[1] or {}, headers):
+    if form.get("resource") and not _managed_login(_find_pool_by_client_id(form.get("client_id", ""))[1] or {}, headers):
         form["resource"] = ""
 
     if form.get("mfa_token"):
