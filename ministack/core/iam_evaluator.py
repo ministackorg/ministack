@@ -1659,7 +1659,7 @@ def resolve_caller_identity(access_key_id: str) -> dict | None:
     if session is not None:
         return {
             "accessKey": access_key_id,
-            "accountId": account_id,
+            "accountId": session.get("AccountId") or account_id,
             "userArn": session.get("Arn", ""),
             "userId": session.get("UserId", ""),
             "principalOrgId": _principal_org_id(account_id),
