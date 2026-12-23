@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **DynamoDB Streams — records after a restart** — with `PERSIST_STATE=1`, the stream records were lost but the read positions of Lambda event source mappings and pipes were kept, so they skipped as many new records as they had read before. The records are now saved.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed

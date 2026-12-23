@@ -1881,6 +1881,19 @@ def test_mwaa_restore_preserves_resource_region_outside_boot_scope(
         set_request_region(original_region)
 
 
+def test_dynamodb_stream_records_round_trip():
+    """Lambda and Pipes persist their read positions, so the stream records they index outlive a restart too."""
+    def populate(mod):
+        mod._stream_records["orders"] = [{"eventID": "read"}, {"eventID": "unread"}]
+        mod._stream_trimmed["orders"] = 3
+
+    def observe(mod):
+        assert mod.stream_records_since("orders", 4, 10) == [{"eventID": "unread"}]
+        assert mod.stream_end_position("orders") == 5
+
+    _round_trip("dynamodb", "dynamodb", populate, observe)
+
+
 def test_pipes_round_trip():
     # Use a complete pipe record matching `register_pipe()` shape so the
     # background poller (which the restore path may start) doesn't blow up
