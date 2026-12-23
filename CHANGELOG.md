@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda (Docker) — S3 calls to a bucket CloudFormation created after the container started** — a running Lambda container learns each new bucket's virtual-host name when `CreateBucket` runs, but the `AWS::S3::Bucket` resource added buckets without telling it, so a function whose SDK uses virtual-hosted addressing (the Node.js SDK) failed with `getaddrinfo ENOTFOUND <bucket>.s3.<region>.host.docker.internal`. CDK's `autoDeleteObjects` provider hit it on stack delete and rollback. CloudFormation-created buckets now refresh the containers' bucket hosts as `CreateBucket` does.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed

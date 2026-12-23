@@ -17165,6 +17165,93 @@ def test_lambda_bucket_hosts_only_grow():
     assert lambda_svc._write_s3_bucket_hosts(c, h, ["new", "old"]) and c.writes == 1
 
 
+def test_cfn_bucket_create_refreshes_lambda_bucket_hosts(monkeypatch):
+    """A bucket made by CloudFormation reaches running Lambda containers' bucket hosts, as CreateBucket's does."""
+    from ministack.services import s3 as s3_svc
+    from ministack.services.cloudformation import provisioners
+
+    name = f"cfn-hosts-{_uuid_mod.uuid4().hex[:8]}"
+    seen = []
+    monkeypatch.setattr(_lambda_mod, "refresh_s3_bucket_hosts", lambda: seen.append(name in s3_svc._buckets))
+    with request_scope("000000000000", "us-east-1"):
+        provisioners._s3_create("Bucket", {"BucketName": name}, "stack")
+        try:
+            assert seen == [True]
+        finally:
+            provisioners._s3_delete(name, {})
+
+
+_S3_PYTHON_HANDLER = """
+import boto3
+
+def handler(event, context):
+    if event["op"] == "noop":
+        return {}
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket=event["bucket"], Key="k", Body=b"v")
+    listed = [o["Key"] for o in s3.list_objects_v2(Bucket=event["bucket"]).get("Contents", [])]
+    s3.delete_object(Bucket=event["bucket"], Key="k")
+    after = s3.list_objects_v2(Bucket=event["bucket"]).get("KeyCount")
+    return {"listed": listed, "after": after}
+"""
+
+_S3_NODE_HANDLER = """
+const { S3Client, PutObjectCommand, ListObjectsV2Command, DeleteObjectCommand } = require("@aws-sdk/client-s3");
+
+exports.handler = async (event) => {
+  if (event.op === "noop") return {};
+  const s3 = new S3Client({});
+  await s3.send(new PutObjectCommand({ Bucket: event.bucket, Key: "k", Body: "v" }));
+  const listed = (await s3.send(new ListObjectsV2Command({ Bucket: event.bucket }))).Contents.map((o) => o.Key);
+  await s3.send(new DeleteObjectCommand({ Bucket: event.bucket, Key: "k" }));
+  const after = (await s3.send(new ListObjectsV2Command({ Bucket: event.bucket }))).KeyCount;
+  return { listed, after };
+};
+"""
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+@pytest.mark.data_plane
+@pytest.mark.parametrize("runtime,handler,source,filename", [
+    ("python3.12", "index.handler", _S3_PYTHON_HANDLER, "index.py"),
+    ("nodejs22.x", "index.handler", _S3_NODE_HANDLER, "index.js"),
+])
+def test_lambda_docker_sdk_reaches_bucket_made_by_cloudformation_after_cold_start(lam, cfn, runtime, handler, source, filename):
+    """A running container's default SDK client reaches a bucket CloudFormation made after the container started."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fname = f"lam-s3-vhost-{suffix}"
+    stack_name = f"lam-s3-vhost-{suffix}"
+    bucket = f"lam-s3-vhost-{suffix}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(filename, source)
+    lam.create_function(
+        FunctionName=fname, Runtime=runtime, Handler=handler, Role=_LAMBDA_ROLE,
+        Code={"ZipFile": buf.getvalue()}, Timeout=30,
+    )
+    try:
+        resp, payload = _invoke_lambda_payload(lam, fname, {"op": "noop"})
+        assert not resp.get("FunctionError"), payload
+
+        cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({
+            "Resources": {"Bucket": {"Type": "AWS::S3::Bucket", "Properties": {"BucketName": bucket}}}}))
+        deadline = time.time() + 30
+        while cfn.describe_stacks(StackName=stack_name)["Stacks"][0]["StackStatus"] == "CREATE_IN_PROGRESS":
+            assert time.time() < deadline, "stack did not finish"
+            time.sleep(0.5)
+        assert cfn.describe_stacks(StackName=stack_name)["Stacks"][0]["StackStatus"] == "CREATE_COMPLETE"
+
+        resp, payload = _invoke_lambda_payload(lam, fname, {"op": "s3", "bucket": bucket})
+        assert not resp.get("FunctionError"), payload
+        assert payload == {"listed": ["k"], "after": 0}
+    finally:
+        lam.delete_function(FunctionName=fname)
+        cfn.delete_stack(StackName=stack_name)
+
+
 def test_invoke_request_id_matches_context_sync_and_stream(lam):
     """Direct RequestResponse and InvokeWithResponseStream expose the execution's aws_request_id."""
     name = f"reqid-sync-{_uuid_mod.uuid4().hex[:8]}"
