@@ -472,6 +472,60 @@ class TestPointInTimeRecovery:
         assert cluster["arn"] not in dsql_mod._tags
 
 
+class TestMultiRegion:
+    def test_three_regions_wait_for_each_other(self):
+        """PENDING_SETUP measured (eu-central-1 2026-12-23); the switch to
+        ACTIVE once all three list each other is from the AWS documentation."""
+        regions = ("us-east-1", "us-east-2", "us-west-2")
+        arns = {}
+        enabled = {"multiRegionEnabled": True}
+        path = lambda region: f"/cluster/{arns[region].rsplit('/', 1)[1]}"  # noqa: E731
+        try:
+            for region in regions:
+                status, body = _raw("POST", "/cluster", {
+                    "deletionProtectionEnabled": False, "multiRegionProperties": enabled}, region)
+                assert status == 200
+                arns[region] = body["arn"]
+                assert body["multiRegionProperties"] == {"clusters": [body["arn"]]}
+            for region in regions:
+                deadline = time.time() + 60  # CREATING first with a real backend
+                while (got := _raw("GET", path(region), region=region)[1])["status"] == "CREATING":
+                    assert time.time() < deadline
+                    time.sleep(0.5)
+                assert got["status"] == "PENDING_SETUP"
+                peers = [a for r, a in arns.items() if r != region]
+                body = _raw("POST", path(region), {
+                    "multiRegionProperties": {**enabled, "clusters": peers}}, region)[1]
+                assert body["status"] == "UPDATING"
+            for region in regions:
+                got = _raw("GET", path(region), region=region)[1]
+                assert got["status"] == "ACTIVE"
+                assert set(got["multiRegionProperties"]["clusters"]) == set(arns.values())
+        finally:
+            for region in arns:
+                _raw("DELETE", path(region), region=region)
+
+    @pytest.mark.parametrize("props,message", [
+        ({}, "because multiRegionProperties is empty"),
+        ({"multiRegionEnabled": False, "witnessRegion": "us-west-2"}, "is contradictory"),
+        ({"witnessRegion": "us-east-1"}, "must be different from the cluster Region"),
+    ])
+    def test_refused_properties(self, props, message):
+        status, body = _raw("POST", "/cluster", {"multiRegionProperties": props})
+        assert (status, body["reason"]) == (400, "fieldValidationFailed")
+        assert message in body["message"]
+
+    def test_single_region_cluster_cannot_become_multi_region(self, dsql):
+        identifier = _create(dsql)
+        try:
+            status, body = _raw("POST", f"/cluster/{identifier}", {
+                "multiRegionProperties": {"multiRegionEnabled": True}})
+            assert status == 400
+            assert "provided for a single-Region cluster" in body["message"]
+        finally:
+            _cleanup(dsql, identifier)
+
+
 class TestTags:
     def test_tags_via_create_and_tag_ops(self, dsql):
         resp = dsql.create_cluster(tags={"env": "test", "team": "data"})

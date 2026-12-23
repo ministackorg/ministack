@@ -3542,11 +3542,84 @@ def _restore_source(source):
     return cluster, None
 
 
+# ---------------------------------------------------------------------------
+# Multi-Region properties
+#
+# Two layouts: two Regions plus a witness, and (since 2026-12-17) three full
+# Regions, selected with multiRegionEnabled and no witness. The errors and a
+# lone three-Region cluster's PENDING_SETUP were measured on Aurora DSQL,
+# eu-central-1 2026-12-23. That it turns ACTIVE once all three clusters list
+# each other comes from the AWS documentation. Peers share no data here.
+# ---------------------------------------------------------------------------
+
+_THREE_REGION_PEERS = 3
+
+
+def _multi_region_error(props, cluster=None):
+    """Check multiRegionProperties for CreateCluster, or UpdateCluster of ``cluster``."""
+    if props is None:
+        return None
+
+    def refuse(message, field="multi-region-properties"):
+        return _validation(message, reason="fieldValidationFailed", field=field)
+
+    if not props:
+        return refuse(
+            "Aurora DSQL can't complete the request because multiRegionProperties is empty. For a "
+            "multi-Region cluster, set multiRegionEnabled to true, or provide a witnessRegion or "
+            "peer clusters. For a single-Region cluster, remove multiRegionProperties.")
+    if props.get("multiRegionEnabled") is False and (cluster or len(props) > 1):
+        return refuse(
+            "Aurora DSQL can't complete the request. Setting multiRegionEnabled to false inside "
+            "multiRegionProperties is contradictory. Remove multiRegionProperties or set "
+            "multiRegionEnabled to true.", "multi-region-properties.multi-region-enabled")
+    if cluster and not cluster.get("multiRegionProperties"):
+        return refuse(
+            "Aurora DSQL can't update the cluster. Multi-Region properties were provided for a "
+            "single-Region cluster. To proceed, remove the multi-Region properties and try again.")
+    region = get_region()
+    if props.get("witnessRegion") == region:
+        return refuse(
+            f"Invalid input 'multi-region-properties.witness-region: {region}'. Aurora DSQL can't "
+            f"create the multi-region cluster because the witness Region '{region}' must be "
+            "different from the cluster Region. Choose a different AWS Region and try again.",
+            "multi-region-properties.witness-region")
+    return None
+
+
+def _set_multi_region(cluster, props):
+    if not props or props == {"multiRegionEnabled": False}:
+        return  # a single-Region cluster
+    three_regions = cluster.get("_three_regions") or (
+        props.get("multiRegionEnabled") and not props.get("witnessRegion"))
+    # multiRegionEnabled is an input only: responses never carry it.
+    props = {k: v for k, v in props.items() if k != "multiRegionEnabled"}
+    if not three_regions:
+        cluster["multiRegionProperties"] = props
+        return
+    cluster["_three_regions"] = True
+    # The service always lists the cluster itself among its peers.
+    peers = list(dict.fromkeys([cluster["arn"], *(props.get("clusters") or [])]))
+    cluster["multiRegionProperties"] = {"clusters": peers}
+    members = [c for c in _clusters._data.values() if c["arn"] in peers]
+    if len(members) == len(peers) == _THREE_REGION_PEERS and all(
+        set(m.get("multiRegionProperties", {}).get("clusters", ())) == set(peers) for m in members
+    ):
+        for member in members:
+            member["_peered"] = True
+
+
+def _visible_status(cluster):
+    if cluster["status"] == "ACTIVE" and cluster.get("_three_regions") and not cluster.get("_peered"):
+        return "PENDING_SETUP"
+    return cluster["status"]
+
+
 def _cluster_response(cluster, include_tags=False):
     resp = {
         "identifier": cluster["identifier"],
         "arn": cluster["arn"],
-        "status": cluster["status"],
+        "status": _visible_status(cluster),
         "creationTime": cluster["creationTime"],
         "deletionProtectionEnabled": cluster["deletionProtectionEnabled"],
         "recoveryDetails": _recovery_details(cluster),
@@ -3850,7 +3923,8 @@ def _create_cluster(data):
             return json_response(_cluster_response(_clusters[existing_id]))
 
     key_err = _kms_key_error(data.get("kmsEncryptionKey"))
-    err = key_err or _recovery_period_error(data) or _metric_groups_error(data)
+    err = (key_err or _recovery_period_error(data) or _metric_groups_error(data)
+           or _multi_region_error(data.get("multiRegionProperties")))
     if err:
         return err
     source = {}
@@ -3907,14 +3981,13 @@ def _create_cluster(data):
         cluster, source.get("recoveryPeriodInDays", 0) if days is None else days)
     if source:
         cluster["source"] = {"pointInTime": {"sourceClusterArn": source["arn"]}}
-    if data.get("multiRegionProperties"):
-        cluster["multiRegionProperties"] = data["multiRegionProperties"]
     policy = data.get("policy") or source.get("policy")
     if policy:
         cluster["policy"] = policy
         cluster["_policy_version"] = 1
 
     _clusters[identifier] = cluster
+    _set_multi_region(cluster, data.get("multiRegionProperties"))
     if client_token:
         _client_tokens[client_token] = identifier
     tags = {**(_tags.get(source["arn"], {}) if source else {}), **(data.get("tags") or {})}
@@ -4005,9 +4078,10 @@ def _update_cluster(identifier, data):
         return err
     if deleted:
         return _update_deleted_cluster(deleted, data)
-    key_err = _kms_key_error(data.get("kmsEncryptionKey"))
-    if key_err:
-        return key_err
+    err = (_kms_key_error(data.get("kmsEncryptionKey"))
+           or _multi_region_error(data.get("multiRegionProperties"), cluster))
+    if err:
+        return err
 
     if "deletionProtectionEnabled" in data:
         cluster["deletionProtectionEnabled"] = bool(data["deletionProtectionEnabled"])
@@ -4019,8 +4093,7 @@ def _update_cluster(identifier, data):
         cluster["encryptionDetails"] = _encryption_details(
             data["kmsEncryptionKey"], get_account_id(), get_region()
         )
-    if data.get("multiRegionProperties"):
-        cluster["multiRegionProperties"] = data["multiRegionProperties"]
+    _set_multi_region(cluster, data.get("multiRegionProperties"))
     # The change is already in place, so UPDATING shows only in this response.
     return _lifecycle_response(cluster, "UPDATING")
 
