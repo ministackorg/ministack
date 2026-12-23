@@ -3362,6 +3362,21 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     if invocation_type == "DryRun":
         return 204, {"X-Amz-Executed-Version": executed_version}, b""
 
+    durable_config = exec_config.get("DurableConfig") or {}
+    execution_timeout = durable_config.get("ExecutionTimeout")
+    # Configurations using MiniStack's legacy Enabled field may still be stored.
+    message = None
+    if execution_timeout and "Enabled" not in durable_config:
+        if not qualifier:
+            message = "You cannot invoke a durable function using an unqualified ARN."
+        elif invocation_type == "RequestResponse" and execution_timeout > 1800:
+            message = "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes."
+    if message:
+        return 400, {
+            "Content-Type": "application/json",
+            "x-amzn-errortype": "InvalidParameterValueException",
+        }, json.dumps({"Type": "User", "message": message}, separators=(",", ":")).encode()
+
     # Recursive-loop guard — one counter check before anything executes, and
     # the only place the depth is established for everything downstream.
     depth = _inbound_invoke_depth(headers) + 1
@@ -3375,7 +3390,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
     # have a target. The ARN is surfaced back via the X-Amz-Durable-Execution-
     # Arn response header so callers can wire it to follow-up management ops.
     durable_arn = None
-    if _is_durable(func.get("config") or {}):
+    if _is_durable(exec_config):
         from ministack.services import lambda_durable
         try:
             event_payload = json.dumps(event) if not isinstance(event, str) else event
@@ -3385,8 +3400,7 @@ async def _invoke(name: str, event: dict, headers: dict, path_qualifier: str | N
             function_arn=_func_arn(name),
             version=executed_version,
             input_payload=event_payload,
-            execution_timeout=(func.get("config", {}) or {}).get(
-                "DurableConfig", {}).get("ExecutionTimeout"),
+            execution_timeout=execution_timeout,
         )
         durable_arn = rec["DurableExecutionArn"]
         _durable_ctx.set({

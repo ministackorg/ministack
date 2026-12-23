@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation — durable Lambda functions** — `AWS::Lambda::Function` now applies `DurableConfig` with a default retention period of 14 days. Lambda checks the invoked version’s configuration and rejects unqualified durable calls and synchronous calls with execution timeouts over 30 minutes.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed

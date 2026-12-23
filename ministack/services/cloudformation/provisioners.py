@@ -2479,6 +2479,10 @@ def _lambda_create(logical_id, props, stack_name):
             func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
     if props.get("CapacityProviderConfig"):
         func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
+    # As CreateFunction: stored when the template names it, so GetFunction
+    # returns it and an invoke starts a durable execution.
+    if "DurableConfig" in props:
+        func["config"]["DurableConfig"] = {"RetentionPeriodInDays": 14, **props["DurableConfig"]}
     replaced = name in _lambda_svc._functions
     _lambda_svc._functions[name] = func
     # On a stack UPDATE this re-provisions over an existing function; recycle the
@@ -2512,6 +2516,12 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     )
     if replaced is not None:
         return replaced
+
+    if new_props.get("FunctionName") and old_props.get("DurableConfig") and "DurableConfig" not in new_props:
+        raise ValueError(
+            "CloudFormation cannot update a stack when a custom-named resource "
+            f"requires replacing. Rename {name} and update the stack again."
+        )
 
     code = new_props.get("Code", {})
     image_uri = code.get("ImageUri")

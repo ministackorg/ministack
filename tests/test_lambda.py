@@ -11557,7 +11557,7 @@ def test_lambda_durable_config_execution_timeout_alone_enables_durable(lam):
     assert code == 201
     try:
         req = urllib.request.Request(
-            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}:$LATEST/invocations",
             method="POST", data=b"{}", headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req) as r:
             arn = r.headers.get("X-Amz-Durable-Execution-Arn")
@@ -11584,7 +11584,7 @@ def test_lambda_durable_async_invoke_settles_execution(lam):
     assert code == 201
     try:
         req = urllib.request.Request(
-            f"{_ms_endpoint()}/2015-03-31/functions/{fname}/invocations",
+            f"{_ms_endpoint()}/2015-03-31/functions/{fname}:$LATEST/invocations",
             method="POST", data=b"{}",
             headers={"Content-Type": "application/json",
                      "X-Amz-Invocation-Type": "Event"})
