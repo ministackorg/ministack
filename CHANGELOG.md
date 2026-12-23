@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — DynamoDB Streams retry limits** — a failed batch kept retrying until it aged out. The mapping now enforces `MaximumRetryAttempts`, sends exhausted batches to the configured failure destination, and continues with the next batch.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
