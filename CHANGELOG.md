@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation — S3 Object Lock** — `AWS::S3::Bucket` now applies Object Lock and default retention on creation and update. Setting `ObjectLockEnabled` enables versioning, while supplying only `ObjectLockConfiguration` requires versioning to be enabled. `GetBucketVersioning` on a bucket with Object Lock now returns `MfaDelete`, and `ObjectLockConfigurationNotFoundError` names the bucket in `BucketName`, as on AWS.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed

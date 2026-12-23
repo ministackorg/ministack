@@ -1048,6 +1048,137 @@ def test_cfn_s3_bucket_cors_public_access_block_and_website(cfn, s3):
     _wait_stack(cfn, "cfn-s3-configs")
 
 
+def _cfn_object_lock_template(bucket=None, *, logical_id="Bucket", **props):
+    if bucket is not None:
+        props["BucketName"] = bucket
+    return json.dumps({"Resources": {logical_id: {"Type": "AWS::S3::Bucket", "Properties": props}}})
+
+
+def test_cfn_s3_bucket_object_lock_default_retention_applies_to_new_objects(cfn, s3):
+    """ObjectLockEnabled and ObjectLockConfiguration on AWS::S3::Bucket reach
+    GetObjectLockConfiguration, switch versioning on as Object Lock requires,
+    and the default retention covers a new object as it does when set through
+    PutObjectLockConfiguration."""
+    import datetime as _dt
+    bucket = f"cfn-s3-lock-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(
+        bucket, ObjectLockEnabled=True, ObjectLockConfiguration={
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 365}}}))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == {
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 365}}}
+        assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        retention = s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)["Retention"]
+        assert retention["Mode"] == "GOVERNANCE"
+        until = retention["RetainUntilDate"]
+        expected = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=365)
+        assert abs((until - expected).total_seconds()) < 3600
+        with pytest.raises(ClientError) as exc:
+            s3.delete_object(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "AccessDenied"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_object_lock_enabled_without_a_rule_sets_no_default(cfn, s3):
+    """A bucket with Object Lock on and no Rule reads back enabled with no
+    default retention, and takes an explicit retention on an object."""
+    bucket = f"cfn-s3-lock-norule-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(
+        bucket, ObjectLockEnabled=True))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == {
+            "ObjectLockEnabled": "Enabled"}
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "NoSuchObjectLockConfiguration"
+        s3.put_object(Bucket=bucket, Key="held", Body=b"x", ObjectLockMode="GOVERNANCE",
+                      ObjectLockRetainUntilDate="2099-01-01T00:00:00Z")
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_without_object_lock_has_no_object_lock_configuration(cfn, s3):
+    bucket = f"cfn-s3-nolock-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(bucket))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_lock_configuration(Bucket=bucket)
+        assert exc.value.response["Error"]["Code"] == "ObjectLockConfigurationNotFoundError"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_object_lock_configuration_without_versioning_rolls_back(cfn):
+    # Captured on AWS us-east-1, 2026-12-14.
+    stack = f"cfn-s3-lock-config-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack, TemplateBody=_cfn_object_lock_template(
+        logical_id="BucketC", ObjectLockConfiguration={
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}}))
+    try:
+        assert _wait_stack(cfn, stack)["StackStatus"] == "ROLLBACK_COMPLETE"
+        events = cfn.describe_stack_events(StackName=stack)["StackEvents"]
+        failed = next(e for e in events if e["ResourceStatus"] == "CREATE_FAILED")
+        assert failed["LogicalResourceId"] == "BucketC"
+        reason = failed["ResourceStatusReason"]
+        assert re.fullmatch(
+            "Resource handler returned message: \"Versioning must be 'Enabled' on the bucket to apply a "
+            r"Object Lock configuration \(Service: S3, Status Code: 409, Request ID: [^,\s]+, "
+            r'Extended Request ID: [^)\s]+\) \(SDK Attempt Count: 1\)" '
+            rf"\(RequestToken: {_UUID_RE}, HandlerErrorCode: GeneralServiceException\)", reason), reason
+    finally:
+        _delete_cfn_test_stack(cfn, stack)
+
+
+def test_cfn_s3_bucket_object_lock_update_changes_the_default_retention(cfn, s3):
+    """An update turns Object Lock on for a bucket that had none, changes the
+    default retention (it covers objects written afterwards), and dropping the
+    Rule clears the default while Object Lock stays on, which AWS never lets
+    a bucket turn off."""
+    bucket = f"cfn-s3-lock-upd-{_uuid_mod.uuid4().hex[:8]}"
+
+    def lock(**rule):
+        props = {"ObjectLockEnabled": True, "ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}
+        if rule:
+            props["ObjectLockConfiguration"]["Rule"] = {"DefaultRetention": rule}
+        return _cfn_object_lock_template(bucket, **props)
+
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(bucket))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        for template, expected in (
+            (lock(Mode="GOVERNANCE", Days=1), {"ObjectLockEnabled": "Enabled", "Rule": {
+                "DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}}),
+            (lock(Mode="COMPLIANCE", Years=2), {"ObjectLockEnabled": "Enabled", "Rule": {
+                "DefaultRetention": {"Mode": "COMPLIANCE", "Years": 2}}}),
+            (lock(), {"ObjectLockEnabled": "Enabled"}),
+        ):
+            cfn.update_stack(StackName=bucket, TemplateBody=template)
+            stack = _wait_stack(cfn, bucket)
+            assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+            assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == expected
+            assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "NoSuchObjectLockConfiguration"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
 
 @pytest.mark.auth_contract
 def test_cfn_s3_bucket_without_public_access_block_contract(auth_enabled, cfn, s3):
