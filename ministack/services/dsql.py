@@ -476,6 +476,12 @@ class TxnState:
         self.bytes_est = 0  # cumulative DML payload bytes in this txn
         self.aborted = False  # backend reported a failed transaction block
         self.synthetic_abort = False  # *we* rejected a statement mid-transaction
+        # A 40001 ends the whole transaction: no savepoint recovers from it.
+        self.serialization_failed = False
+        # (name, counters) per live savepoint, oldest first. ROLLBACK TO brings
+        # the counters back: undone statements stop counting toward the DDL/DML
+        # and row limits (measured, eu-central-1 2026-12-23).
+        self.savepoints = []
 
     def copy(self):
         other = TxnState()
@@ -488,7 +494,19 @@ class TxnState:
         other.bytes_est = self.bytes_est
         other.aborted = self.aborted
         other.synthetic_abort = self.synthetic_abort
+        other.serialization_failed = self.serialization_failed
+        other.savepoints = list(self.savepoints)
         return other
+
+    def _counters(self):
+        return (self.ddl_seen, self.dml_seen, self.dml_count, self.rows_est, self.bytes_est)
+
+    def _savepoint_index(self, name):
+        """Newest savepoint of that name (an older namesake stays hidden), or None."""
+        for i in range(len(self.savepoints) - 1, -1, -1):
+            if self.savepoints[i][0] == name:
+                return i
+        return None
 
     def begin(self):
         self.in_txn = True
@@ -496,7 +514,8 @@ class TxnState:
         self.dml_count = 0
         self.started_at = time.monotonic()
         self.rows_est = self.bytes_est = 0
-        self.aborted = self.synthetic_abort = False
+        self.aborted = self.synthetic_abort = self.serialization_failed = False
+        self.savepoints = []
 
     def reset(self):
         self.in_txn = False
@@ -504,7 +523,8 @@ class TxnState:
         self.dml_count = 0
         self.started_at = None
         self.rows_est = self.bytes_est = 0
-        self.aborted = self.synthetic_abort = False
+        self.aborted = self.synthetic_abort = self.serialization_failed = False
+        self.savepoints = []
 
     def note_backend_status(self, status):
         """Reconcile with a backend ReadyForQuery status byte (I / T / E)."""
@@ -524,6 +544,8 @@ class TxnState:
             self.begin()
         elif cls == "tcl_end":
             self.reset()
+        elif cls in _SAVEPOINT_CLASSES:
+            self._apply_savepoint(cls, savepoint_name(sql))
         elif cls == "ddl":
             self.ddl_seen = True
         elif cls == "dml":
@@ -533,11 +555,40 @@ class TxnState:
                 self.rows_est += _values_tuple_count(sql)
                 self.bytes_est += len(sql.encode("utf-8", "replace"))
 
+    def _apply_savepoint(self, cls, name):
+        if not self.in_txn:
+            return  # refused by the backend: 25P01
+        if cls == "savepoint":
+            self.savepoints.append((name, self._counters()))
+            return
+        i = self._savepoint_index(name)
+        if i is None:
+            return  # refused by the backend: 3B001
+        if cls == "release":
+            del self.savepoints[i:]
+            return
+        del self.savepoints[i + 1:]
+        (self.ddl_seen, self.dml_seen, self.dml_count,
+         self.rows_est, self.bytes_est) = self.savepoints[i][1]
 
-_DDL_KEYWORDS = {"CREATE", "ALTER", "DROP"}
+
+# COMMENT, GRANT and REVOKE count as DDL too (measured, eu-central-1 2026-12-23).
+_DDL_KEYWORDS = {"CREATE", "ALTER", "DROP", "COMMENT", "GRANT", "REVOKE"}
 _DML_KEYWORDS = {"INSERT", "UPDATE", "DELETE"}
 _TCL_BEGIN = {"BEGIN", "START"}
 _TCL_END = {"COMMIT", "END", "ROLLBACK", "ABORT"}
+
+_SAVEPOINT_RE = re.compile(
+    r"\s*(?:(?P<savepoint>SAVEPOINT)|(?P<release>RELEASE)(?:\s+SAVEPOINT\b)?"
+    r"|(?P<rollback_to>ROLLBACK)(?:\s+(?:WORK|TRANSACTION))?\s+TO(?:\s+SAVEPOINT\b)?)"
+    rf"\s*(?P<name>{_IDENT})", re.I,
+)
+_SAVEPOINT_CLASSES = ("savepoint", "release", "rollback_to")
+
+
+def savepoint_name(sql):
+    m = _SAVEPOINT_RE.match(strip_leading_comments(sql))
+    return fold_identifier(m.group("name"))[0] if m else None
 
 
 def _cte_main_keyword(sql):
@@ -603,8 +654,12 @@ def _explain_inner(sql):
 
 
 def classify_statement(sql):
-    """Classify one statement: ddl | dml | tcl_begin | tcl_end | other."""
+    """Classify one statement: ddl | dml | tcl_begin | tcl_end | savepoint |
+    release | rollback_to | other."""
     s = strip_leading_comments(sql)
+    sp = _SAVEPOINT_RE.match(s)
+    if sp:
+        return next(c for c in _SAVEPOINT_CLASSES if sp.group(c))
     m = re.match(r"\s*([A-Za-z]+)", s)
     if not m:
         return "other"
@@ -626,14 +681,25 @@ def classify_statement(sql):
 
 
 def split_statements(sql):
-    """Split a ``Q`` batch on ';' outside literals, comments and quoted names."""
+    """Split a ``Q`` batch on ';' outside literals, comments, quoted names and
+    the ``BEGIN ATOMIC ... END`` body of a SQL function or procedure."""
     out, last, i, n = [], 0, 0, len(sql)
+    previous, atomic = "", 0  # atomic: open BEGIN ATOMIC / CASE levels
     while i < n:
         j = _skip_noise(sql, i)
         if j != i:
             i = j
             continue
-        if sql[i] == ";":
+        word = _NAME_RE.match(sql, i)
+        if word:
+            text = word.group(0).lower()
+            if atomic:
+                atomic += (text == "case") - (text == "end")
+            elif text == "atomic" and previous == "begin":
+                atomic = 1
+            previous, i = text, word.end()
+            continue
+        if sql[i] == ";" and not atomic:
             out.append(sql[last:i])
             last = i + 1
         i += 1
@@ -678,8 +744,6 @@ _DENYLIST = (
     (r"CREATE\s+DATABASE\b", "CREATE DATABASE"),
     (r"CREATE\s+TYPE\b", "CREATE TYPE"),
     (r"CREATE\s+EXTENSION\b", "CREATE EXTENSION"),
-    (r"CREATE\s+TRIGGER\b", "CREATE TRIGGER"),
-    (r"CREATE\s+(OR\s+REPLACE\s+)?PROCEDURE\b", "CREATE PROCEDURE"),
     (r"CREATE\s+TABLESPACE\b", "CREATE TABLESPACE"),
     (r"CREATE\s+MATERIALIZED\s+VIEW\b", "materialized views"),
     (r"CREATE\s+(TEMP|TEMPORARY|UNLOGGED)\s+TABLE\b", "temporary/unlogged tables"),
@@ -688,8 +752,6 @@ _DENYLIST = (
     (r"NOTIFY\b", "NOTIFY"),
     (r"UNLISTEN\b", "UNLISTEN"),
     (r"TRUNCATE\b", "TRUNCATE"),
-    (r"DO\b", "DO"),
-    (r"SAVEPOINT\b", "SAVEPOINT"),
     (r"LOCK\b", "LOCK TABLE"),
     (r"CREATE\s+RULE\b", "CREATE RULE"),
     (r"CREATE\s+(OR\s+REPLACE\s+)?AGGREGATE\b", "CREATE AGGREGATE"),
@@ -703,7 +765,6 @@ _DENYLIST = (
     (r"VACUUM\b", "VACUUM"),
     (r"CLUSTER\b", "CLUSTER"),
     (r"REINDEX\b", "REINDEX"),
-    (r"ALTER\s+SYSTEM\b", "ALTER SYSTEM"),
     (r"PREPARE\s+TRANSACTION\b", "prepared transactions"),
     (r"(COMMIT|ROLLBACK)\s+PREPARED\b", "prepared transactions"),
 )
@@ -713,11 +774,6 @@ def _check_denylist(sql):
     for pattern, thing in _DENYLIST:
         if re.match(r"\s*" + pattern, sql, re.I):
             return DsqlError("0A000", f"{thing} is not supported")
-    m = re.match(r"\s*CREATE\s+(OR\s+REPLACE\s+)?FUNCTION\b", sql, re.I)
-    if m:
-        lang = re.search(r"\bLANGUAGE\s+['\"]?([A-Za-z0-9_]+)", sql, re.I)
-        if lang and lang.group(1).lower() != "sql":
-            return DsqlError("0A000", f"LANGUAGE {lang.group(1)} is not supported")
     if re.match(r"\s*(CREATE|ALTER)\s+TABLE\b", sql, re.I) or re.match(
         r"\s*CREATE\s+(TEMP|TEMPORARY|UNLOGGED)\s+TABLE\b", sql, re.I
     ):
@@ -728,6 +784,130 @@ def _check_denylist(sql):
         ):
             # On ALTER TABLE it is an ADD CONSTRAINT form, refused as one.
             return DsqlError("0A000", "the EXCLUDE constraint is not supported")
+    return None
+
+
+# --- PL/pgSQL, procedures and triggers --------------------------------------
+#
+# Added to DSQL on 2026-11-19 (PL/pgSQL) and 2026-12-17 (triggers). Codes and
+# messages measured on Aurora DSQL, eu-central-1 2026-12-23.
+
+_ROUTINE_RE = re.compile(
+    r"\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(FUNCTION|PROCEDURE)|(DO))\b", re.I
+)
+_TRIGGER_RE = re.compile(
+    r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\b", re.I
+)
+_AND_CHAIN_RE = re.compile(
+    r"\s*(?:COMMIT|END|ROLLBACK|ABORT)(?:\s+(?:WORK|TRANSACTION))?\s+AND\s+CHAIN\b", re.I
+)
+
+
+def _string_value(token):
+    """Contents of a ``str`` token: quoted ('' unescaped) or dollar-quoted."""
+    if token.startswith("$"):
+        tag = _DOLLAR_TAG_RE.match(token).group(0)
+        return token[len(tag):].removesuffix(tag)
+    return token[1:-1].replace("''", "'")
+
+
+def _check_routine(sql):
+    """Rules for CREATE FUNCTION, CREATE PROCEDURE and DO."""
+    m = _ROUTINE_RE.match(sql)
+    if not m:
+        return None
+    kind = (m.group(1) or m.group(2)).upper()
+    toks = list(_sql_tokens(sql))
+    language, body, header = None, None, []
+    for i, (tok_kind, text) in enumerate(toks):
+        before = toks[i - 1] if i else ("", "")
+        if before == ("name", "language"):
+            language = (_string_value(text) if tok_kind == "str" else text).lower()
+        elif tok_kind == "str" and body is None and (
+            kind == "DO" or before == ("name", "as")
+        ):
+            body = _string_value(text)
+        elif body is None and tok_kind in ("name", "qname"):
+            header.append(text)
+    if language is None and kind == "DO":
+        language = "plpgsql"
+    if kind == "PROCEDURE":
+        if language in ("c", "internal"):
+            return DsqlError("42501", f"permission denied for language {language}")
+    elif language not in (None, "plpgsql") and (kind == "DO" or language != "sql"):
+        what = "DO" if kind == "DO" else "CREATE FUNCTION"
+        return DsqlError("0A000", f"{what} with language {language} not supported")
+    if language == "plpgsql" and body is not None:
+        return _check_plpgsql_body(body, header)
+    return None
+
+
+def _check_plpgsql_body(body, header=()):
+    """Refuse the PL/pgSQL features DSQL doesn't have.
+
+    An EXCEPTION block is reported ahead of anything inside it; otherwise the
+    first offending statement wins. A cursor name that was never declared is
+    left to the backend, which answers 42601 as DSQL does.
+    """
+    toks = list(_sql_tokens(body))
+    words = [t if k in ("name", "qname") else None for k, t in toks]
+
+    def word(i):
+        return words[i] if i < len(words) else None
+
+    def unsupported(what):
+        return DsqlError("0A000", f"unsupported PL/pgSQL feature: {what}")
+
+    if any(a == "exception" and b == "when" for a, b in zip(words, words[1:])):
+        return unsupported("EXCEPTION blocks")
+    known, cursors = set(header), set()
+    for i, w in enumerate(words):
+        if w in ("log", "debug") and i and words[i - 1] == "raise":
+            return unsupported("RAISE LOG/DEBUG")
+        if w == "cursor" and i:
+            # name [ [ NO ] SCROLL ] CURSOR
+            j = i - 1
+            while j > 0 and words[j] in ("scroll", "no"):
+                j -= 1
+            cursors.add(words[j])
+        if w == "in" and word(i + 1) in cursors and i + 2 < len(toks) and (
+            word(i + 2) == "loop" or toks[i + 2][1] == "("
+        ):
+            return unsupported("explicit cursors")
+        if w in ("open", "fetch", "move", "close") and (
+            toks[i - 1][1] in (";", "begin", "then", "else", "loop", ">>") if i else False
+        ):
+            # Up to the statement's end: FETCH NEXT FROM c INTO x, OPEN c FOR ...
+            stop = i + 1
+            while stop < len(toks) and toks[stop][1] != ";":
+                stop += 1
+            names = words[i + 1:stop]
+            if w in ("open", "close"):
+                names = names[:1]
+            elif "into" in names:
+                names = names[:names.index("into")]
+            if any(n in known for n in names if n not in _CASE_WORDS):
+                return unsupported("explicit cursors")
+        if w:
+            known.add(w)
+    return None
+
+
+# What can follow a column called "open" or "close" in a CASE expression.
+_CASE_WORDS = frozenset((None, "when", "else", "end"))
+
+
+def _check_trigger(sql):
+    if re.match(r"\s*CREATE\s+EVENT\s+TRIGGER\b", sql, re.I):
+        return DsqlError("0A000", "unsupported statement: CreateEventTrig")
+    if re.match(r"\s*ALTER\s+TRIGGER\b.*\bDEPENDS\s+ON\s+EXTENSION\b", sql, re.I | re.S):
+        return DsqlError("0A000", "unsupported statement: AlterObjectDepends")
+    if _TRIGGER_RE.match(sql):
+        for kind, text in _sql_tokens(sql):
+            if (kind, text) == ("name", "on"):
+                break
+            if (kind, text) == ("name", "truncate"):
+                return DsqlError("0A000", "TRUNCATE triggers not supported")
     return None
 
 
@@ -753,6 +933,8 @@ _TYPE_ALIASES = {
     "interval": "interval",
     "boolean": "boolean", "bool": "boolean",
     "bytea": "bytea", "uuid": "uuid", "json": "json", "jsonb": "jsonb",
+    # Network address types, 2026-11-18.
+    "inet": "inet", "cidr": "cidr", "macaddr": "macaddr", "macaddr8": "macaddr8",
 }
 
 # Keywords that terminate the type portion of a column definition.
@@ -1384,6 +1566,54 @@ DSQL_SETTINGS = {
     "dsql.enable_batched_nestloop": "on",  # 2026-09-11
 }
 
+# Audit settings (2026-11-18) and their defaults. Changing one needs an audit
+# log delivery in every Region of the cluster; MiniStack has none, so it always
+# answers what DSQL answers in that case (measured, eu-central-1 2026-12-23).
+_AUDIT_SETTINGS = {
+    "dsql_audit.log": "none",
+    "dsql_audit.log_parameter": "off",
+    "dsql_audit.log_parameter_max_size": "0",
+    "dsql_audit.log_rows": "off",
+    "dsql_audit.log_statement": "on",
+}
+# Region of the cluster a connection belongs to, for messages that name it.
+_cluster_region = contextvars.ContextVar("dsql_cluster_region", default="us-east-1")
+
+
+def _audit_error(name):
+    return DsqlError(
+        "55000",
+        f'cannot change audit configuration parameter "{name}" while a region has no audit delivery',
+        f"No audit delivery exists in: {_cluster_region.get()}.",
+        "Make sure audit delivery exists in all regions before setting audit parameters.",
+    )
+
+
+_ALTER_SYSTEM_RE = re.compile(
+    r"\s*ALTER\s+SYSTEM\s+(?:RESET\s+(?P<reset>[\w.]+)"
+    r"|SET\s+(?P<set>[\w.]+)\s*(?:=|\bTO\b)\s*(?P<value>.*?)\s*;?\s*$)", re.I | re.S,
+)
+
+
+def _check_alter_system(sql):
+    """No parameter but the audit ones can be set at system level.
+
+    The AWS documentation shows ``dsql.enable_batched_nestloop`` as an example,
+    but the service refuses it like any other. RESET ALL is accepted.
+    """
+    m = _ALTER_SYSTEM_RE.match(sql)
+    if not m:
+        return None
+    name = (m.group("reset") or m.group("set")).lower()
+    if name in _AUDIT_SETTINGS:
+        return _audit_error(name)
+    if m.group("reset") or m.group("value").upper() == "DEFAULT":
+        if name == "all":
+            return None
+        return DsqlError("42501", f'permission denied to set parameter "{name}"')
+    return DsqlError("0A000", f'ALTER SYSTEM does not support parameter "{name}"')
+
+
 # Settings DSQL refuses to change (SET, SET LOCAL, set_config); RESET and
 # SET ... TO DEFAULT are accepted. Observed, not exhaustive (eu-central-1,
 # 2026-10-04): planner switches like enable_hashjoin and search_path are
@@ -1447,6 +1677,8 @@ def _check_setting(name, values):
         )
     if values is None:
         return None
+    if name in _AUDIT_SETTINGS:
+        return _audit_error(name)
     if name in _UNSETTABLE_PARAMS:
         return DsqlError(
             "0A000", f'setting configuration parameter "{name}" not supported'
@@ -1520,16 +1752,16 @@ def validate(sql, txn_state=None):
                 return DsqlError("0A000", "ddl and dml are not supported in the same transaction",
                                  detail=f"ddl count: 1, dml count: {txn_state.dml_count}")
         elif cls == "dml" and txn_state.ddl_seen:
-            return DsqlError(
-                "25006", "DDL and DML statements cannot be mixed in a transaction"
-            )
-        # Documented DSQL transaction limits (messages are approximations).
+            return DsqlError("0A000", "ddl and dml are not supported in the same transaction",
+                             detail=f"ddl count: 1, dml count: {txn_state.dml_count + 1}")
+        # Message from the AWS quotas page; the live service was seen to close
+        # the connection instead.
         if (
             txn_state.started_at is not None
             and time.monotonic() - txn_state.started_at > 300
         ):
             return DsqlError(
-                "25006", "transaction exceeded the 5 minute duration limit"
+                "54000", "transaction age limit of 300s exceeded"
             )
 
     # Row/size limits apply to any transaction, including an implicit
@@ -1540,15 +1772,26 @@ def validate(sql, txn_state=None):
         rows_est = txn_state.rows_est if txn_state.in_txn else 0
         bytes_est = txn_state.bytes_est if txn_state.in_txn else 0
         if rows_est + _values_tuple_count(s) > 3000:
+            return DsqlError("54000", "transaction row limit exceeded")
+        size = bytes_est + len(s.encode("utf-8", "replace"))
+        if size > 10 * 1024 * 1024:
             return DsqlError(
-                "25006", "transaction exceeds the 3,000 row limit"
-            )
-        if bytes_est + len(s.encode("utf-8", "replace")) > 10 * 1024 * 1024:
-            return DsqlError(
-                "25006", "transaction exceeds the 10 MiB size limit"
+                "54000", "transaction size limit 10mb exceeded",
+                f"Current transaction size {size / (1024 * 1024):.2f}mb > 10mb",
             )
 
     err = _check_denylist(s)
+    if err:
+        return err
+    if _AND_CHAIN_RE.match(s):
+        return DsqlError("0A000", "using AND CHAIN not supported")
+    err = _check_routine(s)
+    if err:
+        return err
+    err = _check_trigger(s)
+    if err:
+        return err
+    err = _check_alter_system(s)
     if err:
         return err
     err = _check_domain(s)
@@ -1695,6 +1938,10 @@ async def _backend_relay(conn, b_reader, c_writer):
     """
     while True:
         type_byte, payload = await _read_frame(b_reader)
+        if type_byte == b"E":
+            payload = _reserved_raise_error(payload)
+            if conn.txn.in_txn and _error_payload_fields(payload)[0] == "40001":
+                conn.txn.serialization_failed = True
         if type_byte == b"Z" and payload:
             conn.txn.note_backend_status(payload[:1])
         if conn.capture is None and conn.result_tags:
@@ -1706,6 +1953,24 @@ async def _backend_relay(conn, b_reader, c_writer):
         else:
             c_writer.write(_frame(type_byte, payload))
             await c_writer.drain()
+
+
+# SQLSTATEs a PL/pgSQL RAISE may not use (every code Postgres defines was tried,
+# eu-central-1 2026-12-23). DSQL refuses them when the RAISE runs, not at CREATE.
+_RESERVED_RAISE_CODES = frozenset(("40001", "58030", "XX000", "XX001", "XX002"))
+
+
+def _reserved_raise_error(payload):
+    """The ErrorResponse DSQL gives when a RAISE used a reserved SQLSTATE."""
+    fields = {f[:1]: f[1:].decode("utf-8", "replace") for f in payload.split(b"\0") if f}
+    code = fields.get(b"C")
+    context = fields.get(b"W", "").split("\n", 1)[0]
+    if code not in _RESERVED_RAISE_CODES or not context.endswith(" at RAISE"):
+        return payload
+    return _error_response(
+        "0A000", "RAISE with internal error code is not permitted",
+        f"SQLSTATE {code} is reserved for system use.",
+    )[5:]
 
 
 def _relabel_iam_result(conn, type_byte, payload):
@@ -1799,16 +2064,23 @@ _ABORTED_ERR = DsqlError(
 
 
 def _abort_gate(conn, sql):
-    """After a synthetic abort, only the statement that ends the block runs.
+    """After a synthetic abort, only the statement that ends the block runs, or
+    a ROLLBACK TO that recovers it. After a 40001 not even that one does.
 
     Returns (error, forward_sql). ``forward_sql`` replaces COMMIT with ROLLBACK
     so the aborted work is discarded and the client sees the ``ROLLBACK``
     command tag, exactly as Postgres reports a committed-but-failed block.
     """
-    if not conn.txn.synthetic_abort:
+    failed = conn.txn.serialization_failed
+    if not conn.txn.synthetic_abort and not failed:
         return None, sql
-    if classify_statement(sql) != "tcl_end":
-        return _ABORTED_ERR, sql
+    cls = classify_statement(sql)
+    if cls == "rollback_to" and not failed:
+        # The backend never saw the refused statement: its block is healthy.
+        conn.txn.synthetic_abort = False
+        return None, sql
+    if cls != "tcl_end":
+        return (_OC001_ERR if failed else _ABORTED_ERR), sql
     conn.txn.synthetic_abort = False
     if re.match(r"\s*(COMMIT|END)\b", strip_leading_comments(sql), re.I):
         return None, "ROLLBACK"
@@ -1958,6 +2230,31 @@ async def _check_statistics_limit(conn, b_writer, sql):
         await _run_backend_capture(conn, b_writer, undo)
     if after is not None and after > before:
         return _STATISTICS_LIMIT_ERR
+    return None
+
+
+# At most 1,000 user-created schemas per database (10 before 2026-12-16).
+# Message and SQLSTATE measured on real DSQL (eu-central-1, 2026-12-23).
+_MAX_SCHEMAS = 1000
+_CREATE_SCHEMA_RE = re.compile(
+    rf"\s*CREATE\s+SCHEMA\s+(IF\s+NOT\s+EXISTS\s+)?({_IDENT})", re.I
+)
+
+
+async def _check_schema_limit(conn, b_writer, sql):
+    m = _CREATE_SCHEMA_RE.match(sql)
+    if not m:
+        return None
+    name = fold_identifier(m.group(2))[0].replace("'", "''")
+    # An existing name is a no-op or the backend's own 42P06, not a new schema.
+    count = await _probe_count(
+        conn, b_writer,
+        "SELECT CASE WHEN bool_or(nspname = '" + name + "') THEN 0 ELSE count(*) FILTER ("
+        "WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public', 'sys')) END "
+        "FROM pg_namespace",
+    )
+    if count is not None and count >= _MAX_SCHEMAS:
+        return DsqlError("54000", f"creating more than {_MAX_SCHEMAS} schemas is not allowed")
     return None
 
 
@@ -2348,8 +2645,8 @@ async def _plan_statement(conn, s, b_writer, allow_probe=True):
             count = await _index_count(conn, b_writer, result.table)
             if count is not None and count >= 24:
                 return "error", DsqlError(
-                    "0A000",
-                    f"table {result.table} already has the maximum of 24 indexes",
+                    "54000",
+                    "more than 24 indexes per table are not allowed",
                 )
         return "rewrite", result
 
@@ -2358,6 +2655,9 @@ async def _plan_statement(conn, s, b_writer, allow_probe=True):
         if err:
             return "error", err
         err = await _check_statistics_limit(conn, b_writer, s)
+        if err:
+            return "error", err
+        err = await _check_schema_limit(conn, b_writer, s)
         if err:
             return "error", err
 
@@ -2388,9 +2688,9 @@ _OC001_ERR = DsqlError(
 )
 
 
-async def _rollback_stale(conn, b_writer):
-    await _run_backend_capture(conn, b_writer, "ROLLBACK")
-    conn.txn.apply("ROLLBACK")
+def _fail_stale(conn):
+    """Fail the block for good: only a full ROLLBACK leaves it, as on DSQL."""
+    conn.txn.serialization_failed = True
     conn.catalog_version = _catalog_versions.get(conn.cluster_id, 0)
 
 
@@ -2457,7 +2757,7 @@ async def _handle_query(conn, sql, b_writer, c_writer):
         # OC001: abort like real DSQL (40001); the next attempt sees the fresh
         # catalog and succeeds.
         if _stale_catalog(conn):
-            await _rollback_stale(conn, b_writer)
+            _fail_stale(conn)
             _reject(conn, c_writer, _OC001_ERR)
             await c_writer.drain()
             return
@@ -2526,14 +2826,17 @@ async def _handle_query(conn, sql, b_writer, c_writer):
         # An aborted block only accepts an explicit rollback; forwarding a
         # batch that opened with COMMIT would commit work the client was told
         # had failed.
-        if conn.txn.synthetic_abort:
-            if re.match(
-                r"\s*(ROLLBACK|ABORT)\b", strip_leading_comments(stmts[0]), re.I
+        failed = conn.txn.serialization_failed
+        if conn.txn.synthetic_abort or failed:
+            first = strip_leading_comments(stmts[0])
+            if re.match(r"\s*(ROLLBACK|ABORT)\b", first, re.I) and not (
+                failed and classify_statement(first) == "rollback_to"
             ):
-                conn.txn.synthetic_abort = False
+                conn.txn.synthetic_abort = conn.txn.serialization_failed = False
             else:
+                err = _OC001_ERR if failed else _ABORTED_ERR
                 c_writer.write(
-                    _error_response(_ABORTED_ERR.sqlstate, _ABORTED_ERR.message)
+                    _error_response(err.sqlstate, err.message)
                     + _ready(_status(conn))
                 )
                 await c_writer.drain()
@@ -2586,6 +2889,7 @@ async def _handle_query(conn, sql, b_writer, c_writer):
                 sim.rows_est,
                 sim.bytes_est,
             )
+            txn.dml_count, txn.savepoints = sim.dml_count, sim.savepoints
         # else: implicit batch committed — connection stays idle.
         if any(classify_statement(st) == "ddl" for st in stmts):
             conn.catalog_version = _bump_catalog(conn.cluster_id)
@@ -2666,7 +2970,7 @@ async def _ext_parse(conn, payload, b_writer, c_writer):
     # in this pipelined batch has been forwarded.
     allow_probe = not conn.ext_forwarded
     if allow_probe and _stale_catalog(conn):
-        await _rollback_stale(conn, b_writer)
+        _fail_stale(conn)
         await _ext_error(conn, c_writer, _OC001_ERR)
         return
 
@@ -2844,6 +3148,9 @@ _EXTENDED_TYPES = frozenset((b"P", b"B", b"D", b"E", b"C", b"S", b"H"))
 
 async def _handle_client(cluster_id, backend_host, backend_port, c_reader, c_writer):
     conn = _Conn(cluster_id)
+    region = _region_of(cluster_id)
+    if region:
+        _cluster_region.set(region)
     b_writer = None
     relay = None
     try:
@@ -2952,7 +3259,7 @@ PG_IMAGE = os.environ.get("DSQL_PG_IMAGE", "postgres:16-alpine")
 # SET and RESET returns to the DSQL value rather than an empty placeholder.
 PG_COMMAND = ["postgres"] + [
     arg
-    for name, default in DSQL_SETTINGS.items()
+    for name, default in {**DSQL_SETTINGS, **_AUDIT_SETTINGS}.items()
     for arg in ("-c", f"{name}={default}")
 ] + ["-c", "default_transaction_isolation=repeatable read"]
 DSQL_PERSIST = os.environ.get("DSQL_PERSIST", "0").lower() in ("1", "true", "yes")
@@ -2992,6 +3299,14 @@ def _cluster_arn(identifier, account_id=None, region=None):
     account_id = account_id or get_account_id()
     region = region or get_region()
     return f"arn:aws:dsql:{region}:{account_id}:cluster/{identifier}"
+
+
+def _region_of(identifier):
+    """Region of a cluster in any tenant, or None (the proxy has no request context)."""
+    for cluster in _clusters._data.values():
+        if isinstance(cluster, dict) and cluster.get("identifier") == identifier:
+            return cluster["arn"].split(":")[3]
+    return None
 
 
 def _identifier_from_arn(arn):

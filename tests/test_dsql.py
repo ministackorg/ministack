@@ -709,8 +709,13 @@ class TestClassifyStatement:
             ("SELECT 1", "other"),
             ("SET search_path TO public", "other"),
             ("SHOW server_version", "other"),
-            ("GRANT SELECT ON t TO r", "other"),
-            ("REVOKE SELECT ON t FROM r", "other"),
+            ("GRANT SELECT ON t TO r", "ddl"),
+            ("REVOKE SELECT ON t FROM r", "ddl"),
+            ("COMMENT ON TABLE t IS 'x'", "ddl"),
+            ("SAVEPOINT a", "savepoint"),
+            ("RELEASE SAVEPOINT a", "release"),
+            ("ROLLBACK TO a", "rollback_to"),
+            ("ROLLBACK WORK TO SAVEPOINT a", "rollback_to"),
             ("AWS IAM GRANT r TO 'arn:aws:iam::123456789012:role/x'", "ddl"),
             ("aws iam revoke r FROM 'arn:aws:iam::123456789012:role/x'", "ddl"),
             # Leading comments must not hide the statement keyword.
@@ -866,8 +871,6 @@ class TestDenylist:
             "CREATE DATABASE foo",
             "CREATE TYPE mood AS ENUM ('sad')",
             "CREATE EXTENSION pgcrypto",
-            "CREATE TRIGGER trg AFTER INSERT ON t EXECUTE FUNCTION f()",
-            "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE TABLESPACE ts LOCATION '/tmp/x'",
             "CREATE TEMP TABLE t (a int)",
             "CREATE TEMPORARY TABLE t (a int)",
@@ -877,11 +880,7 @@ class TestDenylist:
             "NOTIFY chan",
             "UNLISTEN chan",
             "TRUNCATE t",
-            "DO $$ BEGIN NULL; END $$",
-            "SAVEPOINT sp",
             "LOCK TABLE t IN ACCESS EXCLUSIVE MODE",
-            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$",
-            "CREATE FUNCTION f() RETURNS int LANGUAGE C AS 'x'",
             "CREATE MATERIALIZED VIEW mv AS SELECT 1",
             "CREATE TABLE t (a int) PARTITION BY RANGE (a)",
             "CREATE TABLE p (a int, EXCLUDE (a WITH =))",
@@ -898,7 +897,6 @@ class TestDenylist:
             "VACUUM FULL ANALYZE t",
             "CLUSTER t USING idx",
             "REINDEX TABLE t",
-            "ALTER SYSTEM SET work_mem = '4MB'",
             "PREPARE TRANSACTION 'gid'",
             "COMMIT PREPARED 'gid'",
             "ROLLBACK PREPARED 'gid'",
@@ -943,12 +941,158 @@ class TestDenylist:
         assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
 
+class TestSavepointState:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    def _txn(self, *stmts):
+        txn = dsql_mod.TxnState()
+        for sql in ("BEGIN", *stmts):
+            txn.apply(sql)
+        return txn
+
+    def test_rollback_to_forgets_undone_ddl(self):
+        txn = self._txn("SAVEPOINT a", "CREATE TABLE x (i int)", "ROLLBACK TO a")
+        assert txn.in_txn
+        assert dsql_mod.validate("INSERT INTO t VALUES (1)", txn) is None
+
+    def test_rollback_to_restores_row_count(self):
+        rows = "INSERT INTO t VALUES " + ",".join(["(1)"] * 2000)
+        txn = self._txn("SAVEPOINT a", rows)
+        assert dsql_mod.validate(rows, txn).sqlstate == "54000"
+        txn.apply("ROLLBACK TO a")
+        assert dsql_mod.validate(rows, txn) is None
+
+    def test_release_keeps_counters(self):
+        txn = self._txn("SAVEPOINT a", "INSERT INTO t VALUES (1)", "RELEASE a")
+        assert dsql_mod.validate("CREATE TABLE x (i int)", txn).sqlstate == "0A000"
+        assert txn.savepoints == []
+
+    def test_newest_namesake_wins_and_names_fold(self):
+        txn = self._txn("SAVEPOINT A", "INSERT INTO t VALUES (1)", "SAVEPOINT a", 'SAVEPOINT "A"')
+        txn.apply("ROLLBACK TO a")
+        assert [name for name, _ in txn.savepoints] == ["a", "a"]
+        assert txn.dml_seen
+
+    @pytest.mark.parametrize("sql", ["COMMIT AND CHAIN", "ROLLBACK AND CHAIN"])
+    def test_and_chain_refused(self, sql):
+        err = dsql_mod.validate(sql, self._txn())
+        assert (err.sqlstate, err.message) == ("0A000", "using AND CHAIN not supported")
+
+
+class TestProceduralSql:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    FN = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ {} $$"
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$",
+            "CALL p()",
+            "DO $$ BEGIN RAISE NOTICE 'x'; END $$",
+            "DO LANGUAGE plpgsql 'BEGIN NULL; END'",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$",
+            # Text in a body or string is not a clause.
+            "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'LANGUAGE c' $$",
+            FN.format("BEGIN RAISE EXCEPTION 'x' USING ERRCODE = 'P0001'; END"),
+            FN.format("BEGIN RAISE EXCEPTION 'EXCEPTION WHEN'; END"),
+            FN.format("DECLARE c CURSOR FOR SELECT 1; BEGIN RETURN 1; END"),
+            FN.format("DECLARE open int; BEGIN RETURN CASE WHEN true THEN open ELSE 1 END; END"),
+            "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE OR REPLACE TRIGGER g AFTER UPDATE OF truncate ON t EXECUTE FUNCTION f()"
+            .replace("truncate", '"truncate"'),
+            "SET CONSTRAINTS ALL DEFERRED",
+        ],
+    )
+    def test_accepted(self, sql):
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
+    @pytest.mark.parametrize(
+        "sql,sqlstate,message",
+        [
+            (FN.format("BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END"),
+             "0A000", "unsupported PL/pgSQL feature: EXCEPTION blocks"),
+            ("DO $$ BEGIN RAISE LOG 'x'; EXCEPTION WHEN others THEN NULL; END $$",
+             "0A000", "unsupported PL/pgSQL feature: EXCEPTION blocks"),
+            (FN.format("DECLARE c refcursor; BEGIN OPEN c FOR SELECT 1; RETURN 1; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("DECLARE c refcursor; x int; BEGIN FETCH NEXT FROM c INTO x; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("DECLARE c CURSOR FOR SELECT 1; BEGIN FOR r IN c LOOP NULL; END LOOP; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("BEGIN RAISE DEBUG 'x'; RETURN 1; END"),
+             "0A000", "unsupported PL/pgSQL feature: RAISE LOG/DEBUG"),
+            ("CREATE FUNCTION f() RETURNS int LANGUAGE c AS 'x'",
+             "0A000", "CREATE FUNCTION with language c not supported"),
+            ("DO LANGUAGE sql $$ SELECT 1 $$", "0A000", "DO with language sql not supported"),
+            ("CREATE PROCEDURE p() LANGUAGE c AS 'x'", "42501", "permission denied for language c"),
+            ("CREATE TRIGGER g AFTER TRUNCATE ON t EXECUTE FUNCTION f()",
+             "0A000", "TRUNCATE triggers not supported"),
+            ("CREATE EVENT TRIGGER g ON ddl_command_start EXECUTE FUNCTION f()",
+             "0A000", "unsupported statement: CreateEventTrig"),
+            ("ALTER TRIGGER g ON t DEPENDS ON EXTENSION e",
+             "0A000", "unsupported statement: AlterObjectDepends"),
+        ],
+    )
+    def test_refused(self, sql, sqlstate, message):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert (err.sqlstate, err.message) == (sqlstate, message)
+
+    def test_fetch_from_undeclared_name_is_left_to_the_backend(self):
+        sql = self.FN.format("DECLARE x int; BEGIN FETCH c INTO x; RETURN 1; END")
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
+    def test_begin_atomic_body_is_one_statement(self):
+        body = ("CREATE PROCEDURE p() BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; "
+                "SELECT 2; END")
+        assert dsql_mod.split_statements(f"{body}; SELECT 3") == [body, "SELECT 3"]
+
+
+class TestAlterSystem:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    @pytest.mark.parametrize(
+        "sql,sqlstate,message",
+        [
+            ("ALTER SYSTEM SET work_mem = '4MB'", "0A000",
+             'ALTER SYSTEM does not support parameter "work_mem"'),
+            ("ALTER SYSTEM SET dsql.enable_batched_nestloop TO off", "0A000",
+             'ALTER SYSTEM does not support parameter "dsql.enable_batched_nestloop"'),
+            ("ALTER SYSTEM RESET work_mem", "42501", 'permission denied to set parameter "work_mem"'),
+            ("ALTER SYSTEM SET work_mem TO DEFAULT", "42501",
+             'permission denied to set parameter "work_mem"'),
+        ],
+    )
+    def test_refused(self, sql, sqlstate, message):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert (err.sqlstate, err.message) == (sqlstate, message)
+
+    def test_reset_all_accepted(self):
+        assert dsql_mod.validate("ALTER SYSTEM RESET ALL", dsql_mod.TxnState()) is None
+
+    @pytest.mark.parametrize(
+        "sql", ["ALTER SYSTEM SET dsql_audit.log = 'all'", "ALTER SYSTEM RESET dsql_audit.log",
+                "SET dsql_audit.log = 'all'"])
+    def test_audit_parameters_need_a_delivery(self, sql):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert err.sqlstate == "55000"
+        assert err.message == ('cannot change audit configuration parameter "dsql_audit.log" '
+                               "while a region has no audit delivery")
+        assert err.detail == "No audit delivery exists in: us-east-1."
+
+
 class TestColumnTypes:
+    @pytest.mark.parametrize("typ", ["inet", "cidr", "macaddr", "macaddr8"])
+    def test_network_types_accepted(self, typ):
+        for sql in (f"CREATE TABLE t (c {typ} PRIMARY KEY)", f"ALTER TABLE t ADD COLUMN c {typ}"):
+            assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
     @pytest.mark.parametrize(
         "typ",
         [
             "serial", "bigserial", "smallserial",
-            "money", "xml", "inet", "cidr", "macaddr", "macaddr8",
+            "money", "xml", "inet[]",
             "bit", "bit varying", "varbit",
             "point", "line", "lseg", "box", "path", "polygon", "circle",
             "hstore",
@@ -1471,6 +1615,9 @@ class TestDsqlSettings:
 
         assert dsql_mod.PG_COMMAND == [
             "postgres", "-c", "dsql.enable_batched_nestloop=on",
+            "-c", "dsql_audit.log=none", "-c", "dsql_audit.log_parameter=off",
+            "-c", "dsql_audit.log_parameter_max_size=0", "-c", "dsql_audit.log_rows=off",
+            "-c", "dsql_audit.log_statement=on",
             "-c", "default_transaction_isolation=repeatable read",
         ]
 
@@ -1805,8 +1952,8 @@ class TestTxnDiscipline:
         txn.apply("CREATE TABLE a (x int)")
         err = dsql_mod.validate("INSERT INTO a VALUES (1)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "cannot be mixed" in err.message
+        assert (err.sqlstate, err.message, err.detail) == (
+            "0A000", "ddl and dml are not supported in the same transaction", "ddl count: 1, dml count: 1")
 
     def test_commit_resets_state(self):
         txn = dsql_mod.TxnState()
@@ -1832,8 +1979,7 @@ class TestTxnLimits:
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3001))
         err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "3,000" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction row limit exceeded")
 
     def test_exactly_3000_rows_allowed(self):
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3000))
@@ -1847,13 +1993,14 @@ class TestTxnLimits:
         txn.apply(batch)
         err = dsql_mod.validate(batch, txn)  # 2000 + 2000 > 3000
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "3,000" in err.message
+        assert err.message == "transaction row limit exceeded"
 
     def test_oversized_statement_rejected(self):
         sql = "INSERT INTO t VALUES ('" + "x" * (10 * 1024 * 1024 + 1) + "')"
         err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "10 MiB" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction size limit 10mb exceeded")
+        assert err.detail == "Current transaction size 10.00mb > 10mb"
 
     def test_duration_limit(self):
         txn = dsql_mod.TxnState()
@@ -1861,7 +2008,7 @@ class TestTxnLimits:
         txn.started_at -= 301  # simulate a 5+ minute old transaction
         err = dsql_mod.validate("INSERT INTO t VALUES (1)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "5 minute" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction age limit of 300s exceeded")
 
     def test_values_tuple_count(self):
         assert dsql_mod._values_tuple_count("INSERT INTO t VALUES (1, '(a'), (2)") == 2
@@ -2466,8 +2613,8 @@ class TestExtendedProtocol:
                 f"({i})" for i in range(3100)
             )
             result = c.extended(big)
-            assert result.sqlstate == "25006"
-            assert "3,000 row" in result.message
+            assert result.sqlstate == "54000"
+            assert result.message == "transaction row limit exceeded"
 
     def test_locking_clause_rules_apply_over_parse(self, dsql_proxy):
         with _WireClient(dsql_proxy) as c:
@@ -3790,6 +3937,84 @@ class TestLiveProxy:
         finally:
             conn.close()
 
+    def test_savepoints_through_the_proxy(self, dsql_proxy):
+        with _WireClient(dsql_proxy) as c:
+            assert c.simple("SAVEPOINT a").sqlstate == "25P01"
+            c.simple("CREATE TABLE sp_live (id int PRIMARY KEY)")
+            for run in (c.simple, c.extended):
+                run("BEGIN")
+                assert run("INSERT INTO sp_live VALUES (1)").ok
+                assert run("SAVEPOINT a").ok
+                # Refused by Postgres, then by the proxy: both recover.
+                assert run("INSERT INTO sp_live VALUES (1)").sqlstate == "23505"
+                assert run("SELECT 1").sqlstate == "25P02"
+                assert run("ROLLBACK TO a").ok
+                assert run("CREATE TABLE sp_no (i int)").sqlstate == "0A000"
+                assert run("SELECT 1").sqlstate == "25P02"
+                assert run("ROLLBACK TO SAVEPOINT a").ok
+                assert run("INSERT INTO sp_live VALUES (2)").ok
+                assert run("COMMIT").ok
+                assert run("DELETE FROM sp_live WHERE id IN (1, 2)").ok
+            c.simple("BEGIN")
+            assert c.simple("ROLLBACK TO nope").sqlstate == "3B001"
+            c.simple("ROLLBACK")
+            assert c.simple("BEGIN; SAVEPOINT a; INSERT INTO sp_live VALUES (3); "
+                            "ROLLBACK TO a; COMMIT").ok
+            assert c.simple("DROP TABLE sp_live").ok
+
+    def test_triggers_and_procedures_through_the_proxy(self, dsql_proxy):
+        psycopg2 = pytest.importorskip("psycopg2")
+        conn = _pg_connect(dsql_proxy)
+        try:
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE pl_live (id int PRIMARY KEY, ip inet, v int)")
+            cur.execute("CREATE FUNCTION pl_tr() RETURNS trigger LANGUAGE plpgsql AS "
+                        "$$ BEGIN NEW.v := NEW.id * 2; RETURN NEW; END $$")
+            cur.execute("CREATE TRIGGER pl_g BEFORE INSERT ON pl_live FOR EACH ROW "
+                        "EXECUTE FUNCTION pl_tr()")
+            cur.execute("CREATE PROCEDURE pl_p(n int) LANGUAGE plpgsql AS "
+                        "$$ BEGIN INSERT INTO pl_live VALUES (n, '10.0.0.1'); COMMIT; END $$")
+            cur.execute("CALL pl_p(21)")
+            cur.execute("SELECT id, host(ip), v FROM pl_live")
+            assert cur.fetchall() == [(21, "10.0.0.1", 42)]
+            # Reserved SQLSTATEs are refused when the RAISE runs.
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '40001'; END $$")
+            assert exc.value.pgcode == "0A000"
+            assert "RAISE with internal error code is not permitted" in str(exc.value)
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '23505'; END $$")
+            assert exc.value.pgcode == "23505"
+            for sql in ("DROP TABLE pl_live", "DROP FUNCTION pl_tr", "DROP PROCEDURE pl_p"):
+                cur.execute(sql)
+        finally:
+            conn.close()
+
+    def test_max_1000_schemas(self, dsql_proxy, pg_backend):
+        psycopg2 = pytest.importorskip("psycopg2")
+        # Fill up on the backend directly: 1,000 round trips would be slow.
+        direct = psycopg2.connect(host=pg_backend[0], port=pg_backend[1], user="postgres", dbname="postgres")
+        direct.autocommit = True
+        conn = _pg_connect(dsql_proxy)
+        try:
+            cur, admin = conn.cursor(), direct.cursor()
+            admin.execute("SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' "
+                          "AND nspname NOT IN ('information_schema', 'public', 'sys')")
+            missing = 1000 - admin.fetchone()[0]
+            admin.execute(f"DO $$ BEGIN FOR i IN 1..{missing} LOOP "
+                          "EXECUTE 'CREATE SCHEMA lim_' || i; END LOOP; END $$")
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("CREATE SCHEMA lim_over")
+            assert exc.value.pgcode == "54000"
+            assert "creating more than 1000 schemas is not allowed" in str(exc.value)
+            cur.execute("CREATE SCHEMA IF NOT EXISTS lim_1")
+        finally:
+            admin.execute("DO $$ DECLARE r record; BEGIN FOR r IN SELECT nspname FROM pg_namespace "
+                          "WHERE nspname LIKE 'lim\\_%' LOOP EXECUTE 'DROP SCHEMA ' || r.nspname; "
+                          "END LOOP; END $$")
+            conn.close()
+            direct.close()
+
     def test_max_24_indexes_per_table(self, dsql_proxy):
         psycopg2 = pytest.importorskip("psycopg2")
         conn = _pg_connect(dsql_proxy)
@@ -3801,24 +4026,30 @@ class TestLiveProxy:
                 cur.fetchone()  # consume the job_id row
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute("CREATE INDEX ASYNC idx_live_24 ON idx_live (a)")
-            assert exc.value.pgcode == "0A000"
+            assert exc.value.pgcode == "54000"
             assert "24 indexes" in str(exc.value)
             cur.execute("DROP TABLE idx_live")
         finally:
             conn.close()
 
     def test_oc001_stale_catalog(self, dsql_proxy):
-        """A txn that outlives another session's DDL gets 40001 OC001 once."""
+        """A txn that outlives another session's DDL gets 40001 OC001, and no
+        savepoint recovers it: only a full rollback does."""
         psycopg2 = pytest.importorskip("psycopg2")
         stale = _pg_connect(dsql_proxy, autocommit=False)
         other = _pg_connect(dsql_proxy)
         try:
             stale.cursor().execute("SELECT 1")  # opens txn, caches catalog
+            stale.cursor().execute("SAVEPOINT a")
             other.cursor().execute("CREATE TABLE oc_live (a int)")  # bumps it
             with pytest.raises(psycopg2.Error) as exc:
                 stale.cursor().execute("SELECT 1")
             assert exc.value.pgcode == "40001"
             assert "OC001" in str(exc.value)
+            with pytest.raises(psycopg2.Error) as exc:
+                stale.cursor().execute("ROLLBACK TO a")
+            assert exc.value.pgcode == "40001"
+            stale.rollback()
             # Retry on the same session sees the fresh catalog.
             stale.cursor().execute("SELECT 1")
             other.cursor().execute("DROP TABLE oc_live")
@@ -3869,8 +4100,8 @@ class TestLiveProxy:
             )
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute(big)
-            assert exc.value.pgcode == "25006"
-            assert "3,000" in str(exc.value)
+            assert exc.value.pgcode == "54000"
+            assert "transaction row limit exceeded" in str(exc.value)
             cur.execute("SELECT count(*) FROM rl_live")
             assert cur.fetchone()[0] == 0
             cur.execute("DROP TABLE rl_live")
@@ -3885,8 +4116,8 @@ class TestLiveProxy:
             cur.execute("CREATE TABLE tx_live (a int)")  # psycopg2 sends BEGIN
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute("INSERT INTO tx_live VALUES (1)")
-            assert exc.value.pgcode == "25006"
-            assert "cannot be mixed" in str(exc.value)
+            assert exc.value.pgcode == "0A000"
+            assert "ddl and dml are not supported" in str(exc.value)
             conn.rollback()
         finally:
             conn.close()
