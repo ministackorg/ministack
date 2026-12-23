@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation — Lambda custom resource retries** — CloudFormation now invokes custom resource handlers asynchronously so Lambda can retry a function error if the handler fails before sending its response.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
