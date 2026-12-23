@@ -3413,6 +3413,11 @@ _MAX_RECOVERY_DAYS = 35
 _DAY = 86400
 
 
+def _now():
+    """Current time in whole milliseconds, never rounded up into the future."""
+    return int(time.time() * 1000) / 1000
+
+
 def _recovery_period_error(data):
     days = data.get("recoveryPeriodInDays")
     if days is None:
@@ -3452,7 +3457,7 @@ def _set_recovery_period(cluster, days):
     if not days:
         cluster.pop("_recoverable_since", None)
     elif not cluster.get("recoveryPeriodInDays"):
-        cluster["_recoverable_since"] = round(time.time(), 3)
+        cluster["_recoverable_since"] = _now()
     cluster["recoveryPeriodInDays"] = days
 
 
@@ -3462,7 +3467,7 @@ def _recovery_details(cluster):
     # A restored cluster has no window until it is ready.
     if days and not (cluster.get("source") and cluster["status"] == "CREATING"):
         details["earliestRecoverableTime"] = max(
-            cluster["_recoverable_since"], round(time.time() - days * _DAY, 3))
+            cluster["_recoverable_since"], _now() - days * _DAY)
     if days and cluster.get("deletionTime"):
         details["recoverableUntil"] = cluster["deletionTime"] + days * _DAY
     return details
@@ -4139,7 +4144,7 @@ def _delete_cluster(identifier, query_params):
         kept = {k: v for k, v in cluster.items()
                 if k != "policy" and not k.startswith(("_backend", "_has_backend"))}
         _deleted_clusters[identifier] = {
-            **kept, "status": "DELETED", "deletionTime": round(time.time(), 3)}
+            **kept, "status": "DELETED", "deletionTime": _now()}
     else:
         _tags.pop(cluster["arn"], None)
     for key, stream in list(_streams.items()):
