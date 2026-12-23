@@ -7,6 +7,21 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Aurora DSQL — PL/pgSQL, procedures and `DO`** — with `DSQL_STRICT=1` they were refused. PL/pgSQL functions, `CREATE PROCEDURE`, `CALL` and `DO` now run, while `EXCEPTION` blocks, explicit cursors, `RAISE LOG`/`DEBUG` and other languages answer `0A000`, and a `RAISE` with a reserved SQLSTATE fails when it runs, as on the live service (eu-central-1, 2026-12-23). Contributed by @vivedo.
+- **Aurora DSQL — triggers** — `CREATE TRIGGER` was refused. Row, statement and constraint triggers now work, with `SET CONSTRAINTS`; `TRUNCATE` and event triggers answer `0A000`, as on the live service. Contributed by @vivedo.
+- **Aurora DSQL — savepoints** — `SAVEPOINT` was refused. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` now work over both protocols; `ROLLBACK TO` recovers a failed transaction and takes back what the undone statements counted toward the transaction limits. `AND CHAIN` answers `0A000`. Contributed by @vivedo.
+- **Aurora DSQL — network address types** — `inet`, `cidr`, `macaddr` and `macaddr8` columns were refused and now work, keys and indexes included. Contributed by @vivedo.
+- **Aurora DSQL — `ALTER SYSTEM`, audit settings and the schema limit** — `ALTER SYSTEM` and the `dsql_audit.*` settings answer the live service's errors for a cluster without an audit log delivery, and the 1,001st schema fails `54000`. Contributed by @vivedo.
+
+- **Aurora DSQL — point-in-time recovery API** — `recoveryPeriodInDays`, `recoveryDetails` and `source` were ignored. They are now validated and returned, a cluster deleted with a recovery period can be read and listed with `include-deleted` until the period is over or set to 0, and `CreateCluster` with a `source` copies the settings, tags and policy the request leaves out (eu-central-1, 2026-12-23). No data is backed up: a restored cluster starts empty. Contributed by @vivedo.
+- **Aurora DSQL — `metricGroups`** — `CreateCluster` and `UpdateCluster` validate and store the `STATEMENT_STATISTICS` metric group, and `GetCluster` returns it. Contributed by @vivedo.
+- **Aurora DSQL — three-Region clusters** — `multiRegionEnabled` creates a cluster that reads `PENDING_SETUP` until three clusters list each other (the peering step follows the AWS documentation), and contradictory or empty `multiRegionProperties` answer the live service's errors. Peers share no data. Contributed by @vivedo.
+
+### Fixed
+- **Aurora DSQL — transaction limit errors** — the row, size, age and 24-index limits answered `25006` or `0A000` and now `54000` with the live service's message, and DML after DDL answers `0A000` instead of `25006`. `COMMENT`, `GRANT` and `REVOKE` count as DDL. Contributed by @vivedo.
+- **Aurora DSQL — `UpdateCluster` without members** — it answered `ValidationException`. It is now accepted, and every update answers with status `UPDATING`, as on the live service. Contributed by @vivedo.
+
 ## [1.6.4] — 2026-12-22
 
 ### Fixed
