@@ -3267,6 +3267,9 @@ DSQL_PERSIST = os.environ.get("DSQL_PERSIST", "0").lower() in ("1", "true", "yes
 DSQL_STRICT = os.environ.get("DSQL_STRICT", "0").lower() in ("1", "true", "yes")
 
 _clusters = AccountRegionScopedDict()  # identifier -> cluster dict
+# Deleted clusters still inside their recovery period: identifier -> cluster dict.
+# Kept apart from _clusters so that only live clusters get a backend or a port.
+_deleted_clusters = AccountRegionScopedDict()
 _client_tokens = AccountRegionScopedDict()  # clientToken -> identifier (create idempotency)
 _tags = AccountRegionScopedDict()  # cluster/stream arn -> {key: value}
 _streams = AccountRegionScopedDict()  # "{clusterId}/{streamId}" -> stream dict
@@ -3375,7 +3378,7 @@ def _not_found(resource_id, resource_type="cluster"):
 
 
 def _validation(message, reason="other", field=None):
-    extra = {"reason": reason}
+    extra = {"reason": reason} if reason else {}
     if field:
         extra["fieldList"] = [{"name": field, "message": message}]
     return _error("ValidationException", message, 400, **extra)
@@ -3390,6 +3393,155 @@ def _qp(query_params, *names):
     return None
 
 
+def _constraint_error(member, constraint):
+    """The framework-level ValidationException, which carries no reason."""
+    return _validation(
+        f"1 validation error detected: Value at '{member}' failed to satisfy constraint: "
+        f"Member must {constraint}", reason=None)
+
+
+# ---------------------------------------------------------------------------
+# Point-in-time recovery and metric groups
+#
+# API only: MiniStack tracks the settings, the recovery window and the deleted
+# clusters, but backs nothing up. A cluster restored from a source starts with
+# an empty database. Messages and lifecycle measured on Aurora DSQL,
+# eu-central-1 2026-12-23.
+# ---------------------------------------------------------------------------
+
+_MAX_RECOVERY_DAYS = 35
+_DAY = 86400
+
+
+def _recovery_period_error(data):
+    days = data.get("recoveryPeriodInDays")
+    if days is None:
+        return None
+    if isinstance(days, bool) or not isinstance(days, int):
+        kind = "STRING_VALUE" if isinstance(days, str) else "Value"
+        return _error("SerializationException", f"{kind} cannot be converted to Integer", 400)
+    if days < 0:
+        return _constraint_error("recoveryPeriodInDays", "have value greater than or equal to 0")
+    if days > _MAX_RECOVERY_DAYS:
+        return _constraint_error(
+            "recoveryPeriodInDays", f"have value less than or equal to {_MAX_RECOVERY_DAYS}")
+    return None
+
+
+def _metric_groups_error(data):
+    groups = data.get("metricGroups") or []
+    seen = []
+    for i, group in enumerate(groups, 1):
+        name = group.get("metricGroup") if isinstance(group, dict) else None
+        member = f"metricGroups.{i}.member.metricGroup"
+        if name is None:
+            return _constraint_error(member, "not be null")
+        if name != "STATEMENT_STATISTICS":
+            return _constraint_error(member, "satisfy enum value set: [STATEMENT_STATISTICS]")
+        seen.append(name)
+    if len(seen) != len(set(seen)):
+        return _validation(
+            "The metric group list contains duplicate metric groups. Specify each metric "
+            "group only once and try again.",
+            reason="fieldValidationFailed", field="metric-groups")
+    return None
+
+
+def _set_recovery_period(cluster, days):
+    """The window opens when recovery is turned on; changing its length keeps it."""
+    if not days:
+        cluster.pop("_recoverable_since", None)
+    elif not cluster.get("recoveryPeriodInDays"):
+        cluster["_recoverable_since"] = round(time.time(), 3)
+    cluster["recoveryPeriodInDays"] = days
+
+
+def _recovery_details(cluster):
+    days = cluster.get("recoveryPeriodInDays", 0)
+    details = {"recoveryPeriodInDays": days}
+    # A restored cluster has no window until it is ready.
+    if days and not (cluster.get("source") and cluster["status"] == "CREATING"):
+        details["earliestRecoverableTime"] = max(
+            cluster["_recoverable_since"], round(time.time() - days * _DAY, 3))
+    if days and cluster.get("deletionTime"):
+        details["recoverableUntil"] = cluster["deletionTime"] + days * _DAY
+    return details
+
+
+def _deleted_cluster(identifier):
+    """A deleted cluster still in its recovery period, or None. Drops expired ones."""
+    for key, cluster in list(_deleted_clusters.items()):
+        if time.time() >= cluster["deletionTime"] + cluster["recoveryPeriodInDays"] * _DAY:
+            _purge_deleted(key)
+    return _deleted_clusters.get(identifier)
+
+
+def _purge_deleted(identifier):
+    cluster = _deleted_clusters.pop(identifier, None)
+    if cluster:
+        _tags.pop(cluster["arn"], None)
+
+
+def _include_deleted(query_params):
+    return (_qp(query_params, "include-deleted", "includeDeleted") or "").lower() == "true"
+
+
+def _restore_source(source):
+    """Resolve CreateCluster's ``source``: ``(source cluster, None)`` or ``(None, error)``."""
+
+    def refuse(message):
+        return None, _validation(message, reason="fieldValidationFailed", field="source")
+
+    pit = source.get("pointInTime") if isinstance(source, dict) else None
+    if not isinstance(pit, dict):
+        return None, _validation(
+            "Aurora DSQL can't process the request because the source that you specified isn't "
+            "valid. Provide the source in a valid format and try again.", reason=None)
+    given = pit.get("sourceClusterIdentifier")
+    if given is None:
+        return None, _constraint_error(
+            "source.pointInTime.sourceClusterIdentifier", "not be null")
+    if not pit.get("target") or not isinstance(pit["target"], dict):
+        return refuse("Required field missing: source.pointInTime.target")
+
+    arn = given if re.fullmatch(r"arn:aws[\w-]*:dsql:[\w-]+:\d{12}:cluster/[a-z0-9]{26}", str(given)) else None
+    if arn is None:
+        if not re.fullmatch(r"[a-z0-9]{26}", str(given)):
+            return refuse(
+                "Invalid input for 'source.pointInTime.sourceClusterIdentifier'. The source "
+                "cluster identifier isn't valid. Provide either a cluster id or a cluster ARN in "
+                "the format 'arn:partition:dsql:region:account-id:cluster/cluster-id' and try again.")
+        arn = _cluster_arn(given)
+    identifier = _identifier_from_arn(arn)
+    cluster = _deleted_cluster(identifier) or _clusters.get(identifier)
+    if not cluster or cluster["arn"] != arn:
+        return None, _error(
+            "ResourceNotFoundException",
+            f"The resource with ARN {arn} doesn't exist. Verify the ARN and try again.",
+            404, resourceId=identifier, resourceType="cluster")
+    if not cluster.get("recoveryPeriodInDays"):
+        return refuse(
+            "Aurora DSQL can't create the cluster from the source because point-in-time recovery "
+            "isn't enabled on the source cluster. Choose a source cluster that has point-in-time "
+            "recovery enabled and try again.")
+
+    target = pit["target"]
+    if "timespec" in target:
+        spec = target["timespec"] or {}
+        when = spec.get("seconds")
+        if isinstance(when, (int, float)):
+            when += (spec.get("nanos") or 0) / 1e9
+    else:
+        when = target.get("timestamp")
+    earliest = _recovery_details(cluster).get("earliestRecoverableTime")
+    latest = cluster.get("deletionTime") or time.time()
+    if not isinstance(when, (int, float)) or earliest is None or not earliest <= when <= latest:
+        return refuse(
+            "The specified point in time is outside the source cluster's recovery window. "
+            "Specify a time within the recovery window and try again.")
+    return cluster, None
+
+
 def _cluster_response(cluster, include_tags=False):
     resp = {
         "identifier": cluster["identifier"],
@@ -3397,7 +3549,14 @@ def _cluster_response(cluster, include_tags=False):
         "status": cluster["status"],
         "creationTime": cluster["creationTime"],
         "deletionProtectionEnabled": cluster["deletionProtectionEnabled"],
+        "recoveryDetails": _recovery_details(cluster),
+        "metricGroups": cluster.get("metricGroups", []),
     }
+    for key in ("source", "deletionTime"):
+        if cluster.get(key):
+            resp[key] = cluster[key]
+    if include_tags and cluster.get("source") and cluster["status"] == "CREATING":
+        resp["creationProgressPercent"] = 0
     if cluster.get("multiRegionProperties"):
         resp["multiRegionProperties"] = cluster["multiRegionProperties"]
     if cluster.get("encryptionDetails"):
@@ -3691,8 +3850,14 @@ def _create_cluster(data):
             return json_response(_cluster_response(_clusters[existing_id]))
 
     key_err = _kms_key_error(data.get("kmsEncryptionKey"))
-    if key_err:
-        return key_err
+    err = key_err or _recovery_period_error(data) or _metric_groups_error(data)
+    if err:
+        return err
+    source = {}
+    if data.get("source") is not None:
+        source, err = _restore_source(data["source"])
+        if err:
+            return err
 
     identifier = _new_identifier()
     arn = _cluster_arn(identifier, account_id, region)
@@ -3721,24 +3886,40 @@ def _create_cluster(data):
         # background; without one the cluster is metadata-only ACTIVE.
         "status": "CREATING" if has_backend else "ACTIVE",
         "creationTime": int(time.time()),
-        # AWS creates clusters with deletion protection ON by default.
-        "deletionProtectionEnabled": bool(data.get("deletionProtectionEnabled", True)),
-        "encryptionDetails": _encryption_details(data.get("kmsEncryptionKey"), account_id, region),
+        # AWS creates clusters with deletion protection ON by default. A restored
+        # cluster takes every setting the request leaves out from its source.
+        "deletionProtectionEnabled": bool(
+            data.get("deletionProtectionEnabled", source.get("deletionProtectionEnabled", True))),
+        "encryptionDetails": (
+            copy.deepcopy(source["encryptionDetails"])
+            if source and not data.get("kmsEncryptionKey")
+            else _encryption_details(data.get("kmsEncryptionKey"), account_id, region)
+        ),
+        "metricGroups": copy.deepcopy(
+            data["metricGroups"] if data.get("metricGroups") is not None
+            else source.get("metricGroups", [])),
         "port": port,
         "endpoint": f"localhost:{port}",
         "_has_backend": has_backend,
     }
+    days = data.get("recoveryPeriodInDays")
+    _set_recovery_period(
+        cluster, source.get("recoveryPeriodInDays", 0) if days is None else days)
+    if source:
+        cluster["source"] = {"pointInTime": {"sourceClusterArn": source["arn"]}}
     if data.get("multiRegionProperties"):
         cluster["multiRegionProperties"] = data["multiRegionProperties"]
-    if data.get("policy"):
-        cluster["policy"] = data["policy"]
+    policy = data.get("policy") or source.get("policy")
+    if policy:
+        cluster["policy"] = policy
         cluster["_policy_version"] = 1
 
     _clusters[identifier] = cluster
     if client_token:
         _client_tokens[client_token] = identifier
-    if data.get("tags"):
-        _tags[arn] = dict(data["tags"])
+    tags = {**(_tags.get(source["arn"], {}) if source else {}), **(data.get("tags") or {})}
+    if tags:
+        _tags[arn] = tags
 
     if has_backend:
         # This handler runs on a worker thread (dispatch is off the event loop so
@@ -3762,55 +3943,86 @@ def _create_cluster(data):
     return json_response(_cluster_response(cluster))
 
 
-def _get_cluster(identifier):
+def _get_cluster(identifier, query_params):
     cluster = _clusters.get(identifier)
+    if not cluster and _include_deleted(query_params):
+        cluster = _deleted_cluster(identifier)
     if not cluster:
         return _not_found(identifier)
     return json_response(_cluster_response(cluster, include_tags=True))
 
 
-def _lifecycle_response(cluster):
+def _lifecycle_response(cluster, status):
     """UpdateCluster/DeleteCluster return only these four members per the model."""
     return json_response({
         "identifier": cluster["identifier"],
         "arn": cluster["arn"],
-        "status": cluster["status"],
+        "status": status,
         "creationTime": cluster["creationTime"],
     })
 
 
+# UpdateCluster members other than recoveryPeriodInDays, with the names the
+# service gives them in a fieldList.
+_LIVE_ONLY_MEMBERS = {
+    "deletionProtectionEnabled": "deletion-protection-enabled",
+    "kmsEncryptionKey": "kms-encryption-key",
+    "metricGroups": "metric-groups",
+    "multiRegionProperties": "multi-region-properties",
+}
+
+
+def _update_deleted_cluster(cluster, data):
+    """A deleted cluster can only shorten its recovery period; 0 purges it."""
+    for member, field in _LIVE_ONLY_MEMBERS.items():
+        if data.get(member) is not None:
+            return _validation(
+                "Aurora DSQL can't update the cluster because it's deleted. On a deleted cluster, "
+                "you can change only recoveryPeriodInDays and tags. Remove the other parameters "
+                "and try again.", reason="fieldValidationFailed", field=field)
+    days = data.get("recoveryPeriodInDays")
+    if days is not None and days > cluster["recoveryPeriodInDays"]:
+        return _validation(
+            "Aurora DSQL can't increase the recovery period because the cluster is deleted. "
+            "Specify a recoveryPeriodInDays value that's less than or equal to the current value "
+            "and try again.", reason="fieldValidationFailed", field="recovery-period-in-days")
+    if days is not None:
+        cluster["recoveryPeriodInDays"] = days
+        # Purges it when the shorter period is already over, or is 0.
+        _deleted_cluster(cluster["identifier"])
+    return _lifecycle_response(cluster, "UPDATING")
+
+
 def _update_cluster(identifier, data):
     cluster = _clusters.get(identifier)
-    if not cluster:
+    deleted = None if cluster else _deleted_cluster(identifier)
+    if not cluster and not deleted:
         return _not_found(identifier)
-
-    if (
-        "deletionProtectionEnabled" not in data
-        and not data.get("kmsEncryptionKey")
-        and not data.get("multiRegionProperties")
-    ):
-        return _validation(
-            "UpdateCluster requires at least one of deletionProtectionEnabled, "
-            "kmsEncryptionKey, multiRegionProperties",
-            reason="fieldValidationFailed",
-        )
+    # Every member is checked before any is applied; an update without members
+    # is accepted.
+    err = _recovery_period_error(data) or _metric_groups_error(data)
+    if err:
+        return err
+    if deleted:
+        return _update_deleted_cluster(deleted, data)
+    key_err = _kms_key_error(data.get("kmsEncryptionKey"))
+    if key_err:
+        return key_err
 
     if "deletionProtectionEnabled" in data:
         cluster["deletionProtectionEnabled"] = bool(data["deletionProtectionEnabled"])
+    if data.get("recoveryPeriodInDays") is not None:
+        _set_recovery_period(cluster, data["recoveryPeriodInDays"])
+    if data.get("metricGroups") is not None:
+        cluster["metricGroups"] = data["metricGroups"]
     if data.get("kmsEncryptionKey"):
-        key_err = _kms_key_error(data["kmsEncryptionKey"])
-        if key_err:
-            return key_err
         cluster["encryptionDetails"] = _encryption_details(
             data["kmsEncryptionKey"], get_account_id(), get_region()
         )
     if data.get("multiRegionProperties"):
         cluster["multiRegionProperties"] = data["multiRegionProperties"]
-    # Don't clobber CREATING while the backend container is still spinning up.
-    if cluster["status"] != "CREATING":
-        cluster["status"] = "ACTIVE"
-
-    return _lifecycle_response(cluster)
+    # The change is already in place, so UPDATING shows only in this response.
+    return _lifecycle_response(cluster, "UPDATING")
 
 
 def _delete_cluster(identifier, query_params):
@@ -3847,9 +4059,16 @@ def _delete_cluster(identifier, query_params):
         asyncio.get_running_loop().create_task(_teardown_backend(identifier))
     except RuntimeError:
         _remove_container(identifier)
-    cluster["status"] = "DELETING"
-    resp = _lifecycle_response(cluster)
-    _tags.pop(cluster["arn"], None)
+    resp = _lifecycle_response(cluster, "DELETING")
+    if cluster.get("recoveryPeriodInDays"):
+        # Recoverable: the record stays, with its tags, until the period is
+        # over. The live service shows DELETING for about two minutes first.
+        kept = {k: v for k, v in cluster.items()
+                if k != "policy" and not k.startswith(("_backend", "_has_backend"))}
+        _deleted_clusters[identifier] = {
+            **kept, "status": "DELETED", "deletionTime": round(time.time(), 3)}
+    else:
+        _tags.pop(cluster["arn"], None)
     for key, stream in list(_streams.items()):
         if stream["clusterIdentifier"] == identifier:
             _tags.pop(stream["arn"], None)
@@ -3892,9 +4111,13 @@ def _list_clusters(query_params):
                 reason="fieldValidationFailed", field="nextToken",
             )
 
+    clusters = list(_clusters.values())
+    if _include_deleted(query_params):
+        _deleted_cluster(None)  # drops expired records
+        clusters += _deleted_clusters.values()
     summaries = [
         {"identifier": c["identifier"], "arn": c["arn"]}
-        for c in _clusters.values()
+        for c in clusters
     ]
     page = summaries[start : start + max_results]
 
@@ -3964,6 +4187,8 @@ def _put_cluster_policy(identifier, data):
 def _get_cluster_policy(identifier):
     cluster = _clusters.get(identifier)
     if not cluster:
+        if _deleted_cluster(identifier):
+            return _policy_not_found(identifier)
         return _not_found(identifier)
     if "policy" not in cluster:
         return _policy_not_found(identifier)
@@ -4231,7 +4456,7 @@ def _tags_for_arn(arn):
         if _stream_key(cluster_identifier, stream_identifier) not in _streams:
             return None, _not_found(arn, resource_type="stream")
         return _tags.get(arn, {}), None
-    if not identifier or identifier not in _clusters:
+    if identifier not in _clusters and not _deleted_cluster(identifier):
         return None, _not_found(arn, resource_type="cluster")
     return _tags.get(arn, {}), None
 
@@ -4352,7 +4577,7 @@ def _handle_request_sync(method, path, headers, body, query_params):
             if "/" in identifier:
                 return _validation(f"Unknown path: {method} {path}", reason="unknownOperation")
             if method == "GET":
-                return _get_cluster(identifier)
+                return _get_cluster(identifier, query_params)
             if method == "POST":
                 return _update_cluster(identifier, data)
             if method == "DELETE":
@@ -4379,6 +4604,7 @@ def get_state():
             cluster.pop("_backend_port", None)
     return {
         "clusters": clusters,
+        "deleted_clusters": copy.deepcopy(_deleted_clusters),
         "client_tokens": copy.deepcopy(_client_tokens),
         "tags": copy.deepcopy(_tags),
         "streams": copy.deepcopy(_streams),
@@ -4396,6 +4622,7 @@ def _restore_state(data):
         return
     # update() re-homes legacy account-scoped records into their ARN's region.
     _clusters.update(data.get("clusters", {}))
+    _deleted_clusters.update(data.get("deleted_clusters", {}))
     _client_tokens.update(data.get("client_tokens", {}))
     _tags.update(data.get("tags", {}))
     _streams.update(data.get("streams", {}))
@@ -4468,6 +4695,7 @@ def reset():
             logger.warning("reset: DSQL container sweep failed: %s", e)
     _backend_containers.clear()
     _clusters.clear()
+    _deleted_clusters.clear()
     _client_tokens.clear()
     _tags.clear()
     _streams.clear()

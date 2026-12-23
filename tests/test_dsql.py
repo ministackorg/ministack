@@ -80,7 +80,7 @@ class TestClusterLifecycle:
 
         updated = dsql.update_cluster(identifier=identifier, deletionProtectionEnabled=True)
         assert updated["identifier"] == identifier
-        assert updated["status"] == "ACTIVE"
+        assert updated["status"] == "UPDATING"
         assert dsql.get_cluster(identifier=identifier)["deletionProtectionEnabled"] is True
         dsql.update_cluster(identifier=identifier, deletionProtectionEnabled=False)
 
@@ -263,14 +263,11 @@ class TestClusterLifecycle:
             assert exc.value.code == 400, bad
             assert exc.value.headers["x-amzn-errortype"] == "ValidationException"
 
-    def test_update_cluster_empty_body_rejected(self, dsql):
+    def test_update_cluster_without_members_accepted(self, dsql):
         identifier = _create(dsql)
         try:
-            with pytest.raises(ClientError) as exc:
-                dsql.update_cluster(identifier=identifier)
-            err = exc.value.response["Error"]
-            assert err["Code"] == "ValidationException"
-            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert dsql.update_cluster(identifier=identifier)["status"] == "UPDATING"
+            assert _wait_active(dsql, identifier)["deletionProtectionEnabled"] is True
         finally:
             _cleanup(dsql, identifier)
 
@@ -291,6 +288,188 @@ class TestClusterLifecycle:
             assert second["creationTime"] == first["creationTime"]
         finally:
             _cleanup(dsql, identifier)
+
+
+def _raw(method, path, body=None, region="us-east-1"):
+    """Plain HTTP: the pinned botocore model predates the recovery members."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{_ENDPOINT}{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Host": f"dsql.{region}.localhost", "Content-Type": "application/json",
+                 "Authorization": f"AWS4-HMAC-SHA256 Credential=test/20261223/{region}/dsql/aws4_request, "
+                                  "SignedHeaders=host, Signature=0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+    except urllib.error.HTTPError as e:
+        resp = e
+    payload = resp.read()
+    return resp.status, json.loads(payload) if payload else None
+
+
+class TestPointInTimeRecovery:
+    """API only. Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    @pytest.fixture
+    def make(self):
+        ids = []
+
+        def _make(**members):
+            status, body = _raw("POST", "/cluster", {"deletionProtectionEnabled": False, **members})
+            if status == 200:
+                ids.append(body["identifier"])
+            return status, body
+
+        yield _make
+        for i in ids:
+            _raw("POST", f"/cluster/{i}", {"deletionProtectionEnabled": False})
+            _raw("POST", f"/cluster/{i}", {"recoveryPeriodInDays": 0})
+            _raw("DELETE", f"/cluster/{i}")
+
+    @staticmethod
+    def _source(identifier, when):
+        return {"pointInTime": {"sourceClusterIdentifier": identifier, "target": {"timestamp": when}}}
+
+    def test_off_by_default(self, make):
+        _, body = make()
+        assert body["recoveryDetails"] == {"recoveryPeriodInDays": 0}
+        assert body["metricGroups"] == []
+
+    @pytest.mark.parametrize("days,constraint", [
+        (36, "less than or equal to 35"), (-1, "greater than or equal to 0")])
+    def test_period_bounds(self, make, days, constraint):
+        status, body = make(recoveryPeriodInDays=days)
+        assert status == 400
+        assert body["message"] == (
+            "1 validation error detected: Value at 'recoveryPeriodInDays' failed to satisfy "
+            f"constraint: Member must have value {constraint}")
+        assert "reason" not in body
+
+    def test_changing_the_period_keeps_the_window(self, make):
+        _, body = make(recoveryPeriodInDays=2)
+        path = f"/cluster/{body['identifier']}"
+        assert _raw("POST", path, {"recoveryPeriodInDays": 3})[1]["status"] == "UPDATING"
+        details = _raw("GET", path)[1]["recoveryDetails"]
+        assert details["recoveryPeriodInDays"] == 3
+        assert details["earliestRecoverableTime"] == body["recoveryDetails"]["earliestRecoverableTime"]
+        _raw("POST", path, {"recoveryPeriodInDays": 0})
+        assert _raw("GET", path)[1]["recoveryDetails"] == {"recoveryPeriodInDays": 0}
+
+    def test_metric_groups(self, make):
+        group = {"metricGroup": "STATEMENT_STATISTICS"}
+        _, body = make(metricGroups=[group])
+        path = f"/cluster/{body['identifier']}"
+        assert body["metricGroups"] == [group]
+        _raw("POST", path, {})
+        assert _raw("GET", path)[1]["metricGroups"] == [group]
+        _raw("POST", path, {"metricGroups": []})
+        assert _raw("GET", path)[1]["metricGroups"] == []
+        assert "enum value set: [STATEMENT_STATISTICS]" in make(metricGroups=[{"metricGroup": "X"}])[1]["message"]
+        status, body = make(metricGroups=[group, group])
+        assert (status, body["reason"]) == (400, "fieldValidationFailed")
+
+    def test_deleted_cluster_lifecycle(self, make):
+        _, body = make(recoveryPeriodInDays=2, tags={"a": "1"}, policy="{}")
+        i, path = body["identifier"], f"/cluster/{body['identifier']}"
+        assert _raw("DELETE", path)[1]["status"] == "DELETING"
+
+        assert _raw("GET", path)[0] == 404
+        assert _raw("DELETE", path)[0] == 404
+        assert _raw("GET", f"/stream/{i}")[0] == 404
+        assert _raw("GET", f"{path}/policy")[1]["resourceType"] == "policy"
+        status, got = _raw("GET", f"{path}?include-deleted=true")
+        assert (status, got["status"], got["tags"]) == (200, "DELETED", {"a": "1"})
+        assert got["recoveryDetails"]["recoverableUntil"] == pytest.approx(got["deletionTime"] + 2 * 86400)
+        listed = lambda q: [c["identifier"] for c in _raw("GET", f"/cluster{q}")[1]["clusters"]]  # noqa: E731
+        assert i not in listed("")
+        assert i in listed("?include-deleted=true")
+
+        for member, field in (("deletionProtectionEnabled", "deletion-protection-enabled"),
+                              ("metricGroups", "metric-groups")):
+            status, err = _raw("POST", path, {member: []})
+            assert (status, err["fieldList"][0]["name"]) == (400, field)
+        assert "can't increase the recovery period" in _raw("POST", path, {"recoveryPeriodInDays": 3})[1]["message"]
+        assert _raw("POST", path, {"recoveryPeriodInDays": 1})[0] == 200
+        assert _raw("POST", path, {"recoveryPeriodInDays": 0})[0] == 200
+        assert _raw("GET", f"{path}?include-deleted=true")[0] == 404
+
+    def test_restore_copies_what_the_request_omits(self, make):
+        group = [{"metricGroup": "STATEMENT_STATISTICS"}]
+        _, src = make(recoveryPeriodInDays=2, metricGroups=group, tags={"a": "1", "b": "1"}, policy="{}")
+        when = src["recoveryDetails"]["earliestRecoverableTime"]
+        status, body = _raw("POST", "/cluster", {
+            "source": self._source(src["identifier"], when), "tags": {"b": "2"}})
+        assert status == 200
+        restored = f"/cluster/{body['identifier']}"
+        try:
+            assert body["source"] == {"pointInTime": {"sourceClusterArn": src["arn"]}}
+            assert body["metricGroups"] == group
+            assert body["deletionProtectionEnabled"] is False
+            assert body["recoveryDetails"]["recoveryPeriodInDays"] == 2
+            assert _raw("GET", restored)[1]["tags"] == {"a": "1", "b": "2"}
+            assert _raw("GET", f"{restored}/policy")[1]["policy"] == "{}"
+        finally:
+            _raw("POST", restored, {"recoveryPeriodInDays": 0})
+            _raw("DELETE", restored)
+
+    def test_restore_from_a_deleted_cluster(self, make):
+        _, src = make(recoveryPeriodInDays=1)
+        time.sleep(0.05)
+        _raw("DELETE", f"/cluster/{src['identifier']}")
+        gone = _raw("GET", f"/cluster/{src['identifier']}?include-deleted=true")[1]["deletionTime"]
+        spec = {"pointInTime": {"sourceClusterIdentifier": src["arn"],
+                                "target": {"timespec": {"seconds": int(gone), "nanos": int(gone % 1 * 1e9) - 1000000}}}}
+        assert make(source=spec, recoveryPeriodInDays=0)[0] == 200
+        assert make(source=self._source(src["arn"], gone + 60))[0] == 400
+
+    def test_restore_errors(self, make):
+        _, plain = make()
+        _, src = make(recoveryPeriodInDays=1)
+        start = src["recoveryDetails"]["earliestRecoverableTime"]
+        cases = [
+            ({}, 400, "source that you specified isn't valid"),
+            ({"pointInTime": {"target": {"timestamp": 1}}}, 400, "Member must not be null"),
+            ({"pointInTime": {"sourceClusterIdentifier": src["identifier"], "target": {}}}, 400,
+             "Required field missing: source.pointInTime.target"),
+            (self._source("nope", start), 400, "source cluster identifier isn't valid"),
+            (self._source("a" * 26, start), 404, "doesn't exist. Verify the ARN"),
+            (self._source(plain["identifier"], start), 400, "recovery isn't enabled"),
+            (self._source(src["identifier"], start - 60), 400, "outside the source cluster's recovery window"),
+            (self._source(src["identifier"], start + 3600), 400, "outside the source cluster's recovery window"),
+        ]
+        for source, code, message in cases:
+            status, body = make(source=source)
+            assert (status, message in body["message"]) == (code, True), body
+
+    def test_deleted_clusters_persist_and_expire(self, monkeypatch):
+        """In-process: a record survives a restart without a backend, then expires."""
+        import json
+
+        from ministack.core.responses import AccountRegionScopedDict
+
+        def fresh_stores():
+            for name in ("_clusters", "_deleted_clusters", "_tags"):
+                monkeypatch.setattr(dsql_mod, name, AccountRegionScopedDict())
+
+        monkeypatch.setattr(dsql_mod, "DSQL_STRICT", False)
+        fresh_stores()
+        _, _, body = dsql_mod._create_cluster(
+            {"deletionProtectionEnabled": False, "recoveryPeriodInDays": 1, "tags": {"a": "1"}})
+        cluster = json.loads(body)
+        identifier = cluster["identifier"]
+        dsql_mod._delete_cluster(identifier, {})
+        saved = dsql_mod.get_state()
+        fresh_stores()
+        assert dsql_mod._deleted_cluster(identifier) is None
+        dsql_mod.load_persisted_state(saved)
+        assert identifier not in dsql_mod._clusters
+        assert dsql_mod._deleted_cluster(identifier)["status"] == "DELETED"
+        dsql_mod._deleted_clusters[identifier]["deletionTime"] -= 86400
+        assert dsql_mod._deleted_cluster(identifier) is None
+        assert cluster["arn"] not in dsql_mod._tags
 
 
 class TestTags:
