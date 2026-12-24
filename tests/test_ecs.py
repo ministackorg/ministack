@@ -639,6 +639,87 @@ def test_ecs_awsvpc_task_containers_share_localhost(ecs):
     ecs.stop_task(cluster="netns-c", task=single_arn)
 
 
+@requires_ecs_docker
+@pytest.mark.data_plane
+def test_ecs_awsfirelens_logs_go_through_the_task_log_router(ecs, logs, ec2, sm):
+    import docker
+
+    name = f"firelens-{_uuid_mod.uuid4().hex[:8]}"
+    group = f"/ecs/{name}"
+    logs.create_log_group(logGroupName=group)
+    ecs.create_cluster(clusterName=name)
+    secret_arn = sm.create_secret(Name=name, SecretString="json_lines")["ARN"]
+    app = {"name": "app", "image": "alpine:3", "essential": True,
+           "command": ["sh", "-c", "trap 'exit 3' TERM; while true; do echo to-stdout; echo to-stderr >&2; sleep 1; done"],
+           "logConfiguration": {"logDriver": "awsfirelens",
+                                "options": {"Name": "stdout", "log-driver-buffer-limit": "2097152"},
+                                "secretOptions": [{"name": "Format", "valueFrom": secret_arn}]}}
+    router = {"name": "log_router", "image": "public.ecr.aws/aws-observability/aws-for-fluent-bit:stable",
+              "essential": True, "firelensConfiguration": {"type": "fluentbit"},
+              "logConfiguration": {"logDriver": "awslogs", "options": {
+                  "awslogs-group": group, "awslogs-region": "us-east-1", "awslogs-stream-prefix": "router"}}}
+    ecs.register_task_definition(
+        family=name, networkMode="awsvpc", requiresCompatibilities=["FARGATE"], cpu="256", memory="512",
+        containerDefinitions=[app, router],
+    )
+    subnet = ec2.describe_subnets()["Subnets"][0]["SubnetId"]
+    task_arn = ecs.run_task(
+        cluster=name, taskDefinition=name, launchType="FARGATE",
+        networkConfiguration={"awsvpcConfiguration": {"subnets": [subnet]}},
+    )["tasks"][0]["taskArn"]
+
+    def task():
+        return ecs.describe_tasks(cluster=name, tasks=[task_arn])["tasks"][0]
+
+    def containers(**kwargs):
+        return docker.from_env().containers.list(
+            filters={"label": f"com.amazonaws.ecs.task-arn={task_arn}"}, ignore_removed=True, **kwargs)
+
+    def records():
+        found = {}
+        for event in logs.filter_log_events(logGroupName=group)["events"]:
+            if event["message"].startswith("{"):
+                record = json.loads(event["message"])
+                found[record.get("log")] = record
+        return found
+
+    try:
+        _wait_until(lambda: len(containers()) == 3, timeout=120)
+        started = sorted(containers(), key=lambda c: c.attrs["State"]["StartedAt"])
+        assert [c.name.rsplit("-", 1)[-1] for c in started] == ["pause", "log_router", "app"]
+        _wait_until(lambda: {"to-stdout", "to-stderr"} <= set(records()), timeout=120)
+        for source in ("stdout", "stderr"):
+            record = records()[f"to-{source}"]
+            assert record["source"] == source
+            assert record["container_name"] == "app"
+            assert record["ecs_cluster"] == name
+            assert record["ecs_task_arn"] == task_arn
+            assert record["ecs_task_definition"] == f"{name}:1"
+        ecs.stop_task(cluster=name, task=task_arn)
+        _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=60)
+        assert {c["name"]: c["exitCode"] for c in task()["containers"]} == {"app": 3, "log_router": 0}
+    finally:
+        ecs.stop_task(cluster=name, task=task_arn)
+        for container in containers(all=True):
+            container.remove(force=True)
+        sm.delete_secret(SecretId=secret_arn, ForceDeleteWithoutRecovery=True)
+        logs.delete_log_group(logGroupName=group)
+
+
+def test_ecs_firelens_config_applies_the_options_ecs_reads_itself():
+    from ministack.services.ecs import _firelens_config
+
+    config = _firelens_config({"family": "f", "revision": 1, "containerDefinitions": [
+        {"name": "router", "firelensConfiguration": {"type": "fluentbit"}},
+        {"name": "app", "logConfiguration": {"logDriver": "awsfirelens", "options": {
+            "Name": "stdout", "log-driver-buffer-limit": "2097152",
+            "include-pattern": "^keep", "exclude-pattern": "drop$"}}},
+    ]}, "arn:aws:ecs:us-east-1:000000000000:task/c/t", "arn:aws:ecs:us-east-1:000000000000:cluster/c")
+    assert "    Name grep\n    Match app-firelens*\n    Regex log ^keep\n" in config
+    assert "    Name grep\n    Match app-firelens*\n    Exclude log drop$\n" in config
+    assert config.endswith("[OUTPUT]\n    Match app-firelens*\n    Name stdout\n")
+
+
 @pytest.mark.parametrize("has_services", [False, True])
 def test_ecs_central_restore_reconciles_after_loading_state(monkeypatch, tmp_path, has_services):
     """Boot restores tasks and attributes before scheduling service relaunch."""
