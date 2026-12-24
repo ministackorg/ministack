@@ -6228,6 +6228,7 @@ def esm_poll_state(tmp_path, monkeypatch):
         lsvc._kinesis_positions._data.clear()
         lsvc._kinesis_retry_segments._data.clear()
         lsvc._dynamodb_stream_positions._data.clear()
+        lsvc._dynamodb_stream_retries._data.clear()
         lsvc._esm_backoff_until._data.clear()
         lsvc._sqs_esm_pending._data.clear()
         lsvc._esm_inflight.clear()
@@ -12843,6 +12844,81 @@ def test_lambda_esm_dynamodb_max_record_age_to_failure_destination(lam, ddb, sqs
         ddb.delete_table(TableName=table)
 
 
+@pytest.mark.parametrize("max_retries", [0, 2])
+def test_lambda_esm_dynamodb_maximum_retry_attempts(lam, ddb, sqs, logs, max_retries):
+    """Discard the failed batch when retries run out and deliver the next record."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fn, table = f"esm-retries-fn-{suffix}", f"esm-retries-tbl-{suffix}"
+    log_group = f"/aws/lambda/{fn}"
+    code = (
+        "def handler(event, context):\n"
+        "    record_id = event['Records'][0]['dynamodb']['Keys']['id']['S']\n"
+        "    print(f'RECORD={record_id} REQUEST={context.aws_request_id}', flush=True)\n"
+        "    if record_id == 'fail':\n"
+        "        raise RuntimeError('intentional failure')\n"
+    )
+
+    with contextlib.ExitStack() as cleanup:
+        logs.create_log_group(logGroupName=log_group)
+        cleanup.callback(logs.delete_log_group, logGroupName=log_group)
+        lam.create_function(
+            FunctionName=fn, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+            Code={"ZipFile": _make_zip(code)},
+        )
+        cleanup.callback(lam.delete_function, FunctionName=fn)
+        ddb.create_table(
+            TableName=table,
+            AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+            KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+            BillingMode="PAY_PER_REQUEST",
+            StreamSpecification={"StreamEnabled": True, "StreamViewType": "NEW_IMAGE"},
+        )
+        cleanup.callback(ddb.delete_table, TableName=table)
+        ddb.get_waiter("table_exists").wait(TableName=table)
+        stream_arn = ddb.describe_table(TableName=table)["Table"]["LatestStreamArn"]
+        queue = sqs.create_queue(QueueName=f"esm-retries-onfail-{suffix}")["QueueUrl"]
+        cleanup.callback(sqs.delete_queue, QueueUrl=queue)
+        queue_arn = sqs.get_queue_attributes(QueueUrl=queue, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+        mapping = lam.create_event_source_mapping(
+            FunctionName=fn, EventSourceArn=stream_arn, BatchSize=10,
+            StartingPosition="TRIM_HORIZON", MaximumRetryAttempts=max_retries,
+            DestinationConfig={"OnFailure": {"Destination": queue_arn}},
+        )
+        cleanup.callback(lam.delete_event_source_mapping, UUID=mapping["UUID"])
+
+        ddb.put_item(TableName=table, Item={"id": {"S": "fail"}})
+        deadline = time.monotonic() + 10
+        failure = None
+        next_written = False
+        while time.monotonic() < deadline:
+            events = logs.filter_log_events(logGroupName=log_group)["events"]
+            attempts = {
+                line.split("REQUEST=", 1)[1]
+                for event in events
+                for line in event["message"].splitlines()
+                if "RECORD=fail REQUEST=" in line
+            }
+            assert len(attempts) <= max_retries + 1, f"Failing record exceeded its retry budget: {attempts}"
+            if attempts and not next_written:
+                # This write belongs to the next batch, even if the first batch is still retrying.
+                ddb.put_item(TableName=table, Item={"id": {"S": "next"}})
+                next_written = True
+            messages = sqs.receive_message(QueueUrl=queue, MaxNumberOfMessages=1).get("Messages", [])
+            if messages:
+                failure = json.loads(messages[0]["Body"])
+            if failure and any("RECORD=next REQUEST=" in event["message"] for event in events):
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("Mapping did not discard the failed batch and deliver the next record")
+
+        assert len(attempts) == max_retries + 1
+        assert failure["requestContext"]["condition"] == "RetryAttemptsExhausted"
+        assert failure["requestContext"]["approximateInvokeCount"] == max_retries + 1
+        assert failure["DDBStreamBatchInfo"]["streamArn"] == stream_arn
+        assert failure["DDBStreamBatchInfo"]["batchSize"] == 1
+
+
 @pytest.mark.serial
 def test_lambda_keepalive_zero_forces_cold_start(monkeypatch):
     """LAMBDA_KEEPALIVE_MS=0 tears the Docker RIE container down on release, so
@@ -13649,7 +13725,7 @@ def test_lambda_unrunnable_declared_platform_is_remembered(monkeypatch, tmp_path
         # on throwaway state: the code caches are shared with the live server.
         _fresh_extract_cache(monkeypatch, tmp_path)
         for name in ("_layers", "_esms", "_function_urls", "_kinesis_positions",
-                     "_dynamodb_stream_positions", "_esm_backoff_until"):
+                     "_dynamodb_stream_positions", "_dynamodb_stream_retries", "_esm_backoff_until"):
             monkeypatch.setattr(lsvc, name, lsvc.AccountRegionScopedDict())
         monkeypatch.setattr(lsvc, "_pool_clear_all", lambda: None)
         lsvc.reset()
@@ -17163,6 +17239,93 @@ def test_lambda_bucket_hosts_only_grow():
     assert f"192.168.65.254\tnew.{h}" in c.hosts and f"fdc4::254\tnew.{h}" in c.hosts
     assert f"192.168.65.254\told.{h}" in c.hosts and "127.0.0.1\tlocalhost" in c.hosts
     assert lambda_svc._write_s3_bucket_hosts(c, h, ["new", "old"]) and c.writes == 1
+
+
+def test_cfn_bucket_create_refreshes_lambda_bucket_hosts(monkeypatch):
+    """A bucket made by CloudFormation reaches running Lambda containers' bucket hosts, as CreateBucket's does."""
+    from ministack.services import s3 as s3_svc
+    from ministack.services.cloudformation import provisioners
+
+    name = f"cfn-hosts-{_uuid_mod.uuid4().hex[:8]}"
+    seen = []
+    monkeypatch.setattr(_lambda_mod, "refresh_s3_bucket_hosts", lambda: seen.append(name in s3_svc._buckets))
+    with request_scope("000000000000", "us-east-1"):
+        provisioners._s3_create("Bucket", {"BucketName": name}, "stack")
+        try:
+            assert seen == [True]
+        finally:
+            provisioners._s3_delete(name, {})
+
+
+_S3_PYTHON_HANDLER = """
+import boto3
+
+def handler(event, context):
+    if event["op"] == "noop":
+        return {}
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket=event["bucket"], Key="k", Body=b"v")
+    listed = [o["Key"] for o in s3.list_objects_v2(Bucket=event["bucket"]).get("Contents", [])]
+    s3.delete_object(Bucket=event["bucket"], Key="k")
+    after = s3.list_objects_v2(Bucket=event["bucket"]).get("KeyCount")
+    return {"listed": listed, "after": after}
+"""
+
+_S3_NODE_HANDLER = """
+const { S3Client, PutObjectCommand, ListObjectsV2Command, DeleteObjectCommand } = require("@aws-sdk/client-s3");
+
+exports.handler = async (event) => {
+  if (event.op === "noop") return {};
+  const s3 = new S3Client({});
+  await s3.send(new PutObjectCommand({ Bucket: event.bucket, Key: "k", Body: "v" }));
+  const listed = (await s3.send(new ListObjectsV2Command({ Bucket: event.bucket }))).Contents.map((o) => o.Key);
+  await s3.send(new DeleteObjectCommand({ Bucket: event.bucket, Key: "k" }));
+  const after = (await s3.send(new ListObjectsV2Command({ Bucket: event.bucket }))).KeyCount;
+  return { listed, after };
+};
+"""
+
+
+@pytest.mark.skipif(
+    os.environ.get("LAMBDA_EXECUTOR", "").lower() != "docker",
+    reason="requires LAMBDA_EXECUTOR=docker and Docker daemon",
+)
+@pytest.mark.data_plane
+@pytest.mark.parametrize("runtime,handler,source,filename", [
+    ("python3.12", "index.handler", _S3_PYTHON_HANDLER, "index.py"),
+    ("nodejs22.x", "index.handler", _S3_NODE_HANDLER, "index.js"),
+])
+def test_lambda_docker_sdk_reaches_bucket_made_by_cloudformation_after_cold_start(lam, cfn, runtime, handler, source, filename):
+    """A running container's default SDK client reaches a bucket CloudFormation made after the container started."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    fname = f"lam-s3-vhost-{suffix}"
+    stack_name = f"lam-s3-vhost-{suffix}"
+    bucket = f"lam-s3-vhost-{suffix}"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(filename, source)
+    lam.create_function(
+        FunctionName=fname, Runtime=runtime, Handler=handler, Role=_LAMBDA_ROLE,
+        Code={"ZipFile": buf.getvalue()}, Timeout=30,
+    )
+    try:
+        resp, payload = _invoke_lambda_payload(lam, fname, {"op": "noop"})
+        assert not resp.get("FunctionError"), payload
+
+        cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({
+            "Resources": {"Bucket": {"Type": "AWS::S3::Bucket", "Properties": {"BucketName": bucket}}}}))
+        deadline = time.time() + 30
+        while cfn.describe_stacks(StackName=stack_name)["Stacks"][0]["StackStatus"] == "CREATE_IN_PROGRESS":
+            assert time.time() < deadline, "stack did not finish"
+            time.sleep(0.5)
+        assert cfn.describe_stacks(StackName=stack_name)["Stacks"][0]["StackStatus"] == "CREATE_COMPLETE"
+
+        resp, payload = _invoke_lambda_payload(lam, fname, {"op": "s3", "bucket": bucket})
+        assert not resp.get("FunctionError"), payload
+        assert payload == {"listed": ["k"], "after": 0}
+    finally:
+        lam.delete_function(FunctionName=fname)
+        cfn.delete_stack(StackName=stack_name)
 
 
 def test_invoke_request_id_matches_context_sync_and_stream(lam):

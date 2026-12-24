@@ -630,6 +630,22 @@ def _at_time_epoch(expr: str):
     return dt.timestamp()
 
 
+# Any other name, letter case or spacing stays in the Input as written (AWS capture).
+_CONTEXT_ATTRIBUTE_RE = re.compile(r"<aws\.scheduler\.(schedule-arn|scheduled-time|execution-id|attempt-number)>")
+
+
+def _with_context_attributes(text, sched, due):
+    """``text`` with Scheduler's context attributes filled in for a run due at the epoch ``due``. The values
+    go in as plain text, also outside JSON strings, and one run has one execution ID (AWS capture)."""
+    values = {
+        "schedule-arn": sched.get("Arn") or "",
+        "scheduled-time": datetime.fromtimestamp(int(due), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "execution-id": new_uuid(),
+        "attempt-number": "1",  # MiniStack makes one attempt per run
+    }
+    return _CONTEXT_ATTRIBUTE_RE.sub(lambda m: values[m.group(1)], text)
+
+
 def _is_event_bus_arn(arn):
     try:
         spec = parse_arn(arn)
@@ -665,6 +681,7 @@ def _tick_schedules():
 
             expr = sched.get("ScheduleExpression", "")
             one_shot = False
+            last_run = now
 
             at_epoch = _at_time_epoch(expr)
             if at_epoch is not None:
@@ -672,14 +689,22 @@ def _tick_schedules():
                 if now < at_epoch or state_key in _schedule_last_fired:
                     continue
                 one_shot = True
+                due = at_epoch
             else:
                 interval = _eb._parse_rate_seconds(expr)
                 if interval is not None:
-                    # rate(): first run at the StartDate, or right away without one,
-                    # then one interval after the last run.
-                    last_fired = _schedule_last_fired.get(state_key)
-                    if last_fired is not None and now - last_fired < interval:
+                    # rate(): first run at the StartDate, or right away without one, then every interval
+                    # from the time the first run was due; after a pause only the latest run is made.
+                    since = _schedule_last_fired.get(state_key)
+                    if since is not None and now - since < interval:
                         continue
+                    if since is None:
+                        # Runs count from the StartDate, even one that has passed, else from the
+                        # creation or the update that started the schedule over (AWS capture).
+                        since = start if start is not None else _to_epoch(sched.get("LastModificationDate"))
+                        if since is None:
+                            since = now
+                    due = last_run = now - (now - since) % interval
                 else:
                     fields = _eb._parse_cron_fields(expr)
                     if fields is None:
@@ -692,11 +717,14 @@ def _tick_schedules():
                     next_fire = _eb._cron_next_fire(fields, last_dt)
                     if next_fire is None or now_dt < next_fire:
                         continue
+                    due = next_fire.timestamp()
 
-            _schedule_last_fired[state_key] = now
+            _schedule_last_fired[state_key] = last_run
             target = sched.get("Target") or {}
             if not target.get("Arn"):
                 continue
+            if isinstance(target.get("Input"), str):
+                target = {**target, "Input": _with_context_attributes(target["Input"], sched, due)}
             # Fire under the schedule's own account and region so target dispatch
             # observes the same request scope as the schedule resource.
             set_request_account_id(account_id)
