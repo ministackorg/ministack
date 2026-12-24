@@ -137,6 +137,10 @@ def get_state():
         "resource_policies": copy.deepcopy(_resource_policies),
         "exports": copy.deepcopy(_exports),
         "imports": copy.deepcopy(_imports),
+        # Lambda and Pipes persist their read positions, which index these records.
+        "stream_records": copy.deepcopy(_stream_records),
+        "stream_trimmed": copy.deepcopy(_stream_trimmed),
+        "closed_streams": copy.deepcopy(_closed_streams),
     }
 
 
@@ -233,6 +237,9 @@ def _restore_state(data):
         _resource_policies.update(data.get("resource_policies", {}))
         _exports.update(data.get("exports", {}))
         _imports.update(data.get("imports", {}))
+        _stream_records.update(data.get("stream_records", {}))
+        _stream_trimmed.update(data.get("stream_trimmed", {}))
+        _closed_streams.update(data.get("closed_streams", {}))
         # No worker on this side of the restart; DescribeImport closes it out.
         for _desc in _imports._data.values():
             if isinstance(_desc, dict) and _desc.get("ImportStatus") == "IN_PROGRESS":
