@@ -21674,6 +21674,69 @@ def test_custom_resource_timeout_fails_stack(cfn, lam):
         lam.delete_function(FunctionName="cr-test-timeout")
 
 
+# -- Function error -> async retry ------------------------------------------
+
+_CR_HANDLER_FAIL_ONCE = """\
+import json, os, urllib.request
+
+def handler(event, context):
+    marker = event["ResourceProperties"]["Marker"]
+    if not os.path.exists(marker):
+        # First attempt: the function errors before it answers the ResponseURL.
+        with open(marker, "w") as f:
+            f.write(event["RequestId"])
+        raise RuntimeError("first attempt dies before responding")
+    with open(marker) as f:
+        first_request_id = f.read()
+    payload = json.dumps({
+        "Status": "SUCCESS",
+        "RequestId": event["RequestId"],
+        "StackId": event["StackId"],
+        "LogicalResourceId": event["LogicalResourceId"],
+        "PhysicalResourceId": "retried-resource",
+        "Data": {"SameRequest": str(first_request_id == event["RequestId"])},
+    }).encode()
+    req = urllib.request.Request(
+        event["ResponseURL"],
+        data=payload,
+        method="PUT",
+        headers={"content-type": "", "content-length": str(len(payload))},
+    )
+    urllib.request.urlopen(req, timeout=10)
+"""
+
+
+def test_custom_resource_function_error_is_retried(cfn, lam, tmp_path):
+    """CloudFormation invokes a custom resource's function asynchronously, so a
+    function error is retried by Lambda (two retries by default) with the same
+    event; one failed attempt must not leave the stack waiting to ServiceTimeout."""
+    marker = str(tmp_path / f"cr-retry-{_uuid_mod.uuid4().hex}")
+    lam.create_function(
+        FunctionName="cr-test-retry",
+        Runtime="python3.12",
+        Role=_CR_LAMBDA_ROLE,
+        Handler="index.handler",
+        Code={"ZipFile": _cr_make_zip(_CR_HANDLER_FAIL_ONCE)},
+    )
+    tpl = _cfn_custom_template(
+        "cr-test-retry", extra_props={"ServiceTimeout": "20", "Marker": marker},
+        outputs={"Same": {"Value": {"Fn::GetAtt": ["CR", "SameRequest"]}}},
+    )
+    try:
+        cfn.create_stack(StackName="cr-t09r", TemplateBody=tpl)
+        stack = _wait_stack(cfn, "cr-t09r", timeout=60)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        outputs = {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+        assert outputs["Same"] == "True"
+    finally:
+        try:
+            cfn.delete_stack(StackName="cr-t09r")
+            _wait_stack(cfn, "cr-t09r")
+        except Exception:
+            pass
+        lam.delete_function(FunctionName="cr-test-retry")
+
+
 # -- Lambda not found -------------------------------------------------------
 
 def test_custom_resource_lambda_not_found(cfn):
