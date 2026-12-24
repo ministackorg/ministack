@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import re
 import time
+import uuid
 
 import boto3
 import pytest
@@ -916,26 +918,28 @@ def test_scheduler_updated_one_time_schedule_fires_at_its_new_time(tick, updated
 
 def test_scheduler_rate_schedule_runs_at_once_then_every_interval(tick):
     """#3027, observed on AWS (us-east-1, 2026-12-20): new rate() schedules without a StartDate first ran 41-42 s
-    after their creation; rate(2 minutes) ran 41, 132 and 252 s after it."""
+    after their creation; rate(2 minutes) ran 41, 132 and 252 s after it. Later runs count from the first
+    run's time, not from when it was sent (see test_scheduler_scheduled_time_is_when_the_run_was_due)."""
     tick(0)
     assert _request("POST", "/schedules/job", _schedule_props("rate(1 hour)", "job"))[0] == 200
     assert tick(10) == ["job"]
     assert tick(20) == []
-    assert tick(3609) == []
-    assert tick(3610) == ["job"]
+    assert tick(3599) == []
+    assert tick(3600) == ["job"]
 
 
 @pytest.mark.parametrize("start, first_run", [(1100, 1100), (880, 1010)], ids=["ahead", "passed"])
 def test_scheduler_rate_schedule_runs_first_at_its_start_date(tick, start, first_run):
     """#3027, observed on AWS (us-east-1, 2026-12-20): with a StartDate 150 s ahead, rate(1 hour) first ran
-    42 s after the StartDate; with one 2 minutes in the past, 41 s after its creation."""
+    42 s after the StartDate; with one 2 minutes in the past, 41 s after its creation. Both count their
+    runs from the StartDate (see test_scheduler_scheduled_time_is_when_the_run_was_due)."""
     tick(1000)
     props = {**_schedule_props("rate(1 hour)", "job"), "StartDate": start}
     assert _request("POST", "/schedules/job", props)[0] == 200
     seconds = (1010, 1090, 1100)
     assert [tick(second) for second in seconds] == [["job"] if second == first_run else [] for second in seconds]
-    assert tick(first_run + 3599) == []
-    assert tick(first_run + 3600) == ["job"]
+    assert tick(start + 3599) == []
+    assert tick(start + 3600) == ["job"]
 
 
 def test_scheduler_rate_schedule_created_disabled_runs_once_enabled(tick):
@@ -1011,6 +1015,90 @@ def test_scheduler_schedule_moved_to_another_cron_time(tick, monkeypatch, update
     update(1810, at_30, at_20)
     assert tick(1812) == []
     assert tick(4805) == ["at :20"]
+
+
+def test_scheduler_fills_in_context_attributes(tick):
+    """Observed on AWS (us-east-1, 2026-12-22): the four context attributes went into the Input as plain text,
+    also outside JSON strings, with one execution ID per run. Other names, letter case and spacing stayed as
+    written, and GetSchedule returned the Input unchanged."""
+    text = ('{"arn": "<aws.scheduler.schedule-arn>", "time": <aws.scheduler.scheduled-time>, '
+            '"ids": "<aws.scheduler.execution-id> <aws.scheduler.execution-id>", '
+            '"attempt": <aws.scheduler.attempt-number>} <aws.scheduler.foo> <AWS.SCHEDULER.SCHEDULE-ARN> '
+            '<aws.scheduler.schedule-arn > <aws.scheduler.schedule-arn<aws.scheduler.attempt-number>>')
+    arn = "arn:aws:scheduler:us-east-1:000000000000:schedule/default/job"
+    tick(0)
+    assert _request("POST", "/schedules/job", _schedule_props("rate(1 hour)", text))[0] == 200
+
+    run_ids = []
+    for second, scheduled in ((10, "1970-01-01T00:00:00Z"), (3600, "1970-01-01T01:00:00Z")):
+        [delivered] = tick(second)
+        run_id = re.search(r'"ids": "(\S+) ', delivered).group(1)
+        assert str(uuid.UUID(run_id)) == run_id
+        run_ids.append(run_id)
+        assert delivered == (
+            f'{{"arn": "{arn}", "time": {scheduled}, "ids": "{run_id} {run_id}", "attempt": 1}} '
+            "<aws.scheduler.foo> <AWS.SCHEDULER.SCHEDULE-ARN> <aws.scheduler.schedule-arn > "
+            "<aws.scheduler.schedule-arn1>"
+        )
+    assert run_ids[0] != run_ids[1]
+    resp = _request("GET", "/schedules/job")
+    assert _body(resp)["Target"]["Input"] == text
+
+
+def test_scheduler_input_object_from_a_stack_is_passed_on(tick):
+    """A stack can store Target.Input as an object. It reaches the target as before, and the schedules
+    after it still run."""
+    from ministack.services.cloudformation import provisioners
+
+    tick(0)
+    target = _schedule_props("rate(1 hour)", "")["Target"]
+    provisioners._scheduler_schedule_create(
+        "Job", {"Name": "object", "Target": {**target, "Input": {"arn": "<aws.scheduler.schedule-arn>"}}}, "stack")
+    text = _schedule_props("rate(1 hour)", "<aws.scheduler.attempt-number>")
+    assert _request("POST", "/schedules/text", text)[0] == 200
+    assert tick(10) == [{"arn": "<aws.scheduler.schedule-arn>"}, "1"]
+
+
+@pytest.mark.parametrize("expression, start, runs", [
+    pytest.param("rate(2 minutes)", None, [(105, "00:01:40"), (220, None), (221, "00:03:40"), (345, "00:05:40")],
+                 id="rate"),
+    pytest.param("rate(1 hour)", 160, [(105, None), (160, "00:02:40"), (3759, None), (3760, "01:02:40")],
+                 id="StartDate ahead"),
+    pytest.param("rate(1 hour)", 40, [(105, "00:00:40"), (3639, None), (3640, "01:00:40")],
+                 id="StartDate passed"),
+    pytest.param("cron(* * * * ? *)", None, [(105, None), (125, "00:02:00"), (185, "00:03:00")], id="cron"),
+    pytest.param("at(1970-01-01T00:03:00)", None, [(105, None), (185, "00:03:00"), (245, None)], id="at"),
+])
+def test_scheduler_scheduled_time_is_when_the_run_was_due(tick, expression, start, runs):
+    """Observed on AWS (us-east-1, 2026-12-22): <aws.scheduler.scheduled-time> was the time a run was due, to
+    the second, not when it was sent. rate(2 minutes) gave its creation time, then exactly 2 and 4 minutes
+    later; with a StartDate, rate(1 hour) gave the StartDate, also for one 2 minutes before the creation;
+    cron(* * * * ? *) gave each full minute and at() its own time."""
+    tick(100.5)
+    props = _schedule_props(expression, "<aws.scheduler.scheduled-time>")
+    if start is not None:
+        props["StartDate"] = start
+    assert _request("POST", "/schedules/job", props)[0] == 200
+    assert [tick(second) for second, _ in runs] == [
+        [f"1970-01-01T{scheduled}Z"] if scheduled else [] for _, scheduled in runs
+    ]
+
+
+@pytest.mark.parametrize("created_state, updated_expression", [
+    pytest.param("DISABLED", "rate(1 hour)", id="enabled"),
+    pytest.param("ENABLED", "rate(2 hours)", id="another rate"),
+])
+def test_scheduler_scheduled_time_after_a_schedule_starts_over(tick, created_state, updated_expression):
+    """Observed on AWS (us-east-1, 2026-12-22): rate(1 hour) enabled 60 s after it was created DISABLED, or
+    updated to rate(2 hours) after its first run, gave the time of the update as scheduled time."""
+    tick(0)
+    props = _schedule_props("rate(1 hour)", "<aws.scheduler.scheduled-time>")
+    assert _request("POST", "/schedules/job", {**props, "State": created_state})[0] == 200
+    assert tick(10) == ([] if created_state == "DISABLED" else ["1970-01-01T00:00:00Z"])
+    assert tick(61.5) == []
+    assert _request("PUT", "/schedules/job", {**props, "ScheduleExpression": updated_expression})[0] == 200
+    assert tick(70) == ["1970-01-01T00:01:01Z"]
+    assert tick(80) == []
 
 
 def test_scheduler_start_scheduler_starts_daemon_once(monkeypatch):
