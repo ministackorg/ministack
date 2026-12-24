@@ -8264,6 +8264,7 @@ def _release_esm_poll_state(esm_id: str) -> None:
     container does not accumulate one entry per create/delete cycle."""
     with _dynamodb_stream_positions_lock:
         _dynamodb_stream_positions.pop(esm_id, None)
+        _dynamodb_stream_retries.pop(esm_id, None)
     _kinesis_positions.pop(esm_id, None)
     _kinesis_retry_segments.pop(esm_id, None)
     _esm_backoff_until.pop(esm_id, None)
@@ -8281,6 +8282,9 @@ _kinesis_positions = AccountRegionScopedDict()
 _kinesis_retry_segments = AccountRegionScopedDict()
 # Per-ESM DynamoDB stream tracking: esm_uuid -> {shard_id: position}
 _dynamodb_stream_positions = AccountRegionScopedDict()
+# Failed DynamoDB batches: esm_uuid -> (stream position, raw batch size, invoke count).
+# Transient, like the stream records the batches refer to.
+_dynamodb_stream_retries = AccountRegionScopedDict()
 _dynamodb_stream_positions_lock = threading.Lock()
 # Per-ESM invoke-failure cooldown: esm_uuid -> monotonic time before which the
 # poller skips this ESM. Keeps a broken ESM's retries paced even while other
@@ -8801,7 +8805,7 @@ def _kinesis_retry_done(esm_id, shard_id):
             _kinesis_retry_segments[esm_id].pop(shard_id, None)
 
 
-def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, condition):
+def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, condition, invoke_count):
     """July 2026: send a DynamoDB-stream ESM on-failure invocation record to the
     configured `DestinationConfig.OnFailure` target (SQS/SNS) when a batch ages
     past `MaximumRecordAgeInSeconds` (`MaxRecordAgeExceeded`) or exhausts its
@@ -8824,7 +8828,7 @@ def _send_ddb_stream_failure_record(esm, func_rec, batch, stream_arn, result, co
             "requestId": new_uuid(),
             "functionArn": config.get("FunctionArn", ""),
             "condition": condition,
-            "approximateInvokeCount": 1,
+            "approximateInvokeCount": invoke_count,
         },
         "responseContext": {
             "statusCode": 200,
@@ -8932,8 +8936,14 @@ def _poll_dynamodb_streams():
                 # the trim horizon rather than replaying from a stale offset.
                 pos = max(_dynamodb_stream_positions[esm_id], horizon)
                 _dynamodb_stream_positions[esm_id] = pos
+                retry_pos, batch_size, invoke_count = _dynamodb_stream_retries.get(
+                    esm_id, (pos, esm.get("BatchSize", 100), 0)
+                )
+                if retry_pos != pos:
+                    # The failed records have moved behind the trim horizon.
+                    _dynamodb_stream_retries.pop(esm_id, None)
+                    batch_size, invoke_count = esm.get("BatchSize", 100), 0
 
-            batch_size = esm.get("BatchSize", 100)
             batch = _ddb.stream_records_since(table_name, pos, batch_size)
             if not batch:
                 continue
@@ -8947,6 +8957,7 @@ def _poll_dynamodb_streams():
                 # All records filtered — advance position so we don't re-evaluate.
                 with _dynamodb_stream_positions_lock:
                     _dynamodb_stream_positions[esm_id] = pos + raw_len
+                    _dynamodb_stream_retries.pop(esm_id, None)
                 processed_any = True
                 continue
 
@@ -8962,10 +8973,9 @@ def _poll_dynamodb_streams():
                     "ESM: Lambda %s failed processing DynamoDB stream batch from %s (errorType=%s errorMessage=%s)\n%s",
                     func_name, table_name, err_type, err_msg, result.get("log", ""),
                 )
-                # July 2026: enforce MaximumRecordAgeInSeconds. If the oldest
-                # record in the failing batch has aged past the limit, discard
-                # the batch to the OnFailure destination (MaxRecordAgeExceeded)
-                # and advance the shard so a poison batch can't block it forever.
+                if not (result.get("throttle") or result.get("service_error")):
+                    invoke_count += 1
+                condition = None
                 max_age = esm.get("MaximumRecordAgeInSeconds")
                 if max_age and int(max_age) > 0:
                     oldest = min(
@@ -8974,21 +8984,19 @@ def _poll_dynamodb_streams():
                         default=time.time(),
                     )
                     if (time.time() - oldest) > int(max_age):
-                        _send_ddb_stream_failure_record(
-                            esm, func_rec, batch, source_arn, result, "MaxRecordAgeExceeded")
-                        with _dynamodb_stream_positions_lock:
-                            _dynamodb_stream_positions[esm_id] = pos + raw_len
-                        processed_any = True
-                        continue
-                # Position doesn't advance on failure, so the next pass
-                # would refetch this exact batch — don't report it as
-                # processed.
-                _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
+                        condition = "MaxRecordAgeExceeded"
+                max_retries = esm.get("MaximumRetryAttempts", -1)
+                if condition is None and isinstance(max_retries, int) and 0 <= max_retries < invoke_count:
+                    condition = "RetryAttemptsExhausted"
+                if condition is None:
+                    # Keep the original batch boundary even if newer records arrive.
+                    with _dynamodb_stream_positions_lock:
+                        if esm_id in _esms:
+                            _dynamodb_stream_retries[esm_id] = (pos, raw_len, invoke_count)
+                            _esm_backoff_until[esm_id] = time.time() + _ESM_BACKOFF_SECONDS
+                    continue
+                _send_ddb_stream_failure_record(esm, func_rec, batch, source_arn, result, condition, invoke_count)
             else:
-                processed_any = True
-                _esm_backoff_until.pop(esm_id, None)
-                with _dynamodb_stream_positions_lock:
-                    _dynamodb_stream_positions[esm_id] = pos + raw_len
                 esm["LastProcessingResult"] = "OK"
                 log_output = result.get("log", "")
                 if log_output:
@@ -8997,6 +9005,12 @@ def _poll_dynamodb_streams():
                     "ESM: Lambda %s processed %d DynamoDB stream records from %s",
                     func_name, len(batch), table_name,
                 )
+            processed_any = True
+            with _dynamodb_stream_positions_lock:
+                _esm_backoff_until.pop(esm_id, None)
+                _dynamodb_stream_retries.pop(esm_id, None)
+                if esm_id in _esms:
+                    _dynamodb_stream_positions[esm_id] = pos + raw_len
         finally:
             _request_account_id.reset(account_token)
             _request_region.reset(region_token)
@@ -9408,7 +9422,9 @@ def reset():
     _function_urls.clear()
     _kinesis_positions.clear()
     _kinesis_retry_segments.clear()
-    _dynamodb_stream_positions.clear()
+    with _dynamodb_stream_positions_lock:
+        _dynamodb_stream_positions.clear()
+        _dynamodb_stream_retries.clear()
     _esm_backoff_until.clear()
     _sqs_esm_pending.clear()
     _pool_clear_all()

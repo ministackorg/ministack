@@ -1703,6 +1703,8 @@ def _s3_create(logical_id, props, stack_name):
     tags = _tag_map(props.get("Tags"))
     if tags:
         _s3._bucket_tags[name] = tags
+    # As CreateBucket does: a running Docker Lambda container needs the new bucket's virtual host.
+    _s3._refresh_lambda_bucket_hosts()
     return name, _s3_attrs(name)
 
 
