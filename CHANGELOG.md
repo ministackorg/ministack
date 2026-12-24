@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **EventBridge Scheduler — context attributes** — `<aws.scheduler.schedule-arn>`, `<aws.scheduler.scheduled-time>`, `<aws.scheduler.execution-id>` and `<aws.scheduler.attempt-number>` reached the target as written. They are now filled into the `Input` as plain text, also outside JSON strings: the schedule ARN, the time the run was due (such as `2026-12-22T22:55:52Z`), a new ID for each run and `1`. A `rate()` schedule now counts its runs from its `StartDate`, or else its creation or the update that started it over, as AWS does, not from when MiniStack sent the last one, so they stay exactly one interval apart. Contributed by @jankreimeier.
 - **ECS — FireLens log routing** — in an `awsvpc` task, the output of a container with `logDriver` `awsfirelens` never reached the `fluentbit` log router. The router now starts first, with a generated configuration that sends each such container to the output in its `options` and `secretOptions`, and records carry the task metadata. Contributed by @kharabasz.
 
 ## [1.6.4] — 2026-12-22
