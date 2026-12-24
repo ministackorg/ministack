@@ -1,4 +1,5 @@
 import asyncio
+import datetime as _dt
 import json
 import os
 import re
@@ -1099,6 +1100,127 @@ def test_scheduler_scheduled_time_after_a_schedule_starts_over(tick, created_sta
     assert _request("PUT", "/schedules/job", {**props, "ScheduleExpression": updated_expression})[0] == 200
     assert tick(70) == ["1970-01-01T00:01:01Z"]
     assert tick(80) == []
+
+
+def _epoch(utc):
+    return _dt.datetime.fromisoformat(utc).replace(tzinfo=_dt.timezone.utc).timestamp()
+
+
+def _zone_props(expression, zone, text="<aws.scheduler.scheduled-time>"):
+    return {**_schedule_props(expression, text), "ScheduleExpressionTimezone": zone}
+
+
+@pytest.mark.parametrize("created_by", ["CreateSchedule", "stack"])
+@pytest.mark.parametrize("expression, zone, runs", [
+    ("at(2026-12-23T16:11:00)", "America/New_York", ["21:11:00"]),
+    ("at(2026-12-24T02:41:00)", "Asia/Kolkata", ["21:11:00"]),
+    ("at(2026-12-23T21:11:00)", "America/New_York", []),
+    ("at(2026-12-23T21:11:00)", "Asia/Tokyo", ["12:11:00"]),
+    ("cron(11 16 * * ? *)", "America/New_York", ["21:11:00"]),
+    ("cron(11 6 * * ? *)", "Asia/Tokyo", ["21:11:00"]),
+    ("cron(11 21 * * ? *)", "America/New_York", []),
+    ("cron(11 21 * * ? *)", None, ["21:11:00"]),
+])
+def test_scheduler_runs_at_the_local_time_of_its_time_zone(tick, monkeypatch, created_by, expression, zone, runs):
+    """Observed on AWS (us-east-1, 2026-12-23): the same schedules, created at 21:10:03 UTC and watched until
+    21:12:40, ran with these scheduled times. The at() time that had already passed in Tokyo ran right away."""
+    from ministack.services.cloudformation import provisioners
+
+    tick(_epoch("2026-12-23T21:10:03"))
+    props = _zone_props(expression, zone)
+    if zone is None:
+        del props["ScheduleExpressionTimezone"]
+    if created_by == "stack":
+        provisioners._scheduler_schedule_create("Job", {"Name": "job", **props}, "stack")
+    else:
+        assert _request("POST", "/schedules/job", props)[0] == 200
+    assert _body(_request("GET", "/schedules/job"))["ScheduleExpressionTimezone"] == (zone or "UTC")
+    delivered = [run for second in range(10, 160, 10) for run in tick(_epoch("2026-12-23T21:10:03") + second)]
+    assert delivered == [f"2026-12-23T{run}Z" for run in runs]
+
+
+@pytest.mark.parametrize("expression, start, end, runs", [
+    pytest.param("cron(30 2 * * ? *)", "2026-03-07T12:00:00", "2026-03-09T12:00:00", ["2026-03-09T06:30:00Z"],
+                 id="skipped in spring"),
+    pytest.param("cron(30 1 * * ? *)", "2026-10-31T12:00:00", "2026-11-02T12:00:00",
+                 ["2026-11-01T06:30:00Z", "2026-11-02T06:30:00Z"], id="twice in autumn"),
+    pytest.param("cron(30 1 * * ? *)", "2026-11-01T05:50:00", "2026-11-02T12:00:00",
+                 ["2026-11-01T06:30:00Z", "2026-11-02T06:30:00Z"], id="created between the two"),
+    pytest.param("cron(0/30 * * * ? *)", "2026-11-01T04:10:00", "2026-11-01T07:40:00",
+                 [f"2026-11-01T{run}:00Z" for run in ("04:30", "06:00", "06:30", "07:00", "07:30")],
+                 id="every half hour in autumn"),
+    pytest.param("cron(0 8 * * ? *)", "2026-03-07T00:00:00", "2026-03-09T00:00:00",
+                 ["2026-03-07T13:00:00Z", "2026-03-08T12:00:00Z"], id="same local time after the change"),
+])
+def test_scheduler_cron_across_a_clock_change(tick, expression, start, end, runs):
+    """From the AWS documentation, not observed: a cron() time that the change in spring skips does not run,
+    and one that occurs twice in autumn runs only the second time. New York changed on 2026-03-08 and 2026-11-01."""
+    tick(_epoch(start))
+    assert _request("POST", "/schedules/job", _zone_props(expression, "America/New_York"))[0] == 200
+    ticks = range(int(_epoch(start)), int(_epoch(end)), 600)
+    assert [run for second in ticks for run in tick(second)] == runs
+
+
+def test_scheduler_cron_only_at_skipped_times_does_not_stop_the_others(tick):
+    """New York skips 2:30 on the second Sunday of every March, so this cron() schedule never runs."""
+    tick(_epoch("2026-12-23T12:00:00"))
+    for name, expression in (("never", "cron(30 2 ? 3 1#2 *)"), ("other", "cron(5 7 * * ? *)")):
+        assert _request("POST", f"/schedules/{name}", _zone_props(expression, "America/New_York", name))[0] == 200
+    assert tick(_epoch("2026-12-23T12:00:10")) == []
+    assert tick(_epoch("2026-12-23T12:05:00")) == ["other"]
+
+
+@pytest.mark.parametrize("zone, message", [
+    ("Mars/Base", "Invalid timezone Mars/Base."),
+    ("america/new_york", "Invalid timezone america/new_york."),
+    ("", "1 validation error detected: Value '' at 'scheduleExpressionTimezone' failed to satisfy constraint: "
+         "Member must have length greater than or equal to 1"),
+])
+def test_scheduler_refuses_an_unknown_time_zone(zone, message):
+    """Observed on AWS (us-east-1, 2026-12-23), for Mars/Base also from UpdateSchedule and together with an
+    invalid expression."""
+    from ministack.services.cloudformation import provisioners
+
+    refused = _zone_props("at(tomorrow)", zone)
+    assert _request("POST", "/schedules/job", _schedule_props("rate(1 hour)", "job"))[0] == 200
+    for method, name in (("POST", "new"), ("PUT", "job")):
+        resp = _request(method, f"/schedules/{name}", refused)
+        assert (resp[0], _body(resp)["__type"], _body(resp)["Message"]) == (400, "ValidationException", message)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        provisioners._scheduler_schedule_create("Job", {"Name": "new", **refused}, "stack")
+    with pytest.raises(ValueError, match=re.escape(message)):
+        provisioners._scheduler_schedule_update("job", {}, refused, "stack")
+    assert _request("GET", "/schedules/new")[0] == 404
+    assert _body(_request("GET", "/schedules/job"))["ScheduleExpressionTimezone"] == "UTC"
+
+
+@pytest.mark.parametrize("zone, due", [
+    ("EST", "17:00:00"), ("US/Eastern", "17:00:00"), ("+02:00", "10:00:00"), ("GMT+2", "10:00:00"),
+])
+def test_scheduler_accepts_old_names_and_offsets_as_time_zone(tick, zone, due):
+    """Observed on AWS (us-east-1, 2026-12-23): these were accepted. The times they run at were not observed."""
+    tick(_epoch("2026-12-23T00:00:00"))
+    assert _request("POST", "/schedules/job", _zone_props("at(2026-12-23T12:00:00)", zone))[0] == 200
+    assert tick(_epoch(f"2026-12-23T{due}") - 1) == []
+    assert tick(_epoch(f"2026-12-23T{due}")) == [f"2026-12-23T{due}Z"]
+
+
+@pytest.mark.parametrize("updated_by", ["UpdateSchedule", "stack"])
+@pytest.mark.parametrize("expression, runs_again", [("at(2026-12-23T12:00:00)", True), ("rate(1 day)", False)])
+def test_scheduler_schedule_moved_to_another_time_zone(tick, updated_by, expression, runs_again):
+    """A one-time schedule that has run gets a new time and runs again. rate() does not depend on the zone."""
+    from ministack.services.cloudformation import provisioners
+
+    tick(_epoch("2026-12-23T12:00:00"))
+    old, new = _zone_props(expression, "UTC", "job"), _zone_props(expression, "America/New_York", "job")
+    assert _request("POST", "/schedules/job", old)[0] == 200
+    assert tick(_epoch("2026-12-23T12:00:10")) == ["job"]
+    if updated_by == "stack":
+        provisioners._scheduler_schedule_update("job", old, new, "stack")
+    else:
+        assert _request("PUT", "/schedules/job", new)[0] == 200
+    assert tick(_epoch("2026-12-23T16:59:59")) == []
+    assert tick(_epoch("2026-12-23T17:00:00")) == (["job"] if runs_again else [])
 
 
 def test_scheduler_start_scheduler_starts_daemon_once(monkeypatch):
