@@ -27350,6 +27350,136 @@ def test_cfn_lambda_function_tenancy_change_under_custom_name_is_refused(cfn, la
         _delete_cfn_test_stack(cfn, name)
 
 
+def _cfn_durable_function_template(name, durable):
+    props = {
+        "FunctionName": name, "Runtime": "python3.12", "Handler": "index.handler",
+        "Role": "arn:aws:iam::000000000000:role/lambda-role",
+        "Code": {"ZipFile": "def handler(e, c):\n    return {}\n"},
+    }
+    if durable:
+        props["DurableConfig"] = durable
+    return json.dumps({"Resources": {"Fn": {"Type": "AWS::Lambda::Function",
+                                            "Properties": props}}})
+
+
+def test_cfn_lambda_function_durable_config_is_stored_and_read_back(cfn, lam):
+    """DurableConfig on AWS::Lambda::Function reaches the function as it does
+    through CreateFunction: GetFunction and GetFunctionConfiguration return it,
+    and an invoke starts a durable execution. A function without one stays
+    non-durable and returns no DurableConfig."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    name = f"cfn-fn-durable-{uid}"
+    plain = f"cfn-fn-plain-{uid}"
+    durable = {"ExecutionTimeout": 3600, "RetentionPeriodInDays": 7}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    cfn.create_stack(StackName=plain, TemplateBody=_cfn_durable_function_template(plain, None))
+    try:
+        for stack_name in (name, plain):
+            stack = _wait_stack(cfn, stack_name)
+            assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+
+        assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+        assert lam.get_function(FunctionName=name)["Configuration"]["DurableConfig"] == durable
+        endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+        for fn, durable_run in ((name + ":$LATEST", True), (plain, False)):
+            req = urllib.request.Request(
+                f"{endpoint}/2015-03-31/functions/{fn}/invocations", method="POST",
+                data=b"{}", headers={"Content-Type": "application/json",
+                                   "X-Amz-Invocation-Type": "Event" if durable_run else "RequestResponse"})
+            with urllib.request.urlopen(req) as resp:
+                arn = resp.headers.get("X-Amz-Durable-Execution-Arn")
+            assert bool(arn) is durable_run, (fn, arn)
+        assert "DurableConfig" not in lam.get_function_configuration(FunctionName=plain)
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+        _delete_cfn_test_stack(cfn, plain)
+
+
+def test_cfn_lambda_function_durable_config_update_applies_the_new_value(cfn, lam):
+    """Updating the durable settings is reflected in GetFunctionConfiguration."""
+    name = f"cfn-fn-durable-upd-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 60}))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == {
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
+
+        for durable in ({"ExecutionTimeout": 120, "RetentionPeriodInDays": 3},
+                        {"ExecutionTimeout": 300, "RetentionPeriodInDays": 14}):
+            cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+                name, durable))
+            stack = _wait_stack(cfn, name)
+            assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+            config = lam.get_function_configuration(FunctionName=name)
+            assert config.get("DurableConfig") == durable
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+@pytest.fixture
+def cfn_durable_stack(cfn):
+    name = f"cfn-fn-durable-{_uuid_mod.uuid4().hex[:8]}"
+    durable = {"ExecutionTimeout": 3600, "RetentionPeriodInDays": 7}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+        yield name
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+@pytest.mark.parametrize("qualifier", [None, "$LATEST", "1"], ids=["unqualified", "latest", "version"])
+def test_cfn_lambda_durable_invoke_rejects_unqualified_or_long_sync_calls(lam, cfn_durable_stack, qualifier):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    if qualifier == "1":
+        assert lam.publish_version(FunctionName=name)["Version"] == "1"
+    kwargs = {"Qualifier": qualifier} if qualifier else {}
+    with pytest.raises(ClientError) as exc:
+        lam.invoke(FunctionName=name, Payload=b"{}", **kwargs)
+    response = exc.value.response
+    metadata = response["ResponseMetadata"]
+    assert metadata["HTTPStatusCode"] == 400
+    assert metadata["HTTPHeaders"]["x-amzn-errortype"] == "InvalidParameterValueException"
+    assert response["Error"]["Code"] == "InvalidParameterValueException"
+    if qualifier is None:
+        assert response["Error"]["Message"] == "You cannot invoke a durable function using an unqualified ARN."
+    else:
+        assert response["Error"]["Message"] == (
+            "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes."
+        )
+
+
+def test_cfn_lambda_durable_update_defaults_retention_to_14_days(cfn, lam, cfn_durable_stack):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 300}))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+    config = lam.get_function_configuration(FunctionName=name)
+    assert config["DurableConfig"] == {"ExecutionTimeout": 300, "RetentionPeriodInDays": 14}
+
+
+def test_cfn_lambda_durable_config_removal_rolls_back_for_named_function(cfn, lam, cfn_durable_stack):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    durable = {"ExecutionTimeout": 120, "RetentionPeriodInDays": 3}
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, None))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+    failure = next(event for event in cfn.describe_stack_events(StackName=name)["StackEvents"]
+                   if event["LogicalResourceId"] == "Fn" and event["ResourceStatus"] == "UPDATE_FAILED")
+    assert failure["ResourceStatusReason"] == (
+        "CloudFormation cannot update a stack when a custom-named resource requires replacing. "
+        f"Rename {name} and update the stack again."
+    )
+    assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+
+
 def test_cfn_state_machine_rename_replaces_the_machine(cfn, sfn):
     """StateMachineName requires replacement: the renamed machine is created
     before the old one is removed, Ref follows the new ARN, and a logging
