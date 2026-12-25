@@ -1486,6 +1486,54 @@ def _s3_default_public_access_block(name):
         _s3._delete_public_access_block(name)
 
 
+def _s3_object_lock_xml(props):
+    """The PutObjectLockConfiguration body for a bucket's ``ObjectLockEnabled`` and ``ObjectLockConfiguration``.
+
+    None when the template leaves Object Lock off. ``DefaultEventHold`` is not stored: no Object Lock path models it.
+    """
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    config = props.get("ObjectLockConfiguration") or {}
+    if not (_cfn_bool(props.get("ObjectLockEnabled", False)) or config.get("ObjectLockEnabled") == "Enabled"):
+        return None
+    root = Element("ObjectLockConfiguration", xmlns=_s3.S3_NS)
+    SubElement(root, "ObjectLockEnabled").text = "Enabled"
+    retention = (config.get("Rule") or {}).get("DefaultRetention")
+    if retention:
+        retention_el = SubElement(SubElement(root, "Rule"), "DefaultRetention")
+        for field in ("Mode", "Days", "Years"):
+            if retention.get(field) is not None:
+                SubElement(retention_el, field).text = str(retention[field])
+    return tostring(root, encoding="utf-8")
+
+
+def _s3_apply_object_lock(name, props):
+    """Turn Object Lock on and store its default retention through the S3 API.
+
+    Object Lock needs versioning, which S3 turns on with it. A bucket cannot turn Object Lock off, so a template
+    that drops it leaves the bucket as it is; dropping only the Rule clears the default retention.
+    """
+    body = _s3_object_lock_xml(props)
+    if body is None:
+        return
+    if _cfn_bool(props.get("ObjectLockEnabled", False)):
+        _s3._bucket_versioning[name] = "Enabled"
+    _s3_check_object_lock_versioning(_s3._bucket_versioning.get(name))
+    status, _headers, response = _s3._put_object_lock_configuration(name, body)
+    if status >= 400:
+        raise ValueError(f"AWS::S3::Bucket ObjectLockConfiguration rejected: {response!r}")
+
+
+def _s3_check_object_lock_versioning(status):
+    if status != "Enabled":
+        message = (
+            f"{_s3._OBJECT_LOCK_VERSIONING_REQUIRED} (Service: S3, Status Code: 409, "
+            f"Request ID: {new_uuid()}, Extended Request ID: {new_uuid()}) (SDK Attempt Count: 1)"
+        )
+        raise ValueError(f'Resource handler returned message: "{message}" '
+                         f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
+
+
 _S3_BUCKET_CONFIGURATIONS = (
     ("CorsConfiguration", _s3_cors_xml, _s3._put_bucket_cors, _s3._delete_bucket_cors),
     ("PublicAccessBlockConfiguration", _s3_public_access_block_xml,
@@ -1688,18 +1736,22 @@ def _s3_create(logical_id, props, stack_name):
     if _s3._bucket_owner_account(name) is not None:
         # Reached with DisableValidation: the resource handler refuses the existing name.
         raise ValueError(f"{name} already exists")
+    versioning = props.get("VersioningConfiguration", {})
+    if (not _cfn_bool(props.get("ObjectLockEnabled", False))
+            and (props.get("ObjectLockConfiguration") or {}).get("ObjectLockEnabled") == "Enabled"):
+        _s3_check_object_lock_versioning(versioning.get("Status"))
     _s3._buckets.setdefault(name, {
         "created": now_iso(),
         "objects": {},
         "region": get_region(),
         **_s3._new_bucket_public_access_block(),
     })
-    versioning = props.get("VersioningConfiguration", {})
     if versioning.get("Status") == "Enabled":
         _s3._bucket_versioning[name] = "Enabled"
     if "NotificationConfiguration" in props:
         _s3_apply_notification(name, props["NotificationConfiguration"])
     _s3_apply_configurations(name, props)
+    _s3_apply_object_lock(name, props)
     tags = _tag_map(props.get("Tags"))
     if tags:
         _s3._bucket_tags[name] = tags
@@ -1728,6 +1780,7 @@ def _s3_update(physical_id, old_props, new_props, stack_name):
             # Property removed on update — clear the configuration, as AWS does.
             _s3._bucket_notifications.pop(name, None)
         _s3_apply_configurations(name, new_props, old_props)
+        _s3_apply_object_lock(name, new_props)
         tags = dict(_s3._bucket_tags.get(name) or {})
         _reconcile_tag_map(tags, old_props, new_props)
         if tags:
@@ -2481,6 +2534,10 @@ def _lambda_create(logical_id, props, stack_name):
             func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
     if props.get("CapacityProviderConfig"):
         func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
+    # As CreateFunction: stored when the template names it, so GetFunction
+    # returns it and an invoke starts a durable execution.
+    if "DurableConfig" in props:
+        func["config"]["DurableConfig"] = {"RetentionPeriodInDays": 14, **props["DurableConfig"]}
     replaced = name in _lambda_svc._functions
     _lambda_svc._functions[name] = func
     # On a stack UPDATE this re-provisions over an existing function; recycle the
@@ -2514,6 +2571,12 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     )
     if replaced is not None:
         return replaced
+
+    if new_props.get("FunctionName") and old_props.get("DurableConfig") and "DurableConfig" not in new_props:
+        raise ValueError(
+            "CloudFormation cannot update a stack when a custom-named resource "
+            f"requires replacing. Rename {name} and update the stack again."
+        )
 
     code = new_props.get("Code", {})
     image_uri = code.get("ImageUri")
@@ -4171,6 +4234,16 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
+def _scheduler_time_zone(props):
+    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+    import ministack.services.scheduler as _sched
+    zone = props.get("ScheduleExpressionTimezone")
+    invalid = _sched._time_zone_error(zone)
+    if invalid:
+        raise ValueError(json.loads(invalid[2])["Message"])
+    return zone
+
+
 def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
@@ -4178,6 +4251,7 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
+        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -15631,12 +15705,11 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
-    if "ScheduleExpression" in new_props:
-        _sched._forget_last_run_if_moved(key, schedule["ScheduleExpression"], new_props["ScheduleExpression"])
-    for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
-                 "State", "Description"):
-        if prop in new_props:
-            schedule[prop] = new_props[prop]
+    changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
+                                                  "State", "Description") if prop in new_props}
+    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
+    schedule.update(changes)
     return physical_id, {"Arn": _sched._schedule_arn(group, physical_id)}
 
 
