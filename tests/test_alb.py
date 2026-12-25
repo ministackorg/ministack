@@ -418,8 +418,11 @@ def test_elbv2_register_deregister_targets(elbv2):
     assert len(health["TargetHealthDescriptions"]) == 2
     ids = {d["Target"]["Id"] for d in health["TargetHealthDescriptions"]}
     assert ids == {"i-0001", "i-0002"}
+    # AWS capture: a target group no load balancer forwards to has unused targets.
     for d in health["TargetHealthDescriptions"]:
-        assert d["TargetHealth"]["State"] == "healthy"
+        assert d["HealthCheckPort"] == "80"
+        assert d["TargetHealth"] == {"State": "unused", "Reason": "Target.NotInUse",
+                                     "Description": "Target group is not configured to receive traffic from the load balancer"}
 
     elbv2.deregister_targets(TargetGroupArn=tg_arn, Targets=[{"Id": "i-0001"}])
     health2 = elbv2.describe_target_health(TargetGroupArn=tg_arn)
@@ -427,6 +430,89 @@ def test_elbv2_register_deregister_targets(elbv2):
     assert health2["TargetHealthDescriptions"][0]["Target"]["Id"] == "i-0002"
 
     elbv2.delete_target_group(TargetGroupArn=tg_arn)
+
+def _start_health_server(status):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_elbv2_target_health_follows_the_health_checks(elbv2):
+    import socket
+
+    ok, mismatch = _start_health_server(200), _start_health_server(404)
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(8)  # accepts the connection, never answers: the check times out
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    refused_port = closed.getsockname()[1]
+    closed.close()
+    ports = {"ok": ok.server_address[1], "mismatch": mismatch.server_address[1],
+             "timeout": silent.getsockname()[1], "refused": refused_port}
+    lb_arn = elbv2.create_load_balancer(Name="qa-health")["LoadBalancers"][0]["LoadBalancerArn"]
+    groups = {}
+    for name, port in ports.items():
+        groups[name] = elbv2.create_target_group(
+            Name=f"qa-health-{name}", Protocol="HTTP", Port=80, VpcId="vpc-00000001", TargetType="ip",
+            HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=2, HealthyThresholdCount=2,
+            UnhealthyThresholdCount=2)["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.modify_target_group_attributes(TargetGroupArn=groups[name], Attributes=[
+            {"Key": "deregistration_delay.timeout_seconds", "Value": "3"}])
+        elbv2.register_targets(TargetGroupArn=groups[name], Targets=[{"Id": "127.0.0.1", "Port": port}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[
+        {"Type": "forward", "ForwardConfig": {"TargetGroups": [
+            {"TargetGroupArn": arn, "Weight": 1} for arn in groups.values()]}}])["Listeners"][0]["ListenerArn"]
+
+    def health():
+        return {name: [d["TargetHealth"] for d in elbv2.describe_target_health(
+                    TargetGroupArn=arn)["TargetHealthDescriptions"]] for name, arn in groups.items()}
+
+    try:
+        assert health()["ok"] == [{"State": "initial", "Reason": "Elb.RegistrationInProgress",
+                                   "Description": "Target registration is in progress"}]
+        expected = {
+            "ok": [{"State": "healthy"}],
+            "mismatch": [{"State": "unhealthy", "Reason": "Target.ResponseCodeMismatch",
+                          "Description": "Health checks failed with these codes: [404]"}],
+            "timeout": [{"State": "unhealthy", "Reason": "Target.Timeout", "Description": "Request timed out"}],
+            "refused": [{"State": "unhealthy", "Reason": "Target.FailedHealthChecks",
+                         "Description": "Health checks failed"}],
+        }
+        deadline = time.time() + 30
+        while health() != expected and time.time() < deadline:
+            time.sleep(1)
+        assert health() == expected
+
+        target = [{"Id": "127.0.0.1", "Port": ports["ok"]}]
+        elbv2.deregister_targets(TargetGroupArn=groups["ok"], Targets=target)
+        assert health()["ok"] == [{"State": "draining", "Reason": "Target.DeregistrationInProgress",
+                                   "Description": "Target deregistration is in progress"}]
+        time.sleep(4)
+        assert health()["ok"] == []
+        named = elbv2.describe_target_health(TargetGroupArn=groups["ok"], Targets=target)
+        assert named["TargetHealthDescriptions"][0]["TargetHealth"]["Reason"] == "Target.NotRegistered"
+    finally:
+        elbv2.delete_listener(ListenerArn=l_arn)
+        for arn in groups.values():
+            elbv2.delete_target_group(TargetGroupArn=arn)
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        for server in (ok, mismatch):
+            _stop_server(server)
+        silent.close()
+
 
 def test_elbv2_tags(elbv2):
     lb_arn = elbv2.create_load_balancer(

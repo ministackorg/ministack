@@ -1048,6 +1048,111 @@ def test_cfn_s3_bucket_cors_public_access_block_and_website(cfn, s3):
     _wait_stack(cfn, "cfn-s3-configs")
 
 
+def test_cfn_s3_bucket_lifecycle_configuration(cfn, s3):
+    """LifecycleConfiguration reaches GetBucketLifecycleConfiguration in the shape AWS stores
+    (eu-north-1 capture, 2026-12-25), an update replaces it and removing it deletes it."""
+    import base64
+    import re
+
+    bucket = "cfn-s3-lifecycle-bucket"
+    rules = [
+        {"Id": "noncurrent", "Status": "Enabled", "NoncurrentVersionExpiration": {"NoncurrentDays": 30}},
+        {"Id": "prefix", "Status": "Enabled", "Prefix": "logs/", "ExpirationInDays": 7},
+        {"Id": "tag", "Status": "Enabled", "TagFilters": [{"Key": "k", "Value": "v"}], "ExpirationInDays": 10},
+        {"Id": "and", "Status": "Enabled", "Prefix": "data/", "TagFilters": [{"Key": "k", "Value": "v"}],
+         "ObjectSizeGreaterThan": "100", "Transitions": [{"StorageClass": "GLACIER", "TransitionInDays": 30}]},
+        {"Id": "abort", "Status": "Enabled", "Prefix": "tmp/", "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 3}},
+        {"Id": "marker", "Status": "Enabled", "ExpiredObjectDeleteMarker": True,
+         "NoncurrentVersionTransitions": [{"StorageClass": "STANDARD_IA", "TransitionInDays": 30,
+                                           "NewerNoncurrentVersions": 2}]},
+        {"Id": "singular", "Status": "Disabled", "Transition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+         "NoncurrentVersionTransition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+         "NoncurrentVersionExpirationInDays": 90},
+        {"Id": "date", "Status": "Enabled", "Prefix": "old/", "ExpirationDate": "2030-01-01T00:00:00Z"},
+        {"Id": "small", "Status": "Enabled", "ObjectSizeLessThan": "1000", "ExpirationInDays": 5},
+        {"Status": "Enabled", "Prefix": "noid/", "ExpirationInDays": 1},
+    ]
+    captured = (
+        '<Rule><ID>noncurrent</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionExpiration></Rule>'
+        '<Rule><ID>prefix</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>7</Days></Expiration></Rule>'
+        '<Rule><ID>tag</ID><Filter><And><Prefix></Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter><Status>Enabled</Status><Expiration><Days>10</Days></Expiration></Rule>'
+        '<Rule><ID>and</ID><Filter><And><Prefix>data/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag><ObjectSizeGreaterThan>100</ObjectSizeGreaterThan></And></Filter><Status>Enabled</Status><Transition><Days>30</Days><StorageClass>GLACIER</StorageClass></Transition></Rule>'
+        '<Rule><ID>abort</ID><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>'
+        '<Rule><ID>marker</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration><NoncurrentVersionTransition><NoncurrentDays>30</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions><StorageClass>STANDARD_IA</StorageClass></NoncurrentVersionTransition></Rule>'
+        '<Rule><ID>singular</ID><Filter><Prefix></Prefix></Filter><Status>Disabled</Status><Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition><NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition><NoncurrentVersionExpiration><NoncurrentDays>90</NoncurrentDays></NoncurrentVersionExpiration></Rule>'
+        '<Rule><ID>date</ID><Filter><Prefix>old/</Prefix></Filter><Status>Enabled</Status><Expiration><Date>2030-01-01T00:00:00.000Z</Date></Expiration></Rule>'
+        '<Rule><ID>small</ID><Filter><And><Prefix></Prefix><ObjectSizeLessThan>1000</ObjectSizeLessThan></And></Filter><Status>Enabled</Status><Expiration><Days>5</Days></Expiration></Rule>'
+        '<Rule><ID>GENERATED</ID><Filter><Prefix>noid/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule>'
+    )
+    # S3 here still echoes ObjectSizeGreaterThan 0 in every And, a divergence that predates this test.
+    captured = captured.replace("</Tag></And>", "</Tag><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></And>")
+    captured = captured.replace("<Prefix></Prefix><ObjectSizeLessThan>",
+                                "<Prefix></Prefix><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan><ObjectSizeLessThan>")
+    raw = {}
+
+    def keep(http_response, **_):
+        raw["headers"], raw["body"] = http_response.headers, http_response.content.decode()
+    s3.meta.events.register("after-call.s3.GetBucketLifecycleConfiguration", keep)
+
+    def template(lifecycle):
+        props = {"BucketName": bucket, "VersioningConfiguration": {"Status": "Enabled"}}
+        if lifecycle is not None:
+            props["LifecycleConfiguration"] = lifecycle
+        return json.dumps({"Resources": {"B": {"Type": "AWS::S3::Bucket", "Properties": props}}})
+
+    def failure(name, lifecycle):
+        cfn.create_stack(StackName=name, TemplateBody=json.dumps({"Resources": {"B": {
+            "Type": "AWS::S3::Bucket", "Properties": {"LifecycleConfiguration": lifecycle}}}}))
+        assert _wait_stack(cfn, name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        reason = next(e["ResourceStatusReason"] for e in cfn.describe_stack_events(StackName=name)["StackEvents"]
+                      if e["LogicalResourceId"] == "B" and e["ResourceStatus"] == "CREATE_FAILED")
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)
+        return re.sub(r"(Request ID|Extended Request ID|RequestToken): [^,)]+", r"\1: X", reason)
+
+    try:
+        cfn.create_stack(StackName="cfn-s3-lifecycle", TemplateBody=template(
+            {"TransitionDefaultMinimumObjectSize": "all_storage_classes_128K", "Rules": rules}))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "CREATE_COMPLETE"
+        s3.get_bucket_lifecycle_configuration(Bucket=bucket)
+        body = raw["body"]
+        generated = re.search(r"<ID>([^<]+)</ID><Filter><Prefix>noid/", body).group(1)
+        assert len(base64.b64decode(generated).decode()) == 36
+        assert body == ('<?xml version="1.0" encoding="UTF-8"?>\n<LifecycleConfiguration '
+                        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                        + captured.replace("GENERATED", generated) + "</LifecycleConfiguration>")
+        assert raw["headers"]["x-amz-transition-default-minimum-object-size"] == "all_storage_classes_128K"
+
+        cfn.update_stack(StackName="cfn-s3-lifecycle", TemplateBody=template({"Rules": [rules[0]]}))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "UPDATE_COMPLETE"
+        assert [r["ID"] for r in s3.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]] == ["noncurrent"]
+
+        cfn.update_stack(StackName="cfn-s3-lifecycle", TemplateBody=template(None))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "UPDATE_COMPLETE"
+        with pytest.raises(ClientError) as exc:
+            s3.get_bucket_lifecycle_configuration(Bucket=bucket)
+        assert exc.value.response["Error"]["Code"] == "NoSuchLifecycleConfiguration"
+    finally:
+        cfn.delete_stack(StackName="cfn-s3-lifecycle")
+        _wait_stack(cfn, "cfn-s3-lifecycle")
+
+    assert failure("cfn-s3-lifecycle-none", {"Rules": [{"Id": "none", "Status": "Enabled"}]}) == (
+        'Resource handler returned message: "Invalid request provided: At least one of [ExpirationDate,'
+        'ExpirationInDays,AbortIncompleteMultipartUpload,Transition,Transitions,NoncurrentVersionExpirationInDays,'
+        'NoncurrentVersionTransition,NoncurrentVersionTransitions,NoncurrentVersionExpiration,'
+        'ExpiredObjectDeleteMarker] needs to be specified" (RequestToken: X, HandlerErrorCode: InvalidRequest)')
+    assert failure("cfn-s3-lifecycle-zero", {"Rules": [{"Status": "Enabled", "ExpirationInDays": 0}]}) == (
+        'Resource handler returned message: "\'Days\' for Expiration action must be a positive integer '
+        '(Service: S3, Status Code: 400, Request ID: X, Extended Request ID: X) (SDK Attempt Count: 1)" '
+        '(RequestToken: X, HandlerErrorCode: InvalidRequest)')
+    assert failure("cfn-s3-lifecycle-tags", {"Rules": [{
+        "Status": "Enabled", "TagFilters": [{"Key": "k", "Value": "v"}],
+        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 3}}]}) == (
+        'Resource handler returned message: "AbortIncompleteMultipartUpload cannot be specified with Tags. '
+        '(Service: S3, Status Code: 400, Request ID: X, Extended Request ID: X) (SDK Attempt Count: 1)" '
+        '(RequestToken: X, HandlerErrorCode: InvalidRequest)')
+
+
 def _cfn_object_lock_template(bucket=None, *, logical_id="Bucket", **props):
     if bucket is not None:
         props["BucketName"] = bucket

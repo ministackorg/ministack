@@ -3819,14 +3819,6 @@ def _get_bucket_lifecycle(name: str):
                     xml += f"<Date>{t['Date']}</Date>"
                 xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
                 xml += "</Transition>"
-            for t in rule.get("NoncurrentVersionTransitions", []):
-                xml += "<NoncurrentVersionTransition>"
-                if "NoncurrentDays" in t:
-                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
-                if "NewerNoncurrentVersions" in t:
-                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
-                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
-                xml += "</NoncurrentVersionTransition>"
             if "Expiration" in rule:
                 exp = rule["Expiration"]
                 xml += "<Expiration>"
@@ -3837,6 +3829,14 @@ def _get_bucket_lifecycle(name: str):
                 if "ExpiredObjectDeleteMarker" in exp:
                     xml += f"<ExpiredObjectDeleteMarker>{str(exp['ExpiredObjectDeleteMarker']).lower()}</ExpiredObjectDeleteMarker>"
                 xml += "</Expiration>"
+            for t in rule.get("NoncurrentVersionTransitions", []):
+                xml += "<NoncurrentVersionTransition>"
+                if "NoncurrentDays" in t:
+                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
+                if "NewerNoncurrentVersions" in t:
+                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
+                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
+                xml += "</NoncurrentVersionTransition>"
             if "NoncurrentVersionExpiration" in rule:
                 nve = rule["NoncurrentVersionExpiration"]
                 xml += "<NoncurrentVersionExpiration>"

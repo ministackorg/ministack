@@ -1531,6 +1531,115 @@ def _s3_check_object_lock_versioning(status):
                          f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
 
 
+_S3_LIFECYCLE_ACTIONS = ("ExpirationDate", "ExpirationInDays", "AbortIncompleteMultipartUpload", "Transition",
+                         "Transitions", "NoncurrentVersionExpirationInDays", "NoncurrentVersionTransition",
+                         "NoncurrentVersionTransitions", "NoncurrentVersionExpiration", "ExpiredObjectDeleteMarker")
+
+
+def _s3_handler_error(message, s3_status=None):
+    """A failed S3 handler call as CloudFormation reports it (eu-north-1 captures)."""
+    if s3_status:
+        message = (f"{message} (Service: S3, Status Code: {s3_status}, Request ID: {new_uuid()}, "
+                   f"Extended Request ID: {new_uuid()}) (SDK Attempt Count: 1)")
+    return ValueError(f'Resource handler returned message: "{message}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+
+
+def _s3_lifecycle_date(value):
+    import datetime
+
+    stamp = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=datetime.timezone.utc)
+    return stamp.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def _s3_lifecycle_xml(lifecycle):
+    """A ``LifecycleConfiguration`` as the PutBucketLifecycleConfiguration body, mapped as AWS stores it."""
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    def add(parent, tag, value):
+        SubElement(parent, tag).text = str(value).lower() if isinstance(value, bool) else str(value)
+
+    root = Element("LifecycleConfiguration", xmlns=_s3.S3_NS)
+    for rule in lifecycle.get("Rules") or []:
+        if not any(rule.get(action) not in (None, [], {}) for action in _S3_LIFECYCLE_ACTIONS):
+            raise _s3_handler_error("Invalid request provided: At least one of ["
+                                    + ",".join(_S3_LIFECYCLE_ACTIONS) + "] needs to be specified")
+        tags = rule.get("TagFilters") or []
+        if tags and rule.get("AbortIncompleteMultipartUpload"):
+            raise _s3_handler_error("AbortIncompleteMultipartUpload cannot be specified with Tags.", 400)
+        rule_el = SubElement(root, "Rule")
+        add(rule_el, "ID", rule.get("Id") or base64.b64encode(new_uuid().encode()).decode())
+        filter_el = SubElement(rule_el, "Filter")
+        sizes = [(k, rule[k]) for k in ("ObjectSizeGreaterThan", "ObjectSizeLessThan") if rule.get(k) is not None]
+        if tags or sizes:
+            and_el = SubElement(filter_el, "And")
+            add(and_el, "Prefix", rule.get("Prefix") or "")
+            for tag in tags:
+                tag_el = SubElement(and_el, "Tag")
+                add(tag_el, "Key", tag.get("Key", ""))
+                add(tag_el, "Value", tag.get("Value", ""))
+            for key, value in sizes:
+                add(and_el, key, value)
+        else:
+            add(filter_el, "Prefix", rule.get("Prefix") or "")
+        add(rule_el, "Status", rule.get("Status", ""))
+        for t in ([rule["Transition"]] if rule.get("Transition") else []) + (rule.get("Transitions") or []):
+            t_el = SubElement(rule_el, "Transition")
+            if t.get("TransitionInDays") is not None:
+                add(t_el, "Days", t["TransitionInDays"])
+            if t.get("TransitionDate"):
+                add(t_el, "Date", _s3_lifecycle_date(t["TransitionDate"]))
+            add(t_el, "StorageClass", t.get("StorageClass", ""))
+        expiration = [("Days", rule.get("ExpirationInDays")),
+                      ("Date", rule.get("ExpirationDate") and _s3_lifecycle_date(rule["ExpirationDate"])),
+                      ("ExpiredObjectDeleteMarker", rule.get("ExpiredObjectDeleteMarker") and
+                       _cfn_bool(rule["ExpiredObjectDeleteMarker"]))]
+        if any(v is not None and v != "" for _, v in expiration):
+            exp_el = SubElement(rule_el, "Expiration")
+            for tag, value in expiration:
+                if value is not None and value != "":
+                    add(exp_el, tag, value)
+        for t in (([rule["NoncurrentVersionTransition"]] if rule.get("NoncurrentVersionTransition") else [])
+                  + (rule.get("NoncurrentVersionTransitions") or [])):
+            t_el = SubElement(rule_el, "NoncurrentVersionTransition")
+            add(t_el, "NoncurrentDays", t.get("TransitionInDays", ""))
+            if t.get("NewerNoncurrentVersions") is not None:
+                add(t_el, "NewerNoncurrentVersions", t["NewerNoncurrentVersions"])
+            add(t_el, "StorageClass", t.get("StorageClass", ""))
+        nve = rule.get("NoncurrentVersionExpiration") or (
+            {"NoncurrentDays": rule["NoncurrentVersionExpirationInDays"]}
+            if rule.get("NoncurrentVersionExpirationInDays") is not None else None)
+        if nve:
+            nve_el = SubElement(rule_el, "NoncurrentVersionExpiration")
+            add(nve_el, "NoncurrentDays", nve.get("NoncurrentDays", ""))
+            if nve.get("NewerNoncurrentVersions") is not None:
+                add(nve_el, "NewerNoncurrentVersions", nve["NewerNoncurrentVersions"])
+        abort = rule.get("AbortIncompleteMultipartUpload")
+        if abort:
+            add(SubElement(rule_el, "AbortIncompleteMultipartUpload"), "DaysAfterInitiation",
+                abort.get("DaysAfterInitiation", ""))
+    return tostring(root, encoding="utf-8")
+
+
+def _s3_apply_lifecycle(name, props, old_props=None):
+    """Store LifecycleConfiguration through PutBucketLifecycleConfiguration; a dropped one is deleted."""
+    lifecycle = props.get("LifecycleConfiguration")
+    if lifecycle is None:
+        if old_props and old_props.get("LifecycleConfiguration") is not None:
+            _s3._delete_bucket_lifecycle(name)
+        return
+    headers = {}
+    if lifecycle.get("TransitionDefaultMinimumObjectSize"):
+        headers["x-amz-transition-default-minimum-object-size"] = lifecycle["TransitionDefaultMinimumObjectSize"]
+    status, _headers, body = _s3._put_bucket_lifecycle(name, _s3_lifecycle_xml(lifecycle), headers)
+    if status >= 400:
+        text = body.decode("utf-8", "replace") if isinstance(body, bytes) else str(body)
+        message = re.search(r"<Message>(.*?)</Message>", text, re.S)
+        raise _s3_handler_error(message.group(1) if message else text, status)
+
+
 _S3_BUCKET_CONFIGURATIONS = (
     ("CorsConfiguration", _s3_cors_xml, _s3._put_bucket_cors, _s3._delete_bucket_cors),
     ("PublicAccessBlockConfiguration", _s3_public_access_block_xml,
@@ -1749,6 +1858,12 @@ def _s3_create(logical_id, props, stack_name):
         _s3_apply_notification(name, props["NotificationConfiguration"])
     _s3_apply_configurations(name, props)
     _s3_apply_object_lock(name, props)
+    try:
+        _s3_apply_lifecycle(name, props)
+    except ValueError:
+        _s3._buckets.pop(name, None)
+        _s3._bucket_versioning.pop(name, None)
+        raise
     tags = _tag_map(props.get("Tags"))
     if tags:
         _s3._bucket_tags[name] = tags
@@ -1778,6 +1893,7 @@ def _s3_update(physical_id, old_props, new_props, stack_name):
             _s3._bucket_notifications.pop(name, None)
         _s3_apply_configurations(name, new_props, old_props)
         _s3_apply_object_lock(name, new_props)
+        _s3_apply_lifecycle(name, new_props, old_props)
         tags = dict(_s3._bucket_tags.get(name) or {})
         _reconcile_tag_map(tags, old_props, new_props)
         if tags:
