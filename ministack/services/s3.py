@@ -1784,16 +1784,33 @@ def format_head_response(path: str, headers: dict, response: tuple) -> tuple:
     return status, response_headers, b""
 
 
+def _authentication_error(signature, headers: dict) -> tuple | None:
+    """S3's answer to a header-signed request whose credentials, signing time or signature fail, or None.
+
+    authenticate() checks a request once and IAM enforcement then skips it, so the caller must return this answer.
+    """
+    from ministack.core.iam_actions import _auth_failure
+    from ministack.core.iam_evaluator import AuthError, authenticate
+
+    denied = authenticate(signature.access_key_id, get_account_id())
+    if not isinstance(denied, AuthError):
+        return None
+    code, status, message = _auth_failure("s3", denied.code, denied.message, headers)
+    fields = denied.details
+    if code == "InvalidAccessKeyId":
+        fields = {"AWSAccessKeyId": signature.access_key_id}
+    return _object_error(code, message, status, **fields)
+
+
 def validate_write_request(method: str, path: str, headers: dict, query_params: dict) -> tuple | None:
-    """Before IAM, the encryption and upload-id answers S3 gives ahead of any authorization.
+    """Before IAM, a failed authentication and the encryption and upload-id answers S3 gives ahead of authorization.
 
     Recorded on AWS, us-east-2, under a bucket policy denying PutObject, an identity policy without an S3
     allow and an explicit identity deny: PutObject, CopyObject and CreateMultipartUpload answer the SSE
     header errors and KMS's refusal of the key, UploadPart and CompleteMultipartUpload answer NoSuchUpload
-    for an unknown upload.  Only an authenticated request for an existing bucket; the rest keep their
+    for an unknown upload.  Those need an authenticated request for an existing bucket; the rest keep their
     paths.
     """
-    from ministack.core.iam_evaluator import AuthError, authenticate
     from ministack.core.sigv4 import parse_header_signature
 
     bucket, key = _parse_bucket_key(path, headers)
@@ -1802,9 +1819,10 @@ def validate_write_request(method: str, path: str, headers: dict, query_params: 
     if _write_operation(method, headers, query_params) is None:
         return None
     signature = parse_header_signature(headers)
-    if isinstance(signature, tuple) or isinstance(authenticate(signature.access_key_id, get_account_id()), AuthError):
-        return None  # The shared malformed-signature and authentication answers.
-    return write_request_error(method, bucket, key, headers, query_params)
+    if isinstance(signature, tuple):
+        return None  # Keep the shared malformed-signature handling.
+    return (_authentication_error(signature, headers)
+            or write_request_error(method, bucket, key, headers, query_params))
 
 
 def _write_operation(method: str, headers: dict, query_params: dict) -> str | None:
@@ -1864,8 +1882,6 @@ def validate_object_request(method: str, path: str, headers: dict, query_params:
     bucket's home; PUT, HEAD and DELETE check the home first. Copy, multipart, presigned and
     subresource requests keep their existing validation paths.
     """
-    from ministack.core.iam_actions import _auth_failure
-    from ministack.core.iam_evaluator import AuthError, authenticate
     from ministack.core.sigv4 import parse_header_signature
 
     bucket, key = _parse_bucket_key(path, headers)
@@ -1904,13 +1920,9 @@ def validate_object_request(method: str, path: str, headers: dict, query_params:
                 "AuthorizationHeaderMalformed", "The authorization header is malformed; "
                 f"the region '{signature.region}' is wrong; expecting '{endpoint_region}'", 400, Region=endpoint_region,
             )
-    denied = authenticate(signature.access_key_id, get_account_id())
-    if isinstance(denied, AuthError):
-        code, status, message = _auth_failure("s3", denied.code, denied.message, headers)
-        fields = denied.details
-        if code == "InvalidAccessKeyId":
-            fields = {"AWSAccessKeyId": signature.access_key_id}
-        return _object_error(code, message, status, **fields)
+    denied = _authentication_error(signature, headers)
+    if denied is not None:
+        return denied
     if record is None:
         return _object_error("NoSuchBucket", "The specified bucket does not exist", 404, BucketName=bucket)
     return None
