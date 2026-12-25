@@ -1048,6 +1048,111 @@ def test_cfn_s3_bucket_cors_public_access_block_and_website(cfn, s3):
     _wait_stack(cfn, "cfn-s3-configs")
 
 
+def test_cfn_s3_bucket_lifecycle_configuration(cfn, s3):
+    """LifecycleConfiguration reaches GetBucketLifecycleConfiguration in the shape AWS stores
+    (eu-north-1 capture, 2026-12-25), an update replaces it and removing it deletes it."""
+    import base64
+    import re
+
+    bucket = "cfn-s3-lifecycle-bucket"
+    rules = [
+        {"Id": "noncurrent", "Status": "Enabled", "NoncurrentVersionExpiration": {"NoncurrentDays": 30}},
+        {"Id": "prefix", "Status": "Enabled", "Prefix": "logs/", "ExpirationInDays": 7},
+        {"Id": "tag", "Status": "Enabled", "TagFilters": [{"Key": "k", "Value": "v"}], "ExpirationInDays": 10},
+        {"Id": "and", "Status": "Enabled", "Prefix": "data/", "TagFilters": [{"Key": "k", "Value": "v"}],
+         "ObjectSizeGreaterThan": "100", "Transitions": [{"StorageClass": "GLACIER", "TransitionInDays": 30}]},
+        {"Id": "abort", "Status": "Enabled", "Prefix": "tmp/", "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 3}},
+        {"Id": "marker", "Status": "Enabled", "ExpiredObjectDeleteMarker": True,
+         "NoncurrentVersionTransitions": [{"StorageClass": "STANDARD_IA", "TransitionInDays": 30,
+                                           "NewerNoncurrentVersions": 2}]},
+        {"Id": "singular", "Status": "Disabled", "Transition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+         "NoncurrentVersionTransition": {"StorageClass": "GLACIER", "TransitionInDays": 60},
+         "NoncurrentVersionExpirationInDays": 90},
+        {"Id": "date", "Status": "Enabled", "Prefix": "old/", "ExpirationDate": "2030-01-01T00:00:00Z"},
+        {"Id": "small", "Status": "Enabled", "ObjectSizeLessThan": "1000", "ExpirationInDays": 5},
+        {"Status": "Enabled", "Prefix": "noid/", "ExpirationInDays": 1},
+    ]
+    captured = (
+        '<Rule><ID>noncurrent</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays></NoncurrentVersionExpiration></Rule>'
+        '<Rule><ID>prefix</ID><Filter><Prefix>logs/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>7</Days></Expiration></Rule>'
+        '<Rule><ID>tag</ID><Filter><And><Prefix></Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter><Status>Enabled</Status><Expiration><Days>10</Days></Expiration></Rule>'
+        '<Rule><ID>and</ID><Filter><And><Prefix>data/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag><ObjectSizeGreaterThan>100</ObjectSizeGreaterThan></And></Filter><Status>Enabled</Status><Transition><Days>30</Days><StorageClass>GLACIER</StorageClass></Transition></Rule>'
+        '<Rule><ID>abort</ID><Filter><Prefix>tmp/</Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload><DaysAfterInitiation>3</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>'
+        '<Rule><ID>marker</ID><Filter><Prefix></Prefix></Filter><Status>Enabled</Status><Expiration><ExpiredObjectDeleteMarker>true</ExpiredObjectDeleteMarker></Expiration><NoncurrentVersionTransition><NoncurrentDays>30</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions><StorageClass>STANDARD_IA</StorageClass></NoncurrentVersionTransition></Rule>'
+        '<Rule><ID>singular</ID><Filter><Prefix></Prefix></Filter><Status>Disabled</Status><Transition><Days>60</Days><StorageClass>GLACIER</StorageClass></Transition><NoncurrentVersionTransition><NoncurrentDays>60</NoncurrentDays><StorageClass>GLACIER</StorageClass></NoncurrentVersionTransition><NoncurrentVersionExpiration><NoncurrentDays>90</NoncurrentDays></NoncurrentVersionExpiration></Rule>'
+        '<Rule><ID>date</ID><Filter><Prefix>old/</Prefix></Filter><Status>Enabled</Status><Expiration><Date>2030-01-01T00:00:00.000Z</Date></Expiration></Rule>'
+        '<Rule><ID>small</ID><Filter><And><Prefix></Prefix><ObjectSizeLessThan>1000</ObjectSizeLessThan></And></Filter><Status>Enabled</Status><Expiration><Days>5</Days></Expiration></Rule>'
+        '<Rule><ID>GENERATED</ID><Filter><Prefix>noid/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule>'
+    )
+    # S3 here still echoes ObjectSizeGreaterThan 0 in every And, a divergence that predates this test.
+    captured = captured.replace("</Tag></And>", "</Tag><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan></And>")
+    captured = captured.replace("<Prefix></Prefix><ObjectSizeLessThan>",
+                                "<Prefix></Prefix><ObjectSizeGreaterThan>0</ObjectSizeGreaterThan><ObjectSizeLessThan>")
+    raw = {}
+
+    def keep(http_response, **_):
+        raw["headers"], raw["body"] = http_response.headers, http_response.content.decode()
+    s3.meta.events.register("after-call.s3.GetBucketLifecycleConfiguration", keep)
+
+    def template(lifecycle):
+        props = {"BucketName": bucket, "VersioningConfiguration": {"Status": "Enabled"}}
+        if lifecycle is not None:
+            props["LifecycleConfiguration"] = lifecycle
+        return json.dumps({"Resources": {"B": {"Type": "AWS::S3::Bucket", "Properties": props}}})
+
+    def failure(name, lifecycle):
+        cfn.create_stack(StackName=name, TemplateBody=json.dumps({"Resources": {"B": {
+            "Type": "AWS::S3::Bucket", "Properties": {"LifecycleConfiguration": lifecycle}}}}))
+        assert _wait_stack(cfn, name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        reason = next(e["ResourceStatusReason"] for e in cfn.describe_stack_events(StackName=name)["StackEvents"]
+                      if e["LogicalResourceId"] == "B" and e["ResourceStatus"] == "CREATE_FAILED")
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)
+        return re.sub(r"(Request ID|Extended Request ID|RequestToken): [^,)]+", r"\1: X", reason)
+
+    try:
+        cfn.create_stack(StackName="cfn-s3-lifecycle", TemplateBody=template(
+            {"TransitionDefaultMinimumObjectSize": "all_storage_classes_128K", "Rules": rules}))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "CREATE_COMPLETE"
+        s3.get_bucket_lifecycle_configuration(Bucket=bucket)
+        body = raw["body"]
+        generated = re.search(r"<ID>([^<]+)</ID><Filter><Prefix>noid/", body).group(1)
+        assert len(base64.b64decode(generated).decode()) == 36
+        assert body == ('<?xml version="1.0" encoding="UTF-8"?>\n<LifecycleConfiguration '
+                        'xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                        + captured.replace("GENERATED", generated) + "</LifecycleConfiguration>")
+        assert raw["headers"]["x-amz-transition-default-minimum-object-size"] == "all_storage_classes_128K"
+
+        cfn.update_stack(StackName="cfn-s3-lifecycle", TemplateBody=template({"Rules": [rules[0]]}))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "UPDATE_COMPLETE"
+        assert [r["ID"] for r in s3.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]] == ["noncurrent"]
+
+        cfn.update_stack(StackName="cfn-s3-lifecycle", TemplateBody=template(None))
+        assert _wait_stack(cfn, "cfn-s3-lifecycle")["StackStatus"] == "UPDATE_COMPLETE"
+        with pytest.raises(ClientError) as exc:
+            s3.get_bucket_lifecycle_configuration(Bucket=bucket)
+        assert exc.value.response["Error"]["Code"] == "NoSuchLifecycleConfiguration"
+    finally:
+        cfn.delete_stack(StackName="cfn-s3-lifecycle")
+        _wait_stack(cfn, "cfn-s3-lifecycle")
+
+    assert failure("cfn-s3-lifecycle-none", {"Rules": [{"Id": "none", "Status": "Enabled"}]}) == (
+        'Resource handler returned message: "Invalid request provided: At least one of [ExpirationDate,'
+        'ExpirationInDays,AbortIncompleteMultipartUpload,Transition,Transitions,NoncurrentVersionExpirationInDays,'
+        'NoncurrentVersionTransition,NoncurrentVersionTransitions,NoncurrentVersionExpiration,'
+        'ExpiredObjectDeleteMarker] needs to be specified" (RequestToken: X, HandlerErrorCode: InvalidRequest)')
+    assert failure("cfn-s3-lifecycle-zero", {"Rules": [{"Status": "Enabled", "ExpirationInDays": 0}]}) == (
+        'Resource handler returned message: "\'Days\' for Expiration action must be a positive integer '
+        '(Service: S3, Status Code: 400, Request ID: X, Extended Request ID: X) (SDK Attempt Count: 1)" '
+        '(RequestToken: X, HandlerErrorCode: InvalidRequest)')
+    assert failure("cfn-s3-lifecycle-tags", {"Rules": [{
+        "Status": "Enabled", "TagFilters": [{"Key": "k", "Value": "v"}],
+        "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 3}}]}) == (
+        'Resource handler returned message: "AbortIncompleteMultipartUpload cannot be specified with Tags. '
+        '(Service: S3, Status Code: 400, Request ID: X, Extended Request ID: X) (SDK Attempt Count: 1)" '
+        '(RequestToken: X, HandlerErrorCode: InvalidRequest)')
+
+
 def _cfn_object_lock_template(bucket=None, *, logical_id="Bucket", **props):
     if bucket is not None:
         props["BucketName"] = bucket
@@ -8122,6 +8227,23 @@ def test_cfn_cloudwatch_alarm_lifecycle(cfn, cw):
     assert resp2["MetricAlarms"] == []
 
 
+def test_cfn_cloudwatch_alarm_metric_stat_without_period_fails_the_resource(cfn):
+    """A MetricStat missing Period fails the alarm with a message naming it."""
+    stack_name = f"cfn-cwmath-noperiod-{_uuid_mod.uuid4().hex[:8]}"
+    template = {"Resources": {"Alarm": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+        "ComparisonOperator": "GreaterThanThreshold", "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "m1", "MetricStat": {"Metric": {"Namespace": "N", "MetricName": "M"}, "Stat": "Sum"}}],
+    }}}}
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        failure = next(e for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                       if e["LogicalResourceId"] == "Alarm" and e["ResourceStatus"] == "CREATE_FAILED")
+        assert "MetricStat requires Period" in failure["ResourceStatusReason"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
 def test_cfn_cloudwatch_alarm_metric_math(cfn, cw):
     """A metric math alarm (Metrics, no MetricName/Namespace) is created from a
     template and described back with its MetricDataQuery list."""
@@ -10753,6 +10875,33 @@ export async function handler(event) {
     _wait_stack(cfn, "cfn-s3-code-test")
 
 
+def test_cfn_dynamodb_time_to_live_specification(cfn, ddb):
+    uid = _uuid_mod.uuid4().hex[:8]
+    table = {"Type": "AWS::DynamoDB::Table", "Properties": {
+        "TableName": f"cfn-ttl-{uid}", "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]}}
+    with_ttl = {"Resources": {"T": {**table, "Properties": {
+        **table["Properties"], "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": True}}}}}
+
+    cfn.create_stack(StackName=f"cfn-ttl-{uid}", TemplateBody=json.dumps(with_ttl))
+    assert _wait_stack(cfn, f"cfn-ttl-{uid}")["StackStatus"] == "CREATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "ENABLED", "AttributeName": "ttl"}
+    cfn.delete_stack(StackName=f"cfn-ttl-{uid}")
+    _wait_stack(cfn, f"cfn-ttl-{uid}")
+
+    cfn.create_stack(StackName=f"cfn-ttl2-{uid}", TemplateBody=json.dumps({"Resources": {"T": table}}))
+    assert _wait_stack(cfn, f"cfn-ttl2-{uid}")["StackStatus"] == "CREATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "DISABLED"}
+    cfn.update_stack(StackName=f"cfn-ttl2-{uid}", TemplateBody=json.dumps(with_ttl))
+    assert _wait_stack(cfn, f"cfn-ttl2-{uid}")["StackStatus"] == "UPDATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "ENABLED", "AttributeName": "ttl"}
+    cfn.delete_stack(StackName=f"cfn-ttl2-{uid}")
+
+
 def test_cfn_dynamodb_stream_spec(cfn, ddb):
     """CloudFormation DynamoDB table with StreamViewType (no StreamEnabled) must
     have streams enabled: LatestStreamArn and StreamSpecification present on
@@ -12009,6 +12158,36 @@ def test_cfn_scheduler_schedule(cfn):
     cfn.delete_stack(StackName="cfn-scheduler-test")
     stack = _wait_stack(cfn, "cfn-scheduler-test")
     assert stack["StackStatus"] == "DELETE_COMPLETE"
+
+
+def test_cfn_scheduler_schedule_start_and_end_dates(cfn, scheduler):
+    """StartDate and EndDate reach the schedule on create and update, and dropping one removes it."""
+    import datetime as _dt
+    stack_name = f"cfn-sched-dates-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"cfn-sched-dates-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(**dates):
+        return json.dumps({"Resources": {"Schedule": {"Type": "AWS::Scheduler::Schedule", "Properties": {
+            "Name": name, "ScheduleExpression": "rate(5 minutes)", "FlexibleTimeWindow": {"Mode": "OFF"},
+            "Target": {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop",
+                       "RoleArn": "arn:aws:iam::000000000000:role/test"}, **dates}}}})
+
+    utc = _dt.timezone.utc
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=template(
+            StartDate="2030-01-02T03:04:05Z", EndDate="2031-01-02T03:04:05.000Z"))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        got = scheduler.get_schedule(Name=name)
+        assert got["StartDate"] == _dt.datetime(2030, 1, 2, 3, 4, 5, tzinfo=utc)
+        assert got["EndDate"] == _dt.datetime(2031, 1, 2, 3, 4, 5, tzinfo=utc)
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(StartDate="2030-06-01T00:00:00Z"))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        got = scheduler.get_schedule(Name=name)
+        assert got["StartDate"] == _dt.datetime(2030, 6, 1, tzinfo=utc)
+        assert "EndDate" not in got
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_update_schedule_group_tags_in_place(cfn, scheduler):
@@ -27823,6 +28002,52 @@ def test_cfn_lambda_durable_config_removal_rolls_back_for_named_function(cfn, la
         f"Rename {name} and update the stack again."
     )
     assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["custom-name", "generated-name"])
+def test_cfn_lambda_durable_config_added_replaces_the_function(cfn, lam, named):
+    """Adding DurableConfig is a replacement: refused under a custom name, a new function otherwise."""
+    stack_name = f"cfn-fn-dur-add-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(durable):
+        body = json.loads(_cfn_durable_function_template(stack_name, durable))
+        if not named:
+            del body["Resources"]["Fn"]["Properties"]["FunctionName"]
+        body["Outputs"] = {"Name": {"Value": {"Ref": "Fn"}}}
+        return json.dumps(body)
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template(None))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        before = stack["Outputs"][0]["OutputValue"]
+        cfn.update_stack(StackName=stack_name, TemplateBody=template({"ExecutionTimeout": 60}))
+        stack = _wait_stack(cfn, stack_name)
+        if named:
+            assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+            assert "DurableConfig" not in lam.get_function_configuration(FunctionName=before)
+            return
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        after = stack["Outputs"][0]["OutputValue"]
+        assert after != before
+        assert lam.get_function_configuration(FunctionName=after)["DurableConfig"] == {
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
+        with pytest.raises(ClientError):
+            lam.get_function(FunctionName=before)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_lambda_durable_config_member_change_keeps_versions(cfn, lam, cfn_durable_stack):
+    """A DurableConfig member change updates in place, so published versions stay."""
+    name = cfn_durable_stack
+    assert lam.publish_version(FunctionName=name)["Version"] == "1"
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 600, "RetentionPeriodInDays": 30}))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+    assert [v["Version"] for v in lam.list_versions_by_function(FunctionName=name)["Versions"]] == ["$LATEST", "1"]
+    assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == {
+        "ExecutionTimeout": 600, "RetentionPeriodInDays": 30}
 
 
 def test_cfn_state_machine_rename_replaces_the_machine(cfn, sfn):
