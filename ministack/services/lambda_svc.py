@@ -1228,6 +1228,11 @@ def _parse_required_arn(value: str, param_name: str):
         )
 
 
+def durable_config(config: dict) -> dict:
+    """A DurableConfig with RetentionPeriodInDays defaulted to 14 days (API_DurableConfig)."""
+    return {"RetentionPeriodInDays": 14, **(config or {})}
+
+
 def _invalid_parameter_value(message: str):
     return error_response_json("InvalidParameterValueException", message, 400)
 
@@ -1909,7 +1914,7 @@ def _build_config(name: str, data: dict, code_zip: bytes | None = None) -> dict:
     # 2026-era optional config blocks — stored when provided so DescribeFunction
     # round-trips correctly. Only emitted when explicitly set, matching AWS.
     if "DurableConfig" in data:
-        config["DurableConfig"] = data["DurableConfig"]
+        config["DurableConfig"] = durable_config(data["DurableConfig"])
     if "TenancyConfig" in data:
         config["TenancyConfig"] = data["TenancyConfig"]
     if "CapacityProviderConfig" in data:

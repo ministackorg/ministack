@@ -772,7 +772,11 @@ _CUSTOM_NAME_REPLACEMENT = {
         ),
     },
     "AWS::IoT::JobTemplate": {"name": "JobTemplateId"},
-    "AWS::Lambda::Function": {"name": "FunctionName"},
+    # DurableConfig is "Update requires: Replacement"; its members update in place.
+    "AWS::Lambda::Function": {
+        "name": "FunctionName",
+        "requires_replacement": lambda old, new: bool(old.get("DurableConfig")) != bool(new.get("DurableConfig")),
+    },
     "AWS::SQS::Queue": {
         "name": "QueueName",
         "exists": "Queue creation failed because the queue already exists",
@@ -1487,10 +1491,7 @@ def _s3_default_public_access_block(name):
 
 
 def _s3_object_lock_xml(props):
-    """The PutObjectLockConfiguration body for a bucket's ``ObjectLockEnabled`` and ``ObjectLockConfiguration``.
-
-    None when the template leaves Object Lock off. ``DefaultEventHold`` is not stored: no Object Lock path models it.
-    """
+    """The PutObjectLockConfiguration body for the template's Object Lock, or None when it is off."""
     from xml.etree.ElementTree import Element, SubElement, tostring
 
     config = props.get("ObjectLockConfiguration") or {}
@@ -1508,11 +1509,7 @@ def _s3_object_lock_xml(props):
 
 
 def _s3_apply_object_lock(name, props):
-    """Turn Object Lock on and store its default retention through the S3 API.
-
-    Object Lock needs versioning, which S3 turns on with it. A bucket cannot turn Object Lock off, so a template
-    that drops it leaves the bucket as it is; dropping only the Rule clears the default retention.
-    """
+    """Turn Object Lock on with its default retention; it can't be turned off, dropping the Rule clears retention."""
     body = _s3_object_lock_xml(props)
     if body is None:
         return
@@ -2254,13 +2251,35 @@ def _ddb_create(logical_id, props, stack_name):
             {"Key": k, "Value": v} for k, v in _tag_map(props["Tags"]).items()
         ]
 
+    try:
+        _ddb_apply_ttl(name, None, props.get("TimeToLiveSpecification"))
+    except ValueError:
+        _ddb_delete(name, props)
+        raise
+
     attrs = {"Arn": arn}
     if stream_arn:
         attrs["StreamArn"] = stream_arn
     return name, attrs
 
 
+def _ddb_apply_ttl(name, old_spec, new_spec):
+    """Bring the table's TTL from ``old_spec`` to ``new_spec`` through UpdateTimeToLive."""
+    old_on = bool(old_spec and old_spec.get("Enabled"))
+    new_on = bool(new_spec and new_spec.get("Enabled"))
+    calls = []
+    if old_on and (not new_on or old_spec.get("AttributeName") != new_spec.get("AttributeName")):
+        calls.append({"Enabled": False, "AttributeName": old_spec.get("AttributeName")})
+    if new_on and not (old_on and old_spec.get("AttributeName") == new_spec.get("AttributeName")):
+        calls.append({"Enabled": True, "AttributeName": new_spec.get("AttributeName")})
+    for spec in calls:
+        resp = _dynamodb._update_ttl({"TableName": name, "TimeToLiveSpecification": spec})
+        if resp[0] >= 400:
+            raise ValueError(f"AWS::DynamoDB::Table TimeToLiveSpecification failed: {resp[2]!r}")
+
+
 def _ddb_delete(physical_id, props):
+    _dynamodb._ttl_settings.pop(physical_id, None)
     _dynamodb.drop_stream_records(physical_id, _dynamodb._tables.pop(physical_id, None))
 
 
@@ -2336,6 +2355,7 @@ def _ddb_update(physical_id, old_props, new_props, stack_name, logical_id=None):
         data["DeletionProtectionEnabled"] = new_props.get("DeletionProtectionEnabled", False)
     if len(data) > 1:
         _ddb_update_call(data)
+    _ddb_apply_ttl(name, old_props.get("TimeToLiveSpecification"), new_props.get("TimeToLiveSpecification"))
 
     # GSIs reconcile through GlobalSecondaryIndexUpdates, one action per call
     # as on AWS (and as _update_table's duplicate-index guard expects). A GSI
@@ -2534,10 +2554,8 @@ def _lambda_create(logical_id, props, stack_name):
             func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
     if props.get("CapacityProviderConfig"):
         func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
-    # As CreateFunction: stored when the template names it, so GetFunction
-    # returns it and an invoke starts a durable execution.
     if "DurableConfig" in props:
-        func["config"]["DurableConfig"] = {"RetentionPeriodInDays": 14, **props["DurableConfig"]}
+        func["config"]["DurableConfig"] = _lambda_svc.durable_config(props["DurableConfig"])
     replaced = name in _lambda_svc._functions
     _lambda_svc._functions[name] = func
     # On a stack UPDATE this re-provisions over an existing function; recycle the
@@ -2559,7 +2577,7 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     configs. Going through the Lambda module's own update paths keeps them.
 
     FunctionName, PackageType and TenancyConfig are replaced in ``_update_resource``;
-    a DurableConfig change re-provisions under the same name.
+    adding or removing DurableConfig replaces the function, changing its members does not.
     """
     name = new_props.get("FunctionName") or _physical_name(
         stack_name, logical_id or physical_id, max_len=64
@@ -2572,17 +2590,15 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     if replaced is not None:
         return replaced
 
-    if new_props.get("FunctionName") and old_props.get("DurableConfig") and "DurableConfig" not in new_props:
-        raise ValueError(
-            "CloudFormation cannot update a stack when a custom-named resource "
-            f"requires replacing. Rename {name} and update the stack again."
-        )
+    if _requires_replacement("AWS::Lambda::Function", old_props, new_props):
+        created = _seeded_create(_lambda_create, logical_id or physical_id, new_props, stack_name)
+        _delete_predecessor(_lambda_delete, physical_id, old_props)
+        return created
 
     code = new_props.get("Code", {})
     image_uri = code.get("ImageUri")
     is_image = new_props.get("PackageType") == "Image" or bool(image_uri)
-    replacing = (is_image != (func["config"].get("PackageType") == "Image")
-                 or old_props.get("DurableConfig") != new_props.get("DurableConfig"))
+    replacing = is_image != (func["config"].get("PackageType") == "Image")
     if replacing:
         # The re-provision replaces the whole function record under the same
         # name — a stale warm worker or pooled container would keep serving
@@ -2637,6 +2653,8 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     }
     if new_props.get("ImageConfig"):
         config_data["ImageConfig"] = new_props["ImageConfig"]
+    if new_props.get("DurableConfig"):
+        config_data["DurableConfig"] = _lambda_svc.durable_config(new_props["DurableConfig"])
     resp = _lambda_svc._update_config(name, config_data)
     if resp[0] >= 400:
         raise ValueError(f"AWS::Lambda::Function configuration update failed: {resp[2]!r}")
@@ -4244,6 +4262,23 @@ def _scheduler_time_zone(props):
     return zone
 
 
+def _scheduler_dates(props):
+    """StartDate and EndDate as the epoch seconds UpdateSchedule sends; a template gives UTC ISO-8601."""
+    from datetime import datetime, timezone
+    dates = {}
+    for prop in ("StartDate", "EndDate"):
+        value = props.get(prop)
+        if value in (None, ""):
+            dates[prop] = None
+            continue
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError(f"{prop} must be an ISO-8601 timestamp for AWS::Scheduler::Schedule")
+        dates[prop] = int((parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp())
+    return dates
+
+
 def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
@@ -4257,6 +4292,7 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
         "GroupName": group,
         "State": props.get("State", "ENABLED"),
         "Description": props.get("Description", ""),
+        **_scheduler_dates(props),
     }
     _sched._create_schedule(name, body)
     arn = _sched._schedule_arn(group, name)
@@ -11279,8 +11315,7 @@ def _r53_record_set_delete(physical_id, props):
 
 
 def _cw_metric_data_queries(queries):
-    """MetricDataQuery list from a template's Metrics, typed as the API returns it
-    (template scalars arrive as strings or numbers)."""
+    """A template's Metrics as the MetricDataQuery list PutMetricAlarm stores."""
     if not queries:
         return []
     if not isinstance(queries, list):
@@ -11296,7 +11331,10 @@ def _cw_metric_data_queries(queries):
         item = {"Id": str(q["Id"])}
         stat = q.get("MetricStat")
         if stat:
-            metric = stat.get("Metric") or {}
+            missing = [k for k in ("Metric", "Period", "Stat") if not stat.get(k)]
+            if missing:
+                raise ValueError(f"AWS::CloudWatch::Alarm Metrics entry {q['Id']} MetricStat requires {missing[0]}")
+            metric = stat["Metric"]
             m = {k: metric[k] for k in ("Namespace", "MetricName") if metric.get(k)}
             if metric.get("Dimensions"):
                 m["Dimensions"] = [{"Name": d["Name"], "Value": d["Value"]} for d in metric["Dimensions"]]
@@ -11402,9 +11440,7 @@ def _cw_metric_alarm_record(name, props):
     if dta is not None:
         alarm["DatapointsToAlarm"] = int(dta)
     if metrics:
-        # A metric math alarm has no single metric: DescribeAlarms omits the
-        # fields PutMetricAlarm leaves out when Metrics is used. Dimensions
-        # stays, an empty list, as it does for an alarm put through the API.
+        # As PutMetricAlarm with Metrics: no single-metric fields, Dimensions stays [].
         for key in ("MetricName", "Namespace", "Statistic", "Unit"):
             alarm.pop(key, None)
         if props.get("Period") is None:
@@ -15718,6 +15754,7 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                                                   "State", "Description") if prop in new_props}
     changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    changes.update(_scheduler_dates(new_props))
     _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
     schedule.update(changes)
     return physical_id, {"Arn": _sched._schedule_arn(group, physical_id)}

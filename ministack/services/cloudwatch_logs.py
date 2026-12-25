@@ -1362,6 +1362,181 @@ def _get_log_events(data):
     })
 
 
+class FilterPatternError(ValueError):
+    """An invalid filter pattern; the message is the one AWS answers."""
+
+
+class _JsonNumber:
+    """A JSON number with the text it was written as: `= "5"` matches 5 but not 5.0 (AWS capture)."""
+
+    def __init__(self, raw):
+        self.raw, self.value = raw, float(raw)
+
+
+_JSON_TOKEN = re.compile(r'\s*(?:(?P<op>&&|\|\||!=|<=|>=|==|=|<|>|\(|\))|(?P<str>"(?:[^"\\]|\\.)*")'
+                         r'|(?P<re>%[^%]*%)|(?P<sel>\$[^\s=!<>()&|]*)|(?P<word>[^\s=!<>()&|]+))')
+_JSON_SELECTOR = re.compile(r"(?:\.(\*|[^.\[\]]+)|\[(\*|\d+)\])")
+_JSON_NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _json_tokens(body):
+    tokens, pos = [], 0
+    while body[pos:].strip():
+        match = _JSON_TOKEN.match(body, pos)
+        if not match:
+            raise FilterPatternError("Invalid filter pattern")
+        kind = match.lastgroup
+        tokens.append((kind, match.group(kind)))
+        pos = match.end()
+    return tokens
+
+
+def _json_selector(text):
+    """`$.a.b[0]` as its steps; `.*` and `[*]` take every member."""
+    steps, pos = [], 1
+    while pos < len(text):
+        match = _JSON_SELECTOR.match(text, pos)
+        if not match:
+            raise FilterPatternError("Invalid filter pattern")
+        steps.append(match.group(1) if match.group(1) is not None else
+                     ("*" if match.group(2) == "*" else int(match.group(2))))
+        pos = match.end()
+    if not steps:
+        raise FilterPatternError("Invalid filter pattern")
+    return steps
+
+
+def _json_select(doc, steps):
+    values = [doc]
+    for step in steps:
+        found = []
+        for value in values:
+            if step == "*" and isinstance(value, (dict, list)):
+                found += list(value.values()) if isinstance(value, dict) else value
+            elif isinstance(step, int) and isinstance(value, list) and step < len(value):
+                found.append(value[step])
+            elif isinstance(step, str) and step != "*" and isinstance(value, dict) and step in value:
+                found.append(value[step])
+        values = found
+    return values
+
+
+def _json_text(value):
+    """The text a string or number compares as; other values compare as nothing."""
+    if isinstance(value, str):
+        return value
+    return value.raw if isinstance(value, _JsonNumber) else None
+
+
+def _json_comparison(steps, op, kind, operand):
+    if kind == "word" and operand == "null":
+        raise FilterPatternError("Invalid filter pattern")
+    if op in ("<", "<=", ">", ">="):
+        if kind != "word" or not _JSON_NUMBER.fullmatch(operand):
+            raise FilterPatternError(f"Invalid character(s) in term '{operand}'")
+        bound = float(operand)
+        compare = {"<": float.__lt__, "<=": float.__le__, ">": float.__gt__, ">=": float.__ge__}[op]
+        return lambda doc: any(isinstance(v, _JsonNumber) and compare(v.value, bound)
+                               for v in _json_select(doc, steps))
+    if kind == "re":
+        pattern = re.compile(operand[1:-1])
+        hit = lambda text: pattern.search(text) is not None  # noqa: E731
+    else:
+        literal = json.loads(operand) if kind == "str" else operand
+        wildcard = re.compile("".join(".*" if c == "*" else re.escape(c) for c in literal), re.S)
+        number = float(operand) if kind == "word" and _JSON_NUMBER.fullmatch(operand) else None
+        hit = lambda text, value=None: (  # noqa: E731
+            number == value.value if number is not None and isinstance(value, _JsonNumber)
+            else wildcard.fullmatch(text) is not None)
+
+    def matches(value):
+        text = _json_text(value)
+        if text is None:
+            return None
+        return hit(text, value) if kind != "re" else hit(text)
+
+    if op == "=":
+        return lambda doc: any(matches(v) for v in _json_select(doc, steps))
+    return lambda doc: any(matches(v) is False for v in _json_select(doc, steps))
+
+
+def _json_parse(tokens):
+    pos = 0
+
+    def take(kind=None, text=None):
+        nonlocal pos
+        if pos >= len(tokens) or (kind and tokens[pos][0] != kind) or (text and tokens[pos][1] != text):
+            raise FilterPatternError("Invalid filter pattern")
+        pos += 1
+        return tokens[pos - 1]
+
+    def peek(text):
+        return pos < len(tokens) and tokens[pos] == ("op", text)
+
+    def atom():
+        nonlocal pos
+        if peek("("):
+            take("op", "(")
+            inner = either()
+            take("op", ")")
+            return inner
+        steps = _json_selector(take("sel")[1])
+        if pos < len(tokens) and tokens[pos] == ("word", "IS"):
+            pos += 1
+            word = take("word")[1]
+            wanted = {"TRUE": True, "FALSE": False, "NULL": None}
+            if word not in wanted:
+                raise FilterPatternError("Invalid filter pattern")
+            return lambda doc: any(v is wanted[word] for v in _json_select(doc, steps))
+        if pos < len(tokens) and tokens[pos] == ("word", "NOT"):
+            pos += 1
+            take("word", "EXISTS")
+            return lambda doc: not _json_select(doc, steps)
+        op = take("op")[1]
+        if op not in ("=", "!=", "<", "<=", ">", ">="):
+            raise FilterPatternError("Invalid filter pattern")
+        kind, operand = take()
+        if kind not in ("str", "re", "word"):
+            raise FilterPatternError("Invalid filter pattern")
+        return _json_comparison(steps, op, kind, operand)
+
+    def both():
+        terms = [atom()]
+        while peek("&&"):
+            take("op", "&&")
+            terms.append(atom())
+        return terms[0] if len(terms) == 1 else lambda doc: all(t(doc) for t in terms)
+
+    def either():
+        terms = [both()]
+        while peek("||"):
+            take("op", "||")
+            terms.append(both())
+        return terms[0] if len(terms) == 1 else lambda doc: any(t(doc) for t in terms)
+
+    expression = either()
+    if pos != len(tokens):
+        raise FilterPatternError("Invalid filter pattern")
+    return expression
+
+
+def _compile_json_pattern(raw):
+    """A JSON filter pattern (`{ $.a = "x" && $.n > 5 }`) as a matcher; raises FilterPatternError.
+    Matches only events whose message is a JSON object (AWS capture, eu-north-1)."""
+    if not raw.endswith("}"):
+        raise FilterPatternError("If a filter pattern starts with '{' it must end with '}'")
+    expression = _json_parse(_json_tokens(raw[1:-1]))
+
+    def matches(message):
+        try:
+            doc = json.loads(message, parse_int=_JsonNumber, parse_float=_JsonNumber)
+        except ValueError:
+            return False
+        return isinstance(doc, dict) and expression(doc)
+
+    return matches
+
+
 def _compile_filter_pattern(raw: str):
     """Convert a CloudWatch Logs filterPattern to a matcher function.
     Supports: empty (match all), quoted phrases, term inclusion (+term),
@@ -1369,9 +1544,8 @@ def _compile_filter_pattern(raw: str):
     if not raw:
         return lambda msg: True
     raw = raw.strip()
-    # JSON-style patterns (starts with {) — treat as match-all for emulation
     if raw.startswith("{"):
-        return lambda msg: True
+        return _compile_json_pattern(raw)
     terms = raw.split()
     include = []
     exclude = []
@@ -1402,7 +1576,10 @@ def _stream_event_range(events, stream_name, start, end):
 def _filter_log_events(data):
     group = _resolve_log_group_name(data)
     raw_pattern = data.get("filterPattern", "")
-    pattern_fn = _compile_filter_pattern(raw_pattern)
+    try:
+        pattern_fn = _compile_filter_pattern(raw_pattern)
+    except FilterPatternError as e:
+        return error_response_json("InvalidParameterException", str(e), 400)
     limit = min(data.get("limit", 10000), 10000)
     start_time = data.get("startTime")
     end_time = data.get("endTime")

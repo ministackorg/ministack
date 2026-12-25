@@ -9713,11 +9713,11 @@ def test_lambda_durable_function_config_round_trip(lam):
     })
     try:
         assert code in (200, 201), body
-        assert body.get("DurableConfig") == {"ExecutionTimeout": 900}
+        assert body.get("DurableConfig") == {"ExecutionTimeout": 900, "RetentionPeriodInDays": 14}
         # Boto3 strips unknown fields, so verify the round-trip via raw HTTP.
         code, gf = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
         assert code == 200
-        assert gf["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900}
+        assert gf["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900, "RetentionPeriodInDays": 14}
     finally:
         try:
             lam.delete_function(FunctionName=fname)
@@ -11239,7 +11239,7 @@ def test_lambda_durable_create_function_durable_config_round_trip_with_update(la
         # Touch unrelated config.
         lam.update_function_configuration(FunctionName=fname, Timeout=60, MemorySize=256)
         code, body = _raw_durable("GET", f"/2015-03-31/functions/{fname}")
-        assert body["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900}, \
+        assert body["Configuration"].get("DurableConfig") == {"ExecutionTimeout": 900, "RetentionPeriodInDays": 14}, \
             f"DurableConfig lost after Update: {body['Configuration'].get('DurableConfig')}"
     finally:
         try:
@@ -11564,6 +11564,19 @@ def test_lambda_durable_config_execution_timeout_alone_enables_durable(lam):
             arn = r.headers.get("X-Amz-Durable-Execution-Arn")
             r.read()
         assert arn and "/durable-execution/" in arn
+    finally:
+        lam.delete_function(FunctionName=fname)
+
+
+def test_lambda_create_function_defaults_durable_retention_to_14_days(lam):
+    """RetentionPeriodInDays left out of CreateFunction's DurableConfig reads back as 14."""
+    fname = f"durable-ret-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=fname, Runtime="python3.12", Role=_LAMBDA_ROLE, Handler="index.handler",
+                        Code={"ZipFile": _make_zip("def handler(e,c): return e")},
+                        DurableConfig={"ExecutionTimeout": 60})
+    try:
+        assert lam.get_function_configuration(FunctionName=fname)["DurableConfig"] == {
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
     finally:
         lam.delete_function(FunctionName=fname)
 

@@ -13813,6 +13813,13 @@ def test_s3_create_multipart_upload_signed_an_hour_ago_contract(auth_enabled, si
     with mock.patch.object(botocore.auth, "get_current_datetime", return_value=signed_at):
         _assert_signed_write(lambda: _SIGNED_WRITES["CreateMultipartUpload"](client, signed_write_target),
                              "RequestTimeTooSkewed" if auth_enabled else None)
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                _SIGNED_WRITES["CreateMultipartUpload"](client, signed_write_target)
+            error = exc.value.response["Error"]
+            assert error["RequestTime"] == signed_at.strftime("%Y%m%dT%H%M%SZ")
+            assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", error["ServerTime"])
+            assert error["MaxAllowedSkewMilliseconds"] == "900000"
 
 
 @pytest.mark.auth_contract

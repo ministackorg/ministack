@@ -1090,6 +1090,117 @@ def _stop_server(server):
     server.server_close()
 
 
+def _start_h2_echo_server():
+    """An HTTP/2 prior-knowledge target that answers like a gRPC server: the request in the body, grpc-status in
+    trailers, and the protocol it was spoken to in a header."""
+    import socket
+    import threading
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+
+    def serve(sock):
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+        requests = {}
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                return
+            for event in conn.receive_data(data):
+                if isinstance(event, h2.events.RequestReceived):
+                    requests[event.stream_id] = {"headers": dict(event.headers), "body": b""}
+                elif isinstance(event, h2.events.DataReceived):
+                    requests[event.stream_id]["body"] += event.data
+                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, h2.events.StreamEnded):
+                    req = requests.pop(event.stream_id)
+                    body = json.dumps({"path": req["headers"][":path"], "te": req["headers"].get("te"),
+                                       "body": req["body"].decode()}).encode()
+                    conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "application/grpc"),
+                                                        ("x-spoken", "h2")])
+                    conn.send_data(event.stream_id, body)
+                    conn.send_headers(event.stream_id, [("grpc-status", "0"), ("grpc-message", "ok")],
+                                      end_stream=True)
+            sock.sendall(conn.data_to_send())
+
+    def accept():
+        while True:
+            try:
+                sock, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(sock,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener
+
+
+def _h2_request(path, body):
+    """POST over HTTP/2 prior knowledge to the gateway; returns (headers, body, trailers)."""
+    import socket
+    from urllib.parse import urlparse
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    url = urlparse(_endpoint)
+    sock = socket.create_connection((url.hostname, url.port or 80), timeout=10)
+    conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+    conn.initiate_connection()
+    conn.send_headers(1, [(":method", "POST"), (":scheme", "http"), (":authority", url.netloc), (":path", path),
+                          ("content-type", "application/grpc"), ("te", "trailers")])
+    conn.send_data(1, body, end_stream=True)
+    sock.sendall(conn.data_to_send())
+    headers, data, trailers = {}, b"", {}
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            for event in conn.receive_data(chunk):
+                if isinstance(event, h2.events.ResponseReceived):
+                    headers = dict(event.headers)
+                elif isinstance(event, h2.events.DataReceived):
+                    data += event.data
+                    conn.acknowledge_received_data(event.flow_controlled_length, 1)
+                elif isinstance(event, h2.events.TrailersReceived):
+                    trailers = dict(event.headers)
+                elif isinstance(event, h2.events.StreamEnded):
+                    return headers, data, trailers
+            sock.sendall(conn.data_to_send())
+    finally:
+        sock.close()
+    return headers, data, trailers
+
+
+def test_elbv2_dataplane_grpc_target_group_speaks_http2_with_trailers(elbv2):
+    server = _start_h2_echo_server()
+    port = server.getsockname()[1]
+    lb_name = "dp-alb-grpc"
+    lb_arn = elbv2.create_load_balancer(Name=lb_name)["LoadBalancers"][0]["LoadBalancerArn"]
+    tg_arn = elbv2.create_target_group(Name=f"{lb_name}-tg", Protocol="HTTP", Port=port, VpcId="vpc-00000001",
+                                       TargetType="ip", ProtocolVersion="GRPC")["TargetGroups"][0]["TargetGroupArn"]
+    elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": "127.0.0.1", "Port": port}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[
+        {"Type": "forward", "TargetGroupArn": tg_arn}])["Listeners"][0]["ListenerArn"]
+    try:
+        headers, data, trailers = _h2_request(f"/_alb/{lb_name}/pkg.Svc/Call", b"payload")
+        assert headers[":status"] == "200" and headers["x-spoken"] == "h2"
+        assert json.loads(data) == {"path": "/pkg.Svc/Call", "te": "trailers", "body": "payload"}
+        assert trailers == {"grpc-status": "0", "grpc-message": "ok"}
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        server.close()
+
+
 def test_elbv2_dataplane_forwards_the_client_host_header(elbv2):
     """The target sees the client's Host, not its own address. On a default listener port (80)
     AWS removes a port the client sent."""

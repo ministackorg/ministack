@@ -8122,6 +8122,23 @@ def test_cfn_cloudwatch_alarm_lifecycle(cfn, cw):
     assert resp2["MetricAlarms"] == []
 
 
+def test_cfn_cloudwatch_alarm_metric_stat_without_period_fails_the_resource(cfn):
+    """A MetricStat missing Period fails the alarm with a message naming it."""
+    stack_name = f"cfn-cwmath-noperiod-{_uuid_mod.uuid4().hex[:8]}"
+    template = {"Resources": {"Alarm": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+        "ComparisonOperator": "GreaterThanThreshold", "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "m1", "MetricStat": {"Metric": {"Namespace": "N", "MetricName": "M"}, "Stat": "Sum"}}],
+    }}}}
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        failure = next(e for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                       if e["LogicalResourceId"] == "Alarm" and e["ResourceStatus"] == "CREATE_FAILED")
+        assert "MetricStat requires Period" in failure["ResourceStatusReason"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
 def test_cfn_cloudwatch_alarm_metric_math(cfn, cw):
     """A metric math alarm (Metrics, no MetricName/Namespace) is created from a
     template and described back with its MetricDataQuery list."""
@@ -10753,6 +10770,33 @@ export async function handler(event) {
     _wait_stack(cfn, "cfn-s3-code-test")
 
 
+def test_cfn_dynamodb_time_to_live_specification(cfn, ddb):
+    uid = _uuid_mod.uuid4().hex[:8]
+    table = {"Type": "AWS::DynamoDB::Table", "Properties": {
+        "TableName": f"cfn-ttl-{uid}", "BillingMode": "PAY_PER_REQUEST",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}]}}
+    with_ttl = {"Resources": {"T": {**table, "Properties": {
+        **table["Properties"], "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": True}}}}}
+
+    cfn.create_stack(StackName=f"cfn-ttl-{uid}", TemplateBody=json.dumps(with_ttl))
+    assert _wait_stack(cfn, f"cfn-ttl-{uid}")["StackStatus"] == "CREATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "ENABLED", "AttributeName": "ttl"}
+    cfn.delete_stack(StackName=f"cfn-ttl-{uid}")
+    _wait_stack(cfn, f"cfn-ttl-{uid}")
+
+    cfn.create_stack(StackName=f"cfn-ttl2-{uid}", TemplateBody=json.dumps({"Resources": {"T": table}}))
+    assert _wait_stack(cfn, f"cfn-ttl2-{uid}")["StackStatus"] == "CREATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "DISABLED"}
+    cfn.update_stack(StackName=f"cfn-ttl2-{uid}", TemplateBody=json.dumps(with_ttl))
+    assert _wait_stack(cfn, f"cfn-ttl2-{uid}")["StackStatus"] == "UPDATE_COMPLETE"
+    assert ddb.describe_time_to_live(TableName=f"cfn-ttl-{uid}")["TimeToLiveDescription"] == {
+        "TimeToLiveStatus": "ENABLED", "AttributeName": "ttl"}
+    cfn.delete_stack(StackName=f"cfn-ttl2-{uid}")
+
+
 def test_cfn_dynamodb_stream_spec(cfn, ddb):
     """CloudFormation DynamoDB table with StreamViewType (no StreamEnabled) must
     have streams enabled: LatestStreamArn and StreamSpecification present on
@@ -12009,6 +12053,36 @@ def test_cfn_scheduler_schedule(cfn):
     cfn.delete_stack(StackName="cfn-scheduler-test")
     stack = _wait_stack(cfn, "cfn-scheduler-test")
     assert stack["StackStatus"] == "DELETE_COMPLETE"
+
+
+def test_cfn_scheduler_schedule_start_and_end_dates(cfn, scheduler):
+    """StartDate and EndDate reach the schedule on create and update, and dropping one removes it."""
+    import datetime as _dt
+    stack_name = f"cfn-sched-dates-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"cfn-sched-dates-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(**dates):
+        return json.dumps({"Resources": {"Schedule": {"Type": "AWS::Scheduler::Schedule", "Properties": {
+            "Name": name, "ScheduleExpression": "rate(5 minutes)", "FlexibleTimeWindow": {"Mode": "OFF"},
+            "Target": {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop",
+                       "RoleArn": "arn:aws:iam::000000000000:role/test"}, **dates}}}})
+
+    utc = _dt.timezone.utc
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=template(
+            StartDate="2030-01-02T03:04:05Z", EndDate="2031-01-02T03:04:05.000Z"))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        got = scheduler.get_schedule(Name=name)
+        assert got["StartDate"] == _dt.datetime(2030, 1, 2, 3, 4, 5, tzinfo=utc)
+        assert got["EndDate"] == _dt.datetime(2031, 1, 2, 3, 4, 5, tzinfo=utc)
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(StartDate="2030-06-01T00:00:00Z"))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        got = scheduler.get_schedule(Name=name)
+        assert got["StartDate"] == _dt.datetime(2030, 6, 1, tzinfo=utc)
+        assert "EndDate" not in got
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_update_schedule_group_tags_in_place(cfn, scheduler):
@@ -27823,6 +27897,52 @@ def test_cfn_lambda_durable_config_removal_rolls_back_for_named_function(cfn, la
         f"Rename {name} and update the stack again."
     )
     assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["custom-name", "generated-name"])
+def test_cfn_lambda_durable_config_added_replaces_the_function(cfn, lam, named):
+    """Adding DurableConfig is a replacement: refused under a custom name, a new function otherwise."""
+    stack_name = f"cfn-fn-dur-add-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(durable):
+        body = json.loads(_cfn_durable_function_template(stack_name, durable))
+        if not named:
+            del body["Resources"]["Fn"]["Properties"]["FunctionName"]
+        body["Outputs"] = {"Name": {"Value": {"Ref": "Fn"}}}
+        return json.dumps(body)
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template(None))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        before = stack["Outputs"][0]["OutputValue"]
+        cfn.update_stack(StackName=stack_name, TemplateBody=template({"ExecutionTimeout": 60}))
+        stack = _wait_stack(cfn, stack_name)
+        if named:
+            assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+            assert "DurableConfig" not in lam.get_function_configuration(FunctionName=before)
+            return
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        after = stack["Outputs"][0]["OutputValue"]
+        assert after != before
+        assert lam.get_function_configuration(FunctionName=after)["DurableConfig"] == {
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
+        with pytest.raises(ClientError):
+            lam.get_function(FunctionName=before)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_lambda_durable_config_member_change_keeps_versions(cfn, lam, cfn_durable_stack):
+    """A DurableConfig member change updates in place, so published versions stay."""
+    name = cfn_durable_stack
+    assert lam.publish_version(FunctionName=name)["Version"] == "1"
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 600, "RetentionPeriodInDays": 30}))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+    assert [v["Version"] for v in lam.list_versions_by_function(FunctionName=name)["Versions"]] == ["$LATEST", "1"]
+    assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == {
+        "ExecutionTimeout": 600, "RetentionPeriodInDays": 30}
 
 
 def test_cfn_state_machine_rename_replaces_the_machine(cfn, sfn):

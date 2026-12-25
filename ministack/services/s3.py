@@ -1785,10 +1785,7 @@ def format_head_response(path: str, headers: dict, response: tuple) -> tuple:
 
 
 def _authentication_error(signature, headers: dict) -> tuple | None:
-    """S3's answer to a header-signed request whose credentials, signing time or signature fail, or None.
-
-    authenticate() checks a request once and IAM enforcement then skips it, so the caller must return this answer.
-    """
+    """S3's answer to a header-signed request that fails authentication, or None; IAM skips it afterwards."""
     from ministack.core.iam_actions import _auth_failure
     from ministack.core.iam_evaluator import AuthError, authenticate
 
