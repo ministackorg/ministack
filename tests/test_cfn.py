@@ -7991,6 +7991,220 @@ def test_cfn_cloudwatch_alarm_lifecycle(cfn, cw):
     assert resp2["MetricAlarms"] == []
 
 
+def test_cfn_cloudwatch_alarm_metric_math(cfn, cw):
+    """A metric math alarm (Metrics, no MetricName/Namespace) is created from a
+    template and described back with its MetricDataQuery list."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cwmath-{uid}"
+    alarm_name = f"cfn-cw-math-{uid}"
+    ns = f"CfnCwMath/{uid}"
+    template = {
+        "Resources": {
+            "MathAlarm": {
+                "Type": "AWS::CloudWatch::Alarm",
+                "Properties": {
+                    "AlarmName": alarm_name,
+                    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+                    "EvaluationPeriods": 1,
+                    "Threshold": 5,
+                    "TreatMissingData": "notBreaching",
+                    "Metrics": [
+                        {
+                            "Id": "errors",
+                            "Label": "Errors",
+                            "ReturnData": False,
+                            "MetricStat": {
+                                "Metric": {
+                                    "Namespace": ns,
+                                    "MetricName": "Errors",
+                                    "Dimensions": [{"Name": "Svc", "Value": "api"}],
+                                },
+                                "Period": 300,
+                                "Stat": "Sum",
+                                "Unit": "Count",
+                            },
+                        },
+                        {
+                            "Id": "total",
+                            "ReturnData": False,
+                            "MetricStat": {
+                                "Metric": {"Namespace": ns, "MetricName": "Requests"},
+                                "Period": 300,
+                                "Stat": "Sum",
+                            },
+                        },
+                        {"Id": "rate", "Expression": "errors / total * 100", "Label": "Error rate", "ReturnData": True},
+                    ],
+                },
+            },
+        },
+        "Outputs": {"Arn": {"Value": {"Fn::GetAtt": ["MathAlarm", "Arn"]}}},
+    }
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "Arn").endswith(f":alarm:{alarm_name}")
+
+        alarm = cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"][0]
+        assert "MetricName" not in alarm and "Namespace" not in alarm
+        assert "Period" not in alarm and "Statistic" not in alarm
+        assert float(alarm["Threshold"]) == 5.0
+        assert alarm["TreatMissingData"] == "notBreaching"
+        # No datapoints exist for the underlying metrics, so no state is computed.
+        assert alarm["StateValue"] == "INSUFFICIENT_DATA"
+        errors, total, rate = alarm["Metrics"]
+        assert errors == {
+            "Id": "errors",
+            "Label": "Errors",
+            "ReturnData": False,
+            "MetricStat": {
+                "Metric": {"Namespace": ns, "MetricName": "Errors", "Dimensions": [{"Name": "Svc", "Value": "api"}]},
+                "Period": 300,
+                "Stat": "Sum",
+                "Unit": "Count",
+            },
+        }
+        assert total["MetricStat"]["Metric"] == {"Namespace": ns, "MetricName": "Requests"}
+        assert rate == {"Id": "rate", "Expression": "errors / total * 100", "Label": "Error rate", "ReturnData": True}
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    assert cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"] == []
+
+
+def test_cfn_cloudwatch_alarm_metric_math_describes_as_put_metric_alarm_does(cfn, cw):
+    """A stack's metric math alarm and one created with PutMetricAlarm carry the same fields."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cwmath-same-{uid}"
+    stack_alarm, api_alarm = f"cfn-cw-math-{uid}", f"api-cw-math-{uid}"
+    queries = [
+        {"Id": "errors", "MetricStat": {"Metric": {"Namespace": f"CfnCwMath/{uid}", "MetricName": "Errors"},
+                                        "Period": 300, "Stat": "Sum"}, "ReturnData": False},
+        {"Id": "rate", "Expression": "errors * 100", "ReturnData": True},
+    ]
+    common = {"ComparisonOperator": "GreaterThanOrEqualToThreshold", "EvaluationPeriods": 1, "Threshold": 5}
+    cw.put_metric_alarm(AlarmName=api_alarm, Metrics=queries, **common)
+    template = {"Resources": {"MathAlarm": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+        "AlarmName": stack_alarm, "Metrics": queries, **common}}}}
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        from_stack = cw.describe_alarms(AlarmNames=[stack_alarm])["MetricAlarms"][0]
+        from_api = cw.describe_alarms(AlarmNames=[api_alarm])["MetricAlarms"][0]
+        assert from_api["Dimensions"] == []
+        # AlarmDescription is "" for every stack alarm, metric math or not; not in scope here.
+        assert sorted(set(from_stack) - {"AlarmDescription"}) == sorted(from_api)
+        assert from_stack["Dimensions"] == from_api["Dimensions"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        cw.delete_alarms(AlarmNames=[api_alarm])
+
+
+def _cw_math_alarm_failure(cfn, stack_name, props):
+    """The CREATE_FAILED reason of a stack whose only resource is a metric math alarm."""
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({"Resources": {"A": {
+        "Type": "AWS::CloudWatch::Alarm", "Properties": props}}}))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "") for e in cfn.describe_stack_events(
+            StackName=stack_name)["StackEvents"]
+            if e["LogicalResourceId"] == "A" and e["ResourceStatus"] == "CREATE_FAILED"]
+        assert len(reasons) == 1
+        return reasons[0]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def _cw_handler_reason(message):
+    return (r'Resource handler returned message: "' + re.escape(message) + r" \(Service: CloudWatch, Status Code: 400, "
+            r'Request ID: [0-9a-f-]{36}\) \(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, '
+            r"HandlerErrorCode: GeneralServiceException\)")
+
+
+def test_cfn_cloudwatch_alarm_metric_math_requires_comparison_operator(cfn):
+    """Recorded against AWS: the CloudWatch handler refuses an alarm without ComparisonOperator."""
+    reason = _cw_math_alarm_failure(cfn, f"cfn-cwmath-bad-{_uuid_mod.uuid4().hex[:8]}", {
+        "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "e1", "Expression": "1", "ReturnData": True}]})
+    assert re.fullmatch(_cw_handler_reason(
+        "ComparisonOperator must be one of GreaterThanOrEqualToThreshold, GreaterThanThreshold, "
+        "LessThanThreshold, LessThanOrEqualToThreshold"), reason)
+
+
+def test_cfn_cloudwatch_alarm_metrics_with_metric_name_fails(cfn, cw):
+    """Recorded against AWS: Metrics and MetricName together are refused, and no alarm is left."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    name = f"cfn-cw-both-{uid}"
+    reason = _cw_math_alarm_failure(cfn, f"cfn-cwmath-both-{uid}", {
+        "AlarmName": name, "MetricName": "Errors", "ComparisonOperator": "GreaterThanThreshold",
+        "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "e1", "Expression": "1", "ReturnData": True}]})
+    assert re.fullmatch(_cw_handler_reason("MetricName should not be set if list of Metrics is set."), reason)
+    assert cw.describe_alarms(AlarmNames=[name])["MetricAlarms"] == []
+
+
+def test_cloudwatch_put_metric_alarm_metrics_with_metric_name_is_a_validation_error(cw):
+    """Recorded against AWS: PutMetricAlarm words the same refusal as a ValidationError."""
+    name = f"api-cw-both-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        cw.put_metric_alarm(
+            AlarmName=name, MetricName="Errors", ComparisonOperator="GreaterThanThreshold",
+            EvaluationPeriods=1, Threshold=1,
+            Metrics=[{"Id": "e1", "Expression": "1", "ReturnData": True}])
+    assert exc.value.response["Error"]["Code"] == "ValidationError"
+    assert exc.value.response["Error"]["Message"] == "MetricName should not be set if list of Metrics is set."
+    assert cw.describe_alarms(AlarmNames=[name])["MetricAlarms"] == []
+
+
+def test_cfn_cloudwatch_alarm_switches_between_metric_math_and_single_metric_in_place(cfn, cw):
+    """Recorded against AWS: Metrics <-> MetricName is UPDATE_COMPLETE on the same alarm, state kept."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, alarm_name = f"cfn-cwmath-swap-{uid}", f"cfn-cw-swap-{uid}"
+    namespace = f"Test/Swap{uid}"  # no other test publishes here, so the alarm state is not moved by their data
+    math = {"Metrics": [
+        {"Id": "e", "MetricStat": {"Metric": {"Namespace": namespace, "MetricName": "Errors"},
+                                   "Period": 300, "Stat": "Sum"}, "ReturnData": False},
+        {"Id": "rate", "Expression": "e * 100", "ReturnData": True}]}
+    single = {"MetricName": "Errors", "Namespace": namespace, "Statistic": "Sum", "Period": 60}
+
+    def template(shape):
+        return json.dumps({"Resources": {"A": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+            "AlarmName": alarm_name, "ComparisonOperator": "GreaterThanThreshold",
+            "EvaluationPeriods": 2, "Threshold": 5, **shape}}}})
+
+    def described():
+        return cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"][0]
+
+    def resource_status():
+        return [e["ResourceStatus"] for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                if e["LogicalResourceId"] == "A"]
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template(math))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        created = described()
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(single))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        assert "DELETE_COMPLETE" not in resource_status()
+        now = described()
+        assert "Metrics" not in now
+        assert (now["MetricName"], now["Namespace"], now["Statistic"], now["Period"], now["Dimensions"]) == (
+            "Errors", namespace, "Sum", 60, [])
+        assert (now["StateValue"], now["StateReason"]) == (created["StateValue"], created["StateReason"])
+        assert now["AlarmArn"] == created["AlarmArn"]
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(math))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        assert "DELETE_COMPLETE" not in resource_status()
+        back = described()
+        assert len(back["Metrics"]) == 2 and back["Dimensions"] == []
+        assert not {"MetricName", "Namespace", "Statistic", "Period", "Unit"} & set(back)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
 def test_cfn_cloudwatch_dashboard_lifecycle(cfn, cw):
     """CloudFormation creates, updates, and removes a CloudWatch dashboard."""
     uid = _uuid_mod.uuid4().hex[:8]
