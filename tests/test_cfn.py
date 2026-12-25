@@ -34835,6 +34835,45 @@ def _cfn_vpc_children(ec2, vpc_id):
     )
 
 
+def test_cfn_ec2_vpc_getatt_matches_describe_vpcs(cfn, ec2):
+    """Every Fn::GetAtt the AWS::EC2::VPC reference lists returns what DescribeVpcs does."""
+    stack_name = f"cfn-vpc-getatt-{_uuid_mod.uuid4().hex[:8]}"
+    template = json.dumps({
+        "Resources": {"Vpc": {"Type": "AWS::EC2::VPC",
+                              "Properties": {"CidrBlock": "10.49.0.0/16"}}},
+        "Outputs": {
+            "VpcId": {"Value": {"Fn::GetAtt": ["Vpc", "VpcId"]}},
+            "CidrBlock": {"Value": {"Fn::GetAtt": ["Vpc", "CidrBlock"]}},
+            "CidrBlockAssociations": {"Value": {"Fn::Join": [",", {"Fn::GetAtt": ["Vpc", "CidrBlockAssociations"]}]}},
+            "FirstAssociation": {"Value": {"Fn::Select": [0, {"Fn::GetAtt": ["Vpc", "CidrBlockAssociations"]}]}},
+            "Ipv6CidrBlocks": {"Value": {"Fn::Join": [",", {"Fn::GetAtt": ["Vpc", "Ipv6CidrBlocks"]}]}},
+            "DefaultNetworkAcl": {"Value": {"Fn::GetAtt": ["Vpc", "DefaultNetworkAcl"]}},
+            "DefaultSecurityGroup": {"Value": {"Fn::GetAtt": ["Vpc", "DefaultSecurityGroup"]}},
+        },
+    })
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=template)
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE"
+        out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+
+        vpc = ec2.describe_vpcs(VpcIds=[out["VpcId"]])["Vpcs"][0]
+        assert out["CidrBlock"] == vpc["CidrBlock"] == "10.49.0.0/16"
+        assocs = [a["AssociationId"] for a in vpc["CidrBlockAssociationSet"]]
+        assert out["CidrBlockAssociations"] == ",".join(assocs)
+        assert out["FirstAssociation"] == assocs[0]
+        assert out["Ipv6CidrBlocks"] == ",".join(
+            a["Ipv6CidrBlock"] for a in vpc.get("Ipv6CidrBlockAssociationSet", []))
+        acl = next(a for a in ec2.describe_network_acls()["NetworkAcls"]
+                   if a["VpcId"] == vpc["VpcId"] and a["IsDefault"])
+        assert out["DefaultNetworkAcl"] == acl["NetworkAclId"]
+        sg = next(g for g in ec2.describe_security_groups()["SecurityGroups"]
+                  if g["VpcId"] == vpc["VpcId"] and g["GroupName"] == "default")
+        assert out["DefaultSecurityGroup"] == sg["GroupId"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
 def test_cfn_ec2_vpc_stack_delete_removes_its_default_children(cfn, ec2):
     """A stack delete removes the VPC's default children."""
     stack_name = f"cfn-vpc-del-{_uuid_mod.uuid4().hex[:8]}"

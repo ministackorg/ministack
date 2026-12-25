@@ -8536,6 +8536,20 @@ def _ec2_vpc_dns_attributes(vpc, props, reset_absent=False):
             vpc.pop(prop, None)
 
 
+def _ec2_vpc_attributes(vpc):
+    """The Fn::GetAtt values aws-resource-ec2-vpc lists, read from the same record DescribeVpcs renders."""
+    return {
+        "VpcId": vpc["VpcId"],
+        "CidrBlock": vpc["CidrBlock"],
+        "CidrBlockAssociations": [a["AssociationId"] for a in _ec2._vpc_cidr_associations(vpc)
+                                  if a["State"] != "disassociated"],
+        # DescribeVpcs renders no IPv6 association set: no IPv6 CIDR block is modelled.
+        "Ipv6CidrBlocks": [],
+        "DefaultSecurityGroup": vpc.get("DefaultSecurityGroupId", ""),
+        "DefaultNetworkAcl": vpc.get("DefaultNetworkAclId", ""),
+    }
+
+
 def _ec2_vpc_create(logical_id, props, stack_name):
     import random
     import string
@@ -8576,7 +8590,7 @@ def _ec2_vpc_create(logical_id, props, stack_name):
     }
     _ec2_vpc_dns_attributes(_ec2._vpcs[vpc_id], props)
     _ec2_apply_tags(vpc_id, props)
-    return vpc_id, {"VpcId": vpc_id, "DefaultSecurityGroup": sg_id, "DefaultNetworkAcl": acl_id}
+    return vpc_id, _ec2_vpc_attributes(_ec2._vpcs[vpc_id])
 
 
 # Replacement beside CidrBlock (aws-resource-ec2-vpc); not on the record.
@@ -8605,11 +8619,7 @@ def _ec2_vpc_update(physical_id, old_props, new_props, stack_name, logical_id=No
     vpc["InstanceTenancy"] = tenancy
     _ec2_vpc_dns_attributes(vpc, new_props, reset_absent=True)
     _ec2_apply_tags(physical_id, new_props, old_props)
-    return physical_id, {
-        "VpcId": physical_id,
-        "DefaultSecurityGroup": vpc.get("DefaultSecurityGroupId", ""),
-        "DefaultNetworkAcl": vpc.get("DefaultNetworkAclId", ""),
-    }
+    return physical_id, _ec2_vpc_attributes(vpc)
 
 
 def _ec2_vpc_delete(physical_id, props):
