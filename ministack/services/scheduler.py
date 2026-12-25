@@ -13,13 +13,15 @@ Supports:
 """
 
 import copy
+import functools
 import json
 import logging
 import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+import zoneinfo
+from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -168,6 +170,43 @@ def _eventbridge_parameters_error(target):
     return _error(400, "ValidationException", f"{count} detected: " + "; ".join(errors))
 
 
+# AWS also accepts an offset as time zone, such as +02:00 or GMT+2 (AWS capture).
+_ZONE_OFFSET_RE = re.compile(r"(?:UTC|GMT|UT)?([+-])(\d{1,2})(?::?([0-5]\d))?", re.ASCII)
+
+
+@functools.lru_cache(maxsize=256)
+def _time_zone(name):
+    """The tzinfo for a ScheduleExpressionTimezone, or None for a name AWS refuses. Names are case-sensitive."""
+    offset = _ZONE_OFFSET_RE.fullmatch(name)
+    if offset:
+        sign, hours, minutes = offset.groups()
+        delta = timedelta(hours=int(hours), minutes=int(minutes or 0))
+        if delta > timedelta(hours=18):
+            return None
+        return timezone(-delta if sign == "-" else delta)
+    if name in zoneinfo.available_timezones():
+        return zoneinfo.ZoneInfo(name)
+    # Windows has no zone database and some Linux packages leave out old names such as US/Eastern.
+    # dateutil, which botocore depends on, has its own copy.
+    from dateutil.zoneinfo import get_zonefile_instance
+    return get_zonefile_instance().get(name)
+
+
+def _time_zone_error(name):
+    """AWS's error for a CreateSchedule or UpdateSchedule ScheduleExpressionTimezone, or None."""
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        return _error(400, "SerializationException", _not_a_string_message(name))
+    if not name:
+        return _error(400, "ValidationException",
+                      "1 validation error detected: Value '' at 'scheduleExpressionTimezone' failed to satisfy "
+                      "constraint: Member must have length greater than or equal to 1")
+    if _time_zone(name) is None:
+        return _error(400, "ValidationException", f"Invalid timezone {name}.")
+    return None
+
+
 def _ensure_default_group():
     """Ensure the 'default' group exists."""
     key = "default"
@@ -236,6 +275,9 @@ def _create_schedule(name, body):
     if not body.get("ScheduleExpression"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'scheduleExpression' failed to satisfy constraint.")
+    invalid = _time_zone_error(body.get("ScheduleExpressionTimezone"))
+    if invalid:
+        return invalid
     expression = body["ScheduleExpression"]
     if expression.startswith("at(") and not _AT_EXPRESSION_RE.fullmatch(expression):
         return _error(400, "ValidationException", f"Invalid Schedule Expression {expression}.")
@@ -266,7 +308,7 @@ def _create_schedule(name, body):
         "Name": name,
         "GroupName": group,
         "ScheduleExpression": body["ScheduleExpression"],
-        "ScheduleExpressionTimezone": body.get("ScheduleExpressionTimezone", "UTC"),
+        "ScheduleExpressionTimezone": body.get("ScheduleExpressionTimezone") or "UTC",
         "FlexibleTimeWindow": body["FlexibleTimeWindow"],
         "Target": target,
         "State": body.get("State", "ENABLED"),
@@ -282,10 +324,13 @@ def _create_schedule(name, body):
     return _json_resp(200, {"ScheduleArn": arn})
 
 
-def _forget_last_run_if_moved(key, old_expr, new_expr):
-    """A schedule updated to another expression starts over, as a new one does. A cron() schedule counts
-    from the update, so that a run due before the next tick is not missed."""
-    if new_expr == old_expr:
+def _forget_last_run_if_moved(key, old, new):
+    """A schedule updated to another expression starts over, as a new one does, and so does an at() or cron()
+    schedule moved to another time zone. A cron() schedule counts from the update, so that a run due before
+    the next tick is not missed."""
+    new_expr = new["ScheduleExpression"]
+    old_zone, new_zone = (s.get("ScheduleExpressionTimezone") or "UTC" for s in (old, new))
+    if new_expr == old["ScheduleExpression"] and (new_zone == old_zone or new_expr.startswith("rate(")):
         return
     state_key = (get_account_id(), get_region(), key)
     if new_expr.startswith("cron("):
@@ -305,6 +350,9 @@ def _update_schedule(name, body):
     if not body.get("ScheduleExpression"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'scheduleExpression' failed to satisfy constraint.")
+    invalid = _time_zone_error(body.get("ScheduleExpressionTimezone"))
+    if invalid:
+        return invalid
     if not body.get("FlexibleTimeWindow"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'flexibleTimeWindow' failed to satisfy constraint.")
@@ -316,13 +364,13 @@ def _update_schedule(name, body):
     existing = _schedules[key]
     arn = existing["Arn"]
 
-    _forget_last_run_if_moved(key, existing["ScheduleExpression"], body["ScheduleExpression"])
+    _forget_last_run_if_moved(key, existing, body)
     _schedules[key] = {
         "Arn": arn,
         "Name": name,
         "GroupName": group,
         "ScheduleExpression": body["ScheduleExpression"],
-        "ScheduleExpressionTimezone": body.get("ScheduleExpressionTimezone", "UTC"),
+        "ScheduleExpressionTimezone": body.get("ScheduleExpressionTimezone") or "UTC",
         "FlexibleTimeWindow": body["FlexibleTimeWindow"],
         "Target": target,
         "State": body.get("State", "ENABLED"),
@@ -615,9 +663,9 @@ def _to_epoch(value):
         return None
 
 
-def _at_time_epoch(expr: str):
-    """Parse an ``at(yyyy-mm-ddThh:mm:ss)`` one-time expression to a UTC epoch,
-    or None when the expression is not an ``at()`` form."""
+def _at_time_epoch(expr: str, zone):
+    """Parse an ``at(yyyy-mm-ddThh:mm:ss)`` one-time expression, a local time in
+    ``zone``, to a UTC epoch, or None when the expression is not an ``at()`` form."""
     m = re.match(r"^\s*at\((.+)\)\s*$", expr)
     if not m:
         return None
@@ -626,8 +674,27 @@ def _at_time_epoch(expr: str):
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=zone, fold=1)  # of a time that occurs twice, the second, as for cron()
     return dt.timestamp()
+
+
+def _next_cron_epoch(fields, after, zone):
+    """The first time after the epoch ``after`` that matches the cron fields in ``zone``, as an epoch, or None.
+    A local time that a clock change skips does not run, and one that occurs twice runs only the second time."""
+    from ministack.services import eventbridge as _eb
+
+    # _cron_next_fire steps through clock times, so give it the local time labelled as UTC.
+    # In an hour that will repeat, go back by the clock change: all of its times are still to come.
+    local = datetime.fromtimestamp(after, tz=zone)
+    repeated = local.replace(fold=0).utcoffset() - local.replace(fold=1).utcoffset()
+    local = local.replace(tzinfo=timezone.utc, fold=0) - max(repeated, timedelta(0))
+    limit = local + timedelta(days=4 * 366)  # some expressions name only skipped times
+    while (local := _eb._cron_next_fire(fields, local)) is not None and local <= limit:
+        due = local.replace(tzinfo=zone, fold=1).timestamp()
+        exists = datetime.fromtimestamp(due, tz=zone).replace(tzinfo=timezone.utc) == local
+        if exists and due > after:
+            return due
+    return None
 
 
 # Any other name, letter case or spacing stays in the Input as written (AWS capture).
@@ -660,7 +727,6 @@ def _tick_schedules():
     from ministack.services import eventbridge as _eb
 
     now = time.time()
-    now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
     previous_account = get_account_id()
     previous_region = get_region()
     try:
@@ -683,7 +749,9 @@ def _tick_schedules():
             one_shot = False
             last_run = now
 
-            at_epoch = _at_time_epoch(expr)
+            # A schedule saved by an older version can have a name that is refused now.
+            zone = _time_zone(sched.get("ScheduleExpressionTimezone") or "UTC") or timezone.utc
+            at_epoch = _at_time_epoch(expr, zone)
             if at_epoch is not None:
                 # One-time at(): fire once when the moment has passed.
                 if now < at_epoch or state_key in _schedule_last_fired:
@@ -713,11 +781,9 @@ def _tick_schedules():
                     if state_key not in _schedule_last_fired:
                         _schedule_last_fired[state_key] = now
                         continue
-                    last_dt = datetime.fromtimestamp(_schedule_last_fired[state_key], tz=timezone.utc)
-                    next_fire = _eb._cron_next_fire(fields, last_dt)
-                    if next_fire is None or now_dt < next_fire:
+                    due = _next_cron_epoch(fields, _schedule_last_fired[state_key], zone)
+                    if due is None or now < due:
                         continue
-                    due = next_fire.timestamp()
 
             _schedule_last_fired[state_key] = last_run
             target = sched.get("Target") or {}

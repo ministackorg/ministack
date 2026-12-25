@@ -1202,6 +1202,10 @@ def _put_metric_alarm(params, cbor_data, is_cbor, is_json=False):
         if alarm[key] is None:
             del alarm[key]
 
+    if alarm["MetricName"] and alarm.get("Metrics"):
+        return _error("ValidationError", "MetricName should not be set if list of Metrics is set.", 400,
+                      use_json=is_json, use_cbor=is_cbor)
+
     is_new = name not in _alarms
     tags = _alarm_request_tags(params, cbor_data, is_cbor, is_json)
     refused = _alarm_tags_refusal(tags, alarm["DatapointsToAlarm"], is_new, is_cbor, is_json)
