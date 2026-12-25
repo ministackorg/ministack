@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation — metric math alarms** — `AWS::CloudWatch::Alarm` now accepts `Metrics`, and an update can switch an alarm between `Metrics` and `MetricName`. A request with both is refused, in a stack and in `PutMetricAlarm`. Metric math expressions are stored but not evaluated.
+
 ### Fixed
 - **CloudFormation — S3 Object Lock** — `AWS::S3::Bucket` now applies Object Lock and default retention on creation and update. Setting `ObjectLockEnabled` enables versioning, while supplying only `ObjectLockConfiguration` requires versioning to be enabled. `GetBucketVersioning` on a bucket with Object Lock now returns `MfaDelete`, and `ObjectLockConfigurationNotFoundError` names the bucket in `BucketName`, as on AWS.
 - **CloudFormation — durable Lambda functions** — `AWS::Lambda::Function` now applies `DurableConfig` with a default retention period of 14 days. Lambda checks the invoked version’s configuration and rejects unqualified durable calls and synchronous calls with execution timeouts over 30 minutes.

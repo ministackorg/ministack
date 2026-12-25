@@ -11268,22 +11268,64 @@ def _r53_record_set_delete(physical_id, props):
 # ---------------------------------------------------------------------------
 
 
+def _cw_metric_data_queries(queries):
+    """MetricDataQuery list from a template's Metrics, typed as the API returns it
+    (template scalars arrive as strings or numbers)."""
+    if not queries:
+        return []
+    if not isinstance(queries, list):
+        raise ValueError("AWS::CloudWatch::Alarm Properties.Metrics must be a list")
+
+    def _as_bool(v):
+        return v.lower() in ("true", "1") if isinstance(v, str) else bool(v)
+
+    out = []
+    for q in queries:
+        if not isinstance(q, dict) or not q.get("Id"):
+            raise ValueError("Each AWS::CloudWatch::Alarm Metrics entry requires an Id")
+        item = {"Id": str(q["Id"])}
+        stat = q.get("MetricStat")
+        if stat:
+            metric = stat.get("Metric") or {}
+            m = {k: metric[k] for k in ("Namespace", "MetricName") if metric.get(k)}
+            if metric.get("Dimensions"):
+                m["Dimensions"] = [{"Name": d["Name"], "Value": d["Value"]} for d in metric["Dimensions"]]
+            item["MetricStat"] = {"Metric": m, "Period": int(stat["Period"]), "Stat": stat["Stat"]}
+            if stat.get("Unit"):
+                item["MetricStat"]["Unit"] = stat["Unit"]
+        for key in ("Expression", "Label", "AccountId"):
+            if q.get(key):
+                item[key] = q[key]
+        if q.get("ReturnData") is not None:
+            item["ReturnData"] = _as_bool(q["ReturnData"])
+        if q.get("Period") is not None:
+            item["Period"] = int(q["Period"])
+        out.append(item)
+    return out
+
+
+def _cw_alarm_handler_error(message):
+    """The status reason AWS's AWS::CloudWatch::Alarm handler gives for a request CloudWatch refuses."""
+    return ValueError(f'Resource handler returned message: "{_sdk_error(message, "CloudWatch", 400)}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
+
+
 def _cw_metric_alarm_record(name, props):
     """The PutMetricAlarm-shaped record for a template's alarm properties.
     An existing alarm of that name keeps its state: CloudFormation leaves
     the state untouched on update and only rewrites the configuration."""
-    if props.get("Metrics"):
-        raise ValueError(
-            "AWS::CloudWatch::Alarm Properties.Metrics (metric math) is not supported; "
-            "use MetricName and Namespace."
-        )
+    metrics = _cw_metric_data_queries(props.get("Metrics"))
     metric_name = props.get("MetricName")
     namespace = props.get("Namespace")
-    if not metric_name or not namespace:
+    if metrics and metric_name:
+        raise _cw_alarm_handler_error("MetricName should not be set if list of Metrics is set.")
+    if not metrics and (not metric_name or not namespace):
         raise ValueError("MetricName and Namespace are required for AWS::CloudWatch::Alarm")
     comparison = props.get("ComparisonOperator")
     if not comparison:
-        raise ValueError("ComparisonOperator is required for AWS::CloudWatch::Alarm")
+        raise _cw_alarm_handler_error(
+            "ComparisonOperator must be one of GreaterThanOrEqualToThreshold, GreaterThanThreshold, "
+            "LessThanThreshold, LessThanOrEqualToThreshold")
     if props.get("Threshold") is None:
         raise ValueError("Threshold is required for AWS::CloudWatch::Alarm")
 
@@ -11349,6 +11391,15 @@ def _cw_metric_alarm_record(name, props):
     # AWS describes DatapointsToAlarm only while the template sets it.
     if dta is not None:
         alarm["DatapointsToAlarm"] = int(dta)
+    if metrics:
+        # A metric math alarm has no single metric: DescribeAlarms omits the
+        # fields PutMetricAlarm leaves out when Metrics is used. Dimensions
+        # stays, an empty list, as it does for an alarm put through the API.
+        for key in ("MetricName", "Namespace", "Statistic", "Unit"):
+            alarm.pop(key, None)
+        if props.get("Period") is None:
+            del alarm["Period"]
+        alarm["Metrics"] = metrics
     return alarm
 
 
