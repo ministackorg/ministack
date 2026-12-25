@@ -1048,6 +1048,137 @@ def test_cfn_s3_bucket_cors_public_access_block_and_website(cfn, s3):
     _wait_stack(cfn, "cfn-s3-configs")
 
 
+def _cfn_object_lock_template(bucket=None, *, logical_id="Bucket", **props):
+    if bucket is not None:
+        props["BucketName"] = bucket
+    return json.dumps({"Resources": {logical_id: {"Type": "AWS::S3::Bucket", "Properties": props}}})
+
+
+def test_cfn_s3_bucket_object_lock_default_retention_applies_to_new_objects(cfn, s3):
+    """ObjectLockEnabled and ObjectLockConfiguration on AWS::S3::Bucket reach
+    GetObjectLockConfiguration, switch versioning on as Object Lock requires,
+    and the default retention covers a new object as it does when set through
+    PutObjectLockConfiguration."""
+    import datetime as _dt
+    bucket = f"cfn-s3-lock-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(
+        bucket, ObjectLockEnabled=True, ObjectLockConfiguration={
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 365}}}))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == {
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 365}}}
+        assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        retention = s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)["Retention"]
+        assert retention["Mode"] == "GOVERNANCE"
+        until = retention["RetainUntilDate"]
+        expected = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(days=365)
+        assert abs((until - expected).total_seconds()) < 3600
+        with pytest.raises(ClientError) as exc:
+            s3.delete_object(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "AccessDenied"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_object_lock_enabled_without_a_rule_sets_no_default(cfn, s3):
+    """A bucket with Object Lock on and no Rule reads back enabled with no
+    default retention, and takes an explicit retention on an object."""
+    bucket = f"cfn-s3-lock-norule-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(
+        bucket, ObjectLockEnabled=True))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == {
+            "ObjectLockEnabled": "Enabled"}
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "NoSuchObjectLockConfiguration"
+        s3.put_object(Bucket=bucket, Key="held", Body=b"x", ObjectLockMode="GOVERNANCE",
+                      ObjectLockRetainUntilDate="2099-01-01T00:00:00Z")
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_without_object_lock_has_no_object_lock_configuration(cfn, s3):
+    bucket = f"cfn-s3-nolock-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(bucket))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_lock_configuration(Bucket=bucket)
+        assert exc.value.response["Error"]["Code"] == "ObjectLockConfigurationNotFoundError"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
+def test_cfn_s3_bucket_object_lock_configuration_without_versioning_rolls_back(cfn):
+    # Captured on AWS us-east-1, 2026-12-14.
+    stack = f"cfn-s3-lock-config-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack, TemplateBody=_cfn_object_lock_template(
+        logical_id="BucketC", ObjectLockConfiguration={
+            "ObjectLockEnabled": "Enabled",
+            "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}}))
+    try:
+        assert _wait_stack(cfn, stack)["StackStatus"] == "ROLLBACK_COMPLETE"
+        events = cfn.describe_stack_events(StackName=stack)["StackEvents"]
+        failed = next(e for e in events if e["ResourceStatus"] == "CREATE_FAILED")
+        assert failed["LogicalResourceId"] == "BucketC"
+        reason = failed["ResourceStatusReason"]
+        assert re.fullmatch(
+            "Resource handler returned message: \"Versioning must be 'Enabled' on the bucket to apply a "
+            r"Object Lock configuration \(Service: S3, Status Code: 409, Request ID: [^,\s]+, "
+            r'Extended Request ID: [^)\s]+\) \(SDK Attempt Count: 1\)" '
+            rf"\(RequestToken: {_UUID_RE}, HandlerErrorCode: GeneralServiceException\)", reason), reason
+    finally:
+        _delete_cfn_test_stack(cfn, stack)
+
+
+def test_cfn_s3_bucket_object_lock_update_changes_the_default_retention(cfn, s3):
+    """An update turns Object Lock on for a bucket that had none, changes the
+    default retention (it covers objects written afterwards), and dropping the
+    Rule clears the default while Object Lock stays on, which AWS never lets
+    a bucket turn off."""
+    bucket = f"cfn-s3-lock-upd-{_uuid_mod.uuid4().hex[:8]}"
+
+    def lock(**rule):
+        props = {"ObjectLockEnabled": True, "ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}
+        if rule:
+            props["ObjectLockConfiguration"]["Rule"] = {"DefaultRetention": rule}
+        return _cfn_object_lock_template(bucket, **props)
+
+    cfn.create_stack(StackName=bucket, TemplateBody=_cfn_object_lock_template(bucket))
+    try:
+        stack = _wait_stack(cfn, bucket)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        for template, expected in (
+            (lock(Mode="GOVERNANCE", Days=1), {"ObjectLockEnabled": "Enabled", "Rule": {
+                "DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}}),
+            (lock(Mode="COMPLIANCE", Years=2), {"ObjectLockEnabled": "Enabled", "Rule": {
+                "DefaultRetention": {"Mode": "COMPLIANCE", "Years": 2}}}),
+            (lock(), {"ObjectLockEnabled": "Enabled"}),
+        ):
+            cfn.update_stack(StackName=bucket, TemplateBody=template)
+            stack = _wait_stack(cfn, bucket)
+            assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+            assert s3.get_object_lock_configuration(Bucket=bucket)["ObjectLockConfiguration"] == expected
+            assert s3.get_bucket_versioning(Bucket=bucket)["Status"] == "Enabled"
+        version = s3.put_object(Bucket=bucket, Key="k", Body=b"x")["VersionId"]
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_retention(Bucket=bucket, Key="k", VersionId=version)
+        assert exc.value.response["Error"]["Code"] == "NoSuchObjectLockConfiguration"
+    finally:
+        _delete_cfn_test_stack(cfn, bucket)
+
+
 
 @pytest.mark.auth_contract
 def test_cfn_s3_bucket_without_public_access_block_contract(auth_enabled, cfn, s3):
@@ -7989,6 +8120,220 @@ def test_cfn_cloudwatch_alarm_lifecycle(cfn, cw):
     _wait_stack(cfn, stack_name)
     resp2 = cw.describe_alarms(AlarmNames=[alarm_name])
     assert resp2["MetricAlarms"] == []
+
+
+def test_cfn_cloudwatch_alarm_metric_math(cfn, cw):
+    """A metric math alarm (Metrics, no MetricName/Namespace) is created from a
+    template and described back with its MetricDataQuery list."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cwmath-{uid}"
+    alarm_name = f"cfn-cw-math-{uid}"
+    ns = f"CfnCwMath/{uid}"
+    template = {
+        "Resources": {
+            "MathAlarm": {
+                "Type": "AWS::CloudWatch::Alarm",
+                "Properties": {
+                    "AlarmName": alarm_name,
+                    "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+                    "EvaluationPeriods": 1,
+                    "Threshold": 5,
+                    "TreatMissingData": "notBreaching",
+                    "Metrics": [
+                        {
+                            "Id": "errors",
+                            "Label": "Errors",
+                            "ReturnData": False,
+                            "MetricStat": {
+                                "Metric": {
+                                    "Namespace": ns,
+                                    "MetricName": "Errors",
+                                    "Dimensions": [{"Name": "Svc", "Value": "api"}],
+                                },
+                                "Period": 300,
+                                "Stat": "Sum",
+                                "Unit": "Count",
+                            },
+                        },
+                        {
+                            "Id": "total",
+                            "ReturnData": False,
+                            "MetricStat": {
+                                "Metric": {"Namespace": ns, "MetricName": "Requests"},
+                                "Period": 300,
+                                "Stat": "Sum",
+                            },
+                        },
+                        {"Id": "rate", "Expression": "errors / total * 100", "Label": "Error rate", "ReturnData": True},
+                    ],
+                },
+            },
+        },
+        "Outputs": {"Arn": {"Value": {"Fn::GetAtt": ["MathAlarm", "Arn"]}}},
+    }
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "Arn").endswith(f":alarm:{alarm_name}")
+
+        alarm = cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"][0]
+        assert "MetricName" not in alarm and "Namespace" not in alarm
+        assert "Period" not in alarm and "Statistic" not in alarm
+        assert float(alarm["Threshold"]) == 5.0
+        assert alarm["TreatMissingData"] == "notBreaching"
+        # No datapoints exist for the underlying metrics, so no state is computed.
+        assert alarm["StateValue"] == "INSUFFICIENT_DATA"
+        errors, total, rate = alarm["Metrics"]
+        assert errors == {
+            "Id": "errors",
+            "Label": "Errors",
+            "ReturnData": False,
+            "MetricStat": {
+                "Metric": {"Namespace": ns, "MetricName": "Errors", "Dimensions": [{"Name": "Svc", "Value": "api"}]},
+                "Period": 300,
+                "Stat": "Sum",
+                "Unit": "Count",
+            },
+        }
+        assert total["MetricStat"]["Metric"] == {"Namespace": ns, "MetricName": "Requests"}
+        assert rate == {"Id": "rate", "Expression": "errors / total * 100", "Label": "Error rate", "ReturnData": True}
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    assert cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"] == []
+
+
+def test_cfn_cloudwatch_alarm_metric_math_describes_as_put_metric_alarm_does(cfn, cw):
+    """A stack's metric math alarm and one created with PutMetricAlarm carry the same fields."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cwmath-same-{uid}"
+    stack_alarm, api_alarm = f"cfn-cw-math-{uid}", f"api-cw-math-{uid}"
+    queries = [
+        {"Id": "errors", "MetricStat": {"Metric": {"Namespace": f"CfnCwMath/{uid}", "MetricName": "Errors"},
+                                        "Period": 300, "Stat": "Sum"}, "ReturnData": False},
+        {"Id": "rate", "Expression": "errors * 100", "ReturnData": True},
+    ]
+    common = {"ComparisonOperator": "GreaterThanOrEqualToThreshold", "EvaluationPeriods": 1, "Threshold": 5}
+    cw.put_metric_alarm(AlarmName=api_alarm, Metrics=queries, **common)
+    template = {"Resources": {"MathAlarm": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+        "AlarmName": stack_alarm, "Metrics": queries, **common}}}}
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        from_stack = cw.describe_alarms(AlarmNames=[stack_alarm])["MetricAlarms"][0]
+        from_api = cw.describe_alarms(AlarmNames=[api_alarm])["MetricAlarms"][0]
+        assert from_api["Dimensions"] == []
+        # AlarmDescription is "" for every stack alarm, metric math or not; not in scope here.
+        assert sorted(set(from_stack) - {"AlarmDescription"}) == sorted(from_api)
+        assert from_stack["Dimensions"] == from_api["Dimensions"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        cw.delete_alarms(AlarmNames=[api_alarm])
+
+
+def _cw_math_alarm_failure(cfn, stack_name, props):
+    """The CREATE_FAILED reason of a stack whose only resource is a metric math alarm."""
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({"Resources": {"A": {
+        "Type": "AWS::CloudWatch::Alarm", "Properties": props}}}))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "") for e in cfn.describe_stack_events(
+            StackName=stack_name)["StackEvents"]
+            if e["LogicalResourceId"] == "A" and e["ResourceStatus"] == "CREATE_FAILED"]
+        assert len(reasons) == 1
+        return reasons[0]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def _cw_handler_reason(message):
+    return (r'Resource handler returned message: "' + re.escape(message) + r" \(Service: CloudWatch, Status Code: 400, "
+            r'Request ID: [0-9a-f-]{36}\) \(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, '
+            r"HandlerErrorCode: GeneralServiceException\)")
+
+
+def test_cfn_cloudwatch_alarm_metric_math_requires_comparison_operator(cfn):
+    """Recorded against AWS: the CloudWatch handler refuses an alarm without ComparisonOperator."""
+    reason = _cw_math_alarm_failure(cfn, f"cfn-cwmath-bad-{_uuid_mod.uuid4().hex[:8]}", {
+        "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "e1", "Expression": "1", "ReturnData": True}]})
+    assert re.fullmatch(_cw_handler_reason(
+        "ComparisonOperator must be one of GreaterThanOrEqualToThreshold, GreaterThanThreshold, "
+        "LessThanThreshold, LessThanOrEqualToThreshold"), reason)
+
+
+def test_cfn_cloudwatch_alarm_metrics_with_metric_name_fails(cfn, cw):
+    """Recorded against AWS: Metrics and MetricName together are refused, and no alarm is left."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    name = f"cfn-cw-both-{uid}"
+    reason = _cw_math_alarm_failure(cfn, f"cfn-cwmath-both-{uid}", {
+        "AlarmName": name, "MetricName": "Errors", "ComparisonOperator": "GreaterThanThreshold",
+        "EvaluationPeriods": 1, "Threshold": 1,
+        "Metrics": [{"Id": "e1", "Expression": "1", "ReturnData": True}]})
+    assert re.fullmatch(_cw_handler_reason("MetricName should not be set if list of Metrics is set."), reason)
+    assert cw.describe_alarms(AlarmNames=[name])["MetricAlarms"] == []
+
+
+def test_cloudwatch_put_metric_alarm_metrics_with_metric_name_is_a_validation_error(cw):
+    """Recorded against AWS: PutMetricAlarm words the same refusal as a ValidationError."""
+    name = f"api-cw-both-{_uuid_mod.uuid4().hex[:8]}"
+    with pytest.raises(ClientError) as exc:
+        cw.put_metric_alarm(
+            AlarmName=name, MetricName="Errors", ComparisonOperator="GreaterThanThreshold",
+            EvaluationPeriods=1, Threshold=1,
+            Metrics=[{"Id": "e1", "Expression": "1", "ReturnData": True}])
+    assert exc.value.response["Error"]["Code"] == "ValidationError"
+    assert exc.value.response["Error"]["Message"] == "MetricName should not be set if list of Metrics is set."
+    assert cw.describe_alarms(AlarmNames=[name])["MetricAlarms"] == []
+
+
+def test_cfn_cloudwatch_alarm_switches_between_metric_math_and_single_metric_in_place(cfn, cw):
+    """Recorded against AWS: Metrics <-> MetricName is UPDATE_COMPLETE on the same alarm, state kept."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, alarm_name = f"cfn-cwmath-swap-{uid}", f"cfn-cw-swap-{uid}"
+    namespace = f"Test/Swap{uid}"  # no other test publishes here, so the alarm state is not moved by their data
+    math = {"Metrics": [
+        {"Id": "e", "MetricStat": {"Metric": {"Namespace": namespace, "MetricName": "Errors"},
+                                   "Period": 300, "Stat": "Sum"}, "ReturnData": False},
+        {"Id": "rate", "Expression": "e * 100", "ReturnData": True}]}
+    single = {"MetricName": "Errors", "Namespace": namespace, "Statistic": "Sum", "Period": 60}
+
+    def template(shape):
+        return json.dumps({"Resources": {"A": {"Type": "AWS::CloudWatch::Alarm", "Properties": {
+            "AlarmName": alarm_name, "ComparisonOperator": "GreaterThanThreshold",
+            "EvaluationPeriods": 2, "Threshold": 5, **shape}}}})
+
+    def described():
+        return cw.describe_alarms(AlarmNames=[alarm_name])["MetricAlarms"][0]
+
+    def resource_status():
+        return [e["ResourceStatus"] for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                if e["LogicalResourceId"] == "A"]
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template(math))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        created = described()
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(single))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        assert "DELETE_COMPLETE" not in resource_status()
+        now = described()
+        assert "Metrics" not in now
+        assert (now["MetricName"], now["Namespace"], now["Statistic"], now["Period"], now["Dimensions"]) == (
+            "Errors", namespace, "Sum", 60, [])
+        assert (now["StateValue"], now["StateReason"]) == (created["StateValue"], created["StateReason"])
+        assert now["AlarmArn"] == created["AlarmArn"]
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(math))
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "UPDATE_COMPLETE"
+        assert "DELETE_COMPLETE" not in resource_status()
+        back = described()
+        assert len(back["Metrics"]) == 2 and back["Dimensions"] == []
+        assert not {"MetricName", "Namespace", "Statistic", "Period", "Unit"} & set(back)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_cloudwatch_dashboard_lifecycle(cfn, cw):
@@ -27350,6 +27695,136 @@ def test_cfn_lambda_function_tenancy_change_under_custom_name_is_refused(cfn, la
         _delete_cfn_test_stack(cfn, name)
 
 
+def _cfn_durable_function_template(name, durable):
+    props = {
+        "FunctionName": name, "Runtime": "python3.12", "Handler": "index.handler",
+        "Role": "arn:aws:iam::000000000000:role/lambda-role",
+        "Code": {"ZipFile": "def handler(e, c):\n    return {}\n"},
+    }
+    if durable:
+        props["DurableConfig"] = durable
+    return json.dumps({"Resources": {"Fn": {"Type": "AWS::Lambda::Function",
+                                            "Properties": props}}})
+
+
+def test_cfn_lambda_function_durable_config_is_stored_and_read_back(cfn, lam):
+    """DurableConfig on AWS::Lambda::Function reaches the function as it does
+    through CreateFunction: GetFunction and GetFunctionConfiguration return it,
+    and an invoke starts a durable execution. A function without one stays
+    non-durable and returns no DurableConfig."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    name = f"cfn-fn-durable-{uid}"
+    plain = f"cfn-fn-plain-{uid}"
+    durable = {"ExecutionTimeout": 3600, "RetentionPeriodInDays": 7}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    cfn.create_stack(StackName=plain, TemplateBody=_cfn_durable_function_template(plain, None))
+    try:
+        for stack_name in (name, plain):
+            stack = _wait_stack(cfn, stack_name)
+            assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+
+        assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+        assert lam.get_function(FunctionName=name)["Configuration"]["DurableConfig"] == durable
+        endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+        for fn, durable_run in ((name + ":$LATEST", True), (plain, False)):
+            req = urllib.request.Request(
+                f"{endpoint}/2015-03-31/functions/{fn}/invocations", method="POST",
+                data=b"{}", headers={"Content-Type": "application/json",
+                                   "X-Amz-Invocation-Type": "Event" if durable_run else "RequestResponse"})
+            with urllib.request.urlopen(req) as resp:
+                arn = resp.headers.get("X-Amz-Durable-Execution-Arn")
+            assert bool(arn) is durable_run, (fn, arn)
+        assert "DurableConfig" not in lam.get_function_configuration(FunctionName=plain)
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+        _delete_cfn_test_stack(cfn, plain)
+
+
+def test_cfn_lambda_function_durable_config_update_applies_the_new_value(cfn, lam):
+    """Updating the durable settings is reflected in GetFunctionConfiguration."""
+    name = f"cfn-fn-durable-upd-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 60}))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == {
+            "ExecutionTimeout": 60, "RetentionPeriodInDays": 14}
+
+        for durable in ({"ExecutionTimeout": 120, "RetentionPeriodInDays": 3},
+                        {"ExecutionTimeout": 300, "RetentionPeriodInDays": 14}):
+            cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+                name, durable))
+            stack = _wait_stack(cfn, name)
+            assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+            config = lam.get_function_configuration(FunctionName=name)
+            assert config.get("DurableConfig") == durable
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+@pytest.fixture
+def cfn_durable_stack(cfn):
+    name = f"cfn-fn-durable-{_uuid_mod.uuid4().hex[:8]}"
+    durable = {"ExecutionTimeout": 3600, "RetentionPeriodInDays": 7}
+    cfn.create_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "CREATE_COMPLETE"
+        yield name
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+@pytest.mark.parametrize("qualifier", [None, "$LATEST", "1"], ids=["unqualified", "latest", "version"])
+def test_cfn_lambda_durable_invoke_rejects_unqualified_or_long_sync_calls(lam, cfn_durable_stack, qualifier):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    if qualifier == "1":
+        assert lam.publish_version(FunctionName=name)["Version"] == "1"
+    kwargs = {"Qualifier": qualifier} if qualifier else {}
+    with pytest.raises(ClientError) as exc:
+        lam.invoke(FunctionName=name, Payload=b"{}", **kwargs)
+    response = exc.value.response
+    metadata = response["ResponseMetadata"]
+    assert metadata["HTTPStatusCode"] == 400
+    assert metadata["HTTPHeaders"]["x-amzn-errortype"] == "InvalidParameterValueException"
+    assert response["Error"]["Code"] == "InvalidParameterValueException"
+    if qualifier is None:
+        assert response["Error"]["Message"] == "You cannot invoke a durable function using an unqualified ARN."
+    else:
+        assert response["Error"]["Message"] == (
+            "You cannot synchronously invoke a durable function with an executionTimeout greater than 30 minutes."
+        )
+
+
+def test_cfn_lambda_durable_update_defaults_retention_to_14_days(cfn, lam, cfn_durable_stack):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(
+        name, {"ExecutionTimeout": 300}))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+    config = lam.get_function_configuration(FunctionName=name)
+    assert config["DurableConfig"] == {"ExecutionTimeout": 300, "RetentionPeriodInDays": 14}
+
+
+def test_cfn_lambda_durable_config_removal_rolls_back_for_named_function(cfn, lam, cfn_durable_stack):
+    # Captured on AWS us-east-1, 2026-12-14.
+    name = cfn_durable_stack
+    durable = {"ExecutionTimeout": 120, "RetentionPeriodInDays": 3}
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, durable))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_COMPLETE"
+
+    cfn.update_stack(StackName=name, TemplateBody=_cfn_durable_function_template(name, None))
+    assert _wait_stack(cfn, name)["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+    failure = next(event for event in cfn.describe_stack_events(StackName=name)["StackEvents"]
+                   if event["LogicalResourceId"] == "Fn" and event["ResourceStatus"] == "UPDATE_FAILED")
+    assert failure["ResourceStatusReason"] == (
+        "CloudFormation cannot update a stack when a custom-named resource requires replacing. "
+        f"Rename {name} and update the stack again."
+    )
+    assert lam.get_function_configuration(FunctionName=name)["DurableConfig"] == durable
+
+
 def test_cfn_state_machine_rename_replaces_the_machine(cfn, sfn):
     """StateMachineName requires replacement: the renamed machine is created
     before the old one is removed, Ref follows the new ARN, and a logging
@@ -34833,6 +35308,45 @@ def _cfn_vpc_children(ec2, vpc_id):
         [a["NetworkAclId"] for a in ec2.describe_network_acls()["NetworkAcls"]
          if a.get("VpcId") == vpc_id],
     )
+
+
+def test_cfn_ec2_vpc_getatt_matches_describe_vpcs(cfn, ec2):
+    """Every Fn::GetAtt the AWS::EC2::VPC reference lists returns what DescribeVpcs does."""
+    stack_name = f"cfn-vpc-getatt-{_uuid_mod.uuid4().hex[:8]}"
+    template = json.dumps({
+        "Resources": {"Vpc": {"Type": "AWS::EC2::VPC",
+                              "Properties": {"CidrBlock": "10.49.0.0/16"}}},
+        "Outputs": {
+            "VpcId": {"Value": {"Fn::GetAtt": ["Vpc", "VpcId"]}},
+            "CidrBlock": {"Value": {"Fn::GetAtt": ["Vpc", "CidrBlock"]}},
+            "CidrBlockAssociations": {"Value": {"Fn::Join": [",", {"Fn::GetAtt": ["Vpc", "CidrBlockAssociations"]}]}},
+            "FirstAssociation": {"Value": {"Fn::Select": [0, {"Fn::GetAtt": ["Vpc", "CidrBlockAssociations"]}]}},
+            "Ipv6CidrBlocks": {"Value": {"Fn::Join": [",", {"Fn::GetAtt": ["Vpc", "Ipv6CidrBlocks"]}]}},
+            "DefaultNetworkAcl": {"Value": {"Fn::GetAtt": ["Vpc", "DefaultNetworkAcl"]}},
+            "DefaultSecurityGroup": {"Value": {"Fn::GetAtt": ["Vpc", "DefaultSecurityGroup"]}},
+        },
+    })
+    try:
+        cfn.create_stack(StackName=stack_name, TemplateBody=template)
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE"
+        out = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+
+        vpc = ec2.describe_vpcs(VpcIds=[out["VpcId"]])["Vpcs"][0]
+        assert out["CidrBlock"] == vpc["CidrBlock"] == "10.49.0.0/16"
+        assocs = [a["AssociationId"] for a in vpc["CidrBlockAssociationSet"]]
+        assert out["CidrBlockAssociations"] == ",".join(assocs)
+        assert out["FirstAssociation"] == assocs[0]
+        assert out["Ipv6CidrBlocks"] == ",".join(
+            a["Ipv6CidrBlock"] for a in vpc.get("Ipv6CidrBlockAssociationSet", []))
+        acl = next(a for a in ec2.describe_network_acls()["NetworkAcls"]
+                   if a["VpcId"] == vpc["VpcId"] and a["IsDefault"])
+        assert out["DefaultNetworkAcl"] == acl["NetworkAclId"]
+        sg = next(g for g in ec2.describe_security_groups()["SecurityGroups"]
+                  if g["VpcId"] == vpc["VpcId"] and g["GroupName"] == "default")
+        assert out["DefaultSecurityGroup"] == sg["GroupId"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
 
 
 def test_cfn_ec2_vpc_stack_delete_removes_its_default_children(cfn, ec2):

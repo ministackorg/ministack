@@ -11584,6 +11584,35 @@ def test_s3_governance_bypass_needs_an_object_lock_bucket(s3):
         s3.delete_bucket(Bucket=bkt)
 
 
+def test_s3_missing_object_lock_configuration_error_names_bucket(s3):
+    # Captured on AWS us-east-1, 2026-12-14.
+    bucket = _bucket(s3)
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_lock_configuration(Bucket=bucket)
+        response = exc.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 404
+        assert response["ResponseMetadata"]["HTTPHeaders"]["content-type"] == "application/xml"
+        assert response["Error"] == {
+            "Code": "ObjectLockConfigurationNotFoundError",
+            "Message": "Object Lock configuration does not exist for this bucket",
+            "BucketName": bucket,
+        }
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_object_lock_enables_versioning_with_mfa_delete_disabled(s3):
+    # Captured on AWS us-east-1, 2026-12-14.
+    bucket = _bucket(s3, ObjectLockEnabledForBucket=True)
+    try:
+        result = s3.get_bucket_versioning(Bucket=bucket)
+        assert result.pop("ResponseMetadata")["HTTPStatusCode"] == 200
+        assert result == {"Status": "Enabled", "MFADelete": "Disabled"}
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
 def test_s3_object_lock_bucket_refuses_suspended_versioning(s3):
     """Recorded on AWS (eu-north-1, 2026-11-22)."""
     bkt = f"intg-s3-lock-susp-{_uuid_mod.uuid4().hex[:8]}"

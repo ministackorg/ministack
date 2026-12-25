@@ -1486,6 +1486,54 @@ def _s3_default_public_access_block(name):
         _s3._delete_public_access_block(name)
 
 
+def _s3_object_lock_xml(props):
+    """The PutObjectLockConfiguration body for a bucket's ``ObjectLockEnabled`` and ``ObjectLockConfiguration``.
+
+    None when the template leaves Object Lock off. ``DefaultEventHold`` is not stored: no Object Lock path models it.
+    """
+    from xml.etree.ElementTree import Element, SubElement, tostring
+
+    config = props.get("ObjectLockConfiguration") or {}
+    if not (_cfn_bool(props.get("ObjectLockEnabled", False)) or config.get("ObjectLockEnabled") == "Enabled"):
+        return None
+    root = Element("ObjectLockConfiguration", xmlns=_s3.S3_NS)
+    SubElement(root, "ObjectLockEnabled").text = "Enabled"
+    retention = (config.get("Rule") or {}).get("DefaultRetention")
+    if retention:
+        retention_el = SubElement(SubElement(root, "Rule"), "DefaultRetention")
+        for field in ("Mode", "Days", "Years"):
+            if retention.get(field) is not None:
+                SubElement(retention_el, field).text = str(retention[field])
+    return tostring(root, encoding="utf-8")
+
+
+def _s3_apply_object_lock(name, props):
+    """Turn Object Lock on and store its default retention through the S3 API.
+
+    Object Lock needs versioning, which S3 turns on with it. A bucket cannot turn Object Lock off, so a template
+    that drops it leaves the bucket as it is; dropping only the Rule clears the default retention.
+    """
+    body = _s3_object_lock_xml(props)
+    if body is None:
+        return
+    if _cfn_bool(props.get("ObjectLockEnabled", False)):
+        _s3._bucket_versioning[name] = "Enabled"
+    _s3_check_object_lock_versioning(_s3._bucket_versioning.get(name))
+    status, _headers, response = _s3._put_object_lock_configuration(name, body)
+    if status >= 400:
+        raise ValueError(f"AWS::S3::Bucket ObjectLockConfiguration rejected: {response!r}")
+
+
+def _s3_check_object_lock_versioning(status):
+    if status != "Enabled":
+        message = (
+            f"{_s3._OBJECT_LOCK_VERSIONING_REQUIRED} (Service: S3, Status Code: 409, "
+            f"Request ID: {new_uuid()}, Extended Request ID: {new_uuid()}) (SDK Attempt Count: 1)"
+        )
+        raise ValueError(f'Resource handler returned message: "{message}" '
+                         f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
+
+
 _S3_BUCKET_CONFIGURATIONS = (
     ("CorsConfiguration", _s3_cors_xml, _s3._put_bucket_cors, _s3._delete_bucket_cors),
     ("PublicAccessBlockConfiguration", _s3_public_access_block_xml,
@@ -1688,18 +1736,22 @@ def _s3_create(logical_id, props, stack_name):
     if _s3._bucket_owner_account(name) is not None:
         # Reached with DisableValidation: the resource handler refuses the existing name.
         raise ValueError(f"{name} already exists")
+    versioning = props.get("VersioningConfiguration", {})
+    if (not _cfn_bool(props.get("ObjectLockEnabled", False))
+            and (props.get("ObjectLockConfiguration") or {}).get("ObjectLockEnabled") == "Enabled"):
+        _s3_check_object_lock_versioning(versioning.get("Status"))
     _s3._buckets.setdefault(name, {
         "created": now_iso(),
         "objects": {},
         "region": get_region(),
         **_s3._new_bucket_public_access_block(),
     })
-    versioning = props.get("VersioningConfiguration", {})
     if versioning.get("Status") == "Enabled":
         _s3._bucket_versioning[name] = "Enabled"
     if "NotificationConfiguration" in props:
         _s3_apply_notification(name, props["NotificationConfiguration"])
     _s3_apply_configurations(name, props)
+    _s3_apply_object_lock(name, props)
     tags = _tag_map(props.get("Tags"))
     if tags:
         _s3._bucket_tags[name] = tags
@@ -1728,6 +1780,7 @@ def _s3_update(physical_id, old_props, new_props, stack_name):
             # Property removed on update — clear the configuration, as AWS does.
             _s3._bucket_notifications.pop(name, None)
         _s3_apply_configurations(name, new_props, old_props)
+        _s3_apply_object_lock(name, new_props)
         tags = dict(_s3._bucket_tags.get(name) or {})
         _reconcile_tag_map(tags, old_props, new_props)
         if tags:
@@ -2481,6 +2534,10 @@ def _lambda_create(logical_id, props, stack_name):
             func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
     if props.get("CapacityProviderConfig"):
         func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
+    # As CreateFunction: stored when the template names it, so GetFunction
+    # returns it and an invoke starts a durable execution.
+    if "DurableConfig" in props:
+        func["config"]["DurableConfig"] = {"RetentionPeriodInDays": 14, **props["DurableConfig"]}
     replaced = name in _lambda_svc._functions
     _lambda_svc._functions[name] = func
     # On a stack UPDATE this re-provisions over an existing function; recycle the
@@ -2514,6 +2571,12 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     )
     if replaced is not None:
         return replaced
+
+    if new_props.get("FunctionName") and old_props.get("DurableConfig") and "DurableConfig" not in new_props:
+        raise ValueError(
+            "CloudFormation cannot update a stack when a custom-named resource "
+            f"requires replacing. Rename {name} and update the stack again."
+        )
 
     code = new_props.get("Code", {})
     image_uri = code.get("ImageUri")
@@ -4171,6 +4234,16 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
+def _scheduler_time_zone(props):
+    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+    import ministack.services.scheduler as _sched
+    zone = props.get("ScheduleExpressionTimezone")
+    invalid = _sched._time_zone_error(zone)
+    if invalid:
+        raise ValueError(json.loads(invalid[2])["Message"])
+    return zone
+
+
 def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
@@ -4178,6 +4251,7 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
+        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -8536,6 +8610,20 @@ def _ec2_vpc_dns_attributes(vpc, props, reset_absent=False):
             vpc.pop(prop, None)
 
 
+def _ec2_vpc_attributes(vpc):
+    """The Fn::GetAtt values aws-resource-ec2-vpc lists, read from the same record DescribeVpcs renders."""
+    return {
+        "VpcId": vpc["VpcId"],
+        "CidrBlock": vpc["CidrBlock"],
+        "CidrBlockAssociations": [a["AssociationId"] for a in _ec2._vpc_cidr_associations(vpc)
+                                  if a["State"] != "disassociated"],
+        # DescribeVpcs renders no IPv6 association set: no IPv6 CIDR block is modelled.
+        "Ipv6CidrBlocks": [],
+        "DefaultSecurityGroup": vpc.get("DefaultSecurityGroupId", ""),
+        "DefaultNetworkAcl": vpc.get("DefaultNetworkAclId", ""),
+    }
+
+
 def _ec2_vpc_create(logical_id, props, stack_name):
     import random
     import string
@@ -8576,7 +8664,7 @@ def _ec2_vpc_create(logical_id, props, stack_name):
     }
     _ec2_vpc_dns_attributes(_ec2._vpcs[vpc_id], props)
     _ec2_apply_tags(vpc_id, props)
-    return vpc_id, {"VpcId": vpc_id, "DefaultSecurityGroup": sg_id, "DefaultNetworkAcl": acl_id}
+    return vpc_id, _ec2_vpc_attributes(_ec2._vpcs[vpc_id])
 
 
 # Replacement beside CidrBlock (aws-resource-ec2-vpc); not on the record.
@@ -8605,11 +8693,7 @@ def _ec2_vpc_update(physical_id, old_props, new_props, stack_name, logical_id=No
     vpc["InstanceTenancy"] = tenancy
     _ec2_vpc_dns_attributes(vpc, new_props, reset_absent=True)
     _ec2_apply_tags(physical_id, new_props, old_props)
-    return physical_id, {
-        "VpcId": physical_id,
-        "DefaultSecurityGroup": vpc.get("DefaultSecurityGroupId", ""),
-        "DefaultNetworkAcl": vpc.get("DefaultNetworkAclId", ""),
-    }
+    return physical_id, _ec2_vpc_attributes(vpc)
 
 
 def _ec2_vpc_delete(physical_id, props):
@@ -11194,22 +11278,64 @@ def _r53_record_set_delete(physical_id, props):
 # ---------------------------------------------------------------------------
 
 
+def _cw_metric_data_queries(queries):
+    """MetricDataQuery list from a template's Metrics, typed as the API returns it
+    (template scalars arrive as strings or numbers)."""
+    if not queries:
+        return []
+    if not isinstance(queries, list):
+        raise ValueError("AWS::CloudWatch::Alarm Properties.Metrics must be a list")
+
+    def _as_bool(v):
+        return v.lower() in ("true", "1") if isinstance(v, str) else bool(v)
+
+    out = []
+    for q in queries:
+        if not isinstance(q, dict) or not q.get("Id"):
+            raise ValueError("Each AWS::CloudWatch::Alarm Metrics entry requires an Id")
+        item = {"Id": str(q["Id"])}
+        stat = q.get("MetricStat")
+        if stat:
+            metric = stat.get("Metric") or {}
+            m = {k: metric[k] for k in ("Namespace", "MetricName") if metric.get(k)}
+            if metric.get("Dimensions"):
+                m["Dimensions"] = [{"Name": d["Name"], "Value": d["Value"]} for d in metric["Dimensions"]]
+            item["MetricStat"] = {"Metric": m, "Period": int(stat["Period"]), "Stat": stat["Stat"]}
+            if stat.get("Unit"):
+                item["MetricStat"]["Unit"] = stat["Unit"]
+        for key in ("Expression", "Label", "AccountId"):
+            if q.get(key):
+                item[key] = q[key]
+        if q.get("ReturnData") is not None:
+            item["ReturnData"] = _as_bool(q["ReturnData"])
+        if q.get("Period") is not None:
+            item["Period"] = int(q["Period"])
+        out.append(item)
+    return out
+
+
+def _cw_alarm_handler_error(message):
+    """The status reason AWS's AWS::CloudWatch::Alarm handler gives for a request CloudWatch refuses."""
+    return ValueError(f'Resource handler returned message: "{_sdk_error(message, "CloudWatch", 400)}" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: GeneralServiceException)")
+
+
 def _cw_metric_alarm_record(name, props):
     """The PutMetricAlarm-shaped record for a template's alarm properties.
     An existing alarm of that name keeps its state: CloudFormation leaves
     the state untouched on update and only rewrites the configuration."""
-    if props.get("Metrics"):
-        raise ValueError(
-            "AWS::CloudWatch::Alarm Properties.Metrics (metric math) is not supported; "
-            "use MetricName and Namespace."
-        )
+    metrics = _cw_metric_data_queries(props.get("Metrics"))
     metric_name = props.get("MetricName")
     namespace = props.get("Namespace")
-    if not metric_name or not namespace:
+    if metrics and metric_name:
+        raise _cw_alarm_handler_error("MetricName should not be set if list of Metrics is set.")
+    if not metrics and (not metric_name or not namespace):
         raise ValueError("MetricName and Namespace are required for AWS::CloudWatch::Alarm")
     comparison = props.get("ComparisonOperator")
     if not comparison:
-        raise ValueError("ComparisonOperator is required for AWS::CloudWatch::Alarm")
+        raise _cw_alarm_handler_error(
+            "ComparisonOperator must be one of GreaterThanOrEqualToThreshold, GreaterThanThreshold, "
+            "LessThanThreshold, LessThanOrEqualToThreshold")
     if props.get("Threshold") is None:
         raise ValueError("Threshold is required for AWS::CloudWatch::Alarm")
 
@@ -11275,6 +11401,15 @@ def _cw_metric_alarm_record(name, props):
     # AWS describes DatapointsToAlarm only while the template sets it.
     if dta is not None:
         alarm["DatapointsToAlarm"] = int(dta)
+    if metrics:
+        # A metric math alarm has no single metric: DescribeAlarms omits the
+        # fields PutMetricAlarm leaves out when Metrics is used. Dimensions
+        # stays, an empty list, as it does for an alarm put through the API.
+        for key in ("MetricName", "Namespace", "Statistic", "Unit"):
+            alarm.pop(key, None)
+        if props.get("Period") is None:
+            del alarm["Period"]
+        alarm["Metrics"] = metrics
     return alarm
 
 
@@ -15580,12 +15715,11 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
-    if "ScheduleExpression" in new_props:
-        _sched._forget_last_run_if_moved(key, schedule["ScheduleExpression"], new_props["ScheduleExpression"])
-    for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
-                 "State", "Description"):
-        if prop in new_props:
-            schedule[prop] = new_props[prop]
+    changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
+                                                  "State", "Description") if prop in new_props}
+    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
+    schedule.update(changes)
     return physical_id, {"Arn": _sched._schedule_arn(group, physical_id)}
 
 
