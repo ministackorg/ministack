@@ -1071,7 +1071,7 @@ def _xml_body(root: Element) -> bytes:
     return XML_DECL + b"\n" + tostring(root, encoding="unicode").encode("utf-8")
 
 
-def _error(code: str, message: str, status: int, resource: str = "",
+def _error(code: str, message: str, status: int, resource: str | None = "",
            extra: dict[str, str] | None = None, headers: dict | None = None) -> tuple:
     """S3 error document. ``extra`` adds error-specific elements after
     ``<Resource>`` (``<Region>``, ``<Endpoint>``, ``<BucketName>``…) and
@@ -1079,7 +1079,8 @@ def _error(code: str, message: str, status: int, resource: str = "",
     root = Element("Error")
     SubElement(root, "Code").text = code
     SubElement(root, "Message").text = message
-    SubElement(root, "Resource").text = resource
+    if resource is not None:
+        SubElement(root, "Resource").text = resource
     for tag, text in (extra or {}).items():
         SubElement(root, tag).text = text
     SubElement(root, "RequestId").text = new_uuid()
@@ -3624,6 +3625,8 @@ def _get_bucket_versioning(name: str):
     status = _bucket_versioning.get(name)
     if status:
         SubElement(root, "Status").text = status
+    if _bucket_object_lock.get(name):
+        SubElement(root, "MfaDelete").text = "Disabled"
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 
 
@@ -7756,6 +7759,8 @@ def _delete_object_annotation(bucket_name: str, key: str, headers: dict, query_p
 # Object Lock
 # ---------------------------------------------------------------------------
 
+_OBJECT_LOCK_VERSIONING_REQUIRED = "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration"
+
 
 def _get_object_lock_configuration(bucket_name: str):
     bucket = _ensure_bucket(bucket_name)
@@ -7768,7 +7773,8 @@ def _get_object_lock_configuration(bucket_name: str):
             "ObjectLockConfigurationNotFoundError",
             "Object Lock configuration does not exist for this bucket",
             404,
-            f"/{bucket_name}",
+            resource=None,
+            extra={"BucketName": bucket_name},
         )
 
     root = Element("ObjectLockConfiguration", xmlns=S3_NS)
@@ -7794,7 +7800,7 @@ def _put_object_lock_configuration(bucket_name: str, body: bytes):
     if versioning != "Enabled":
         return _error(
             "InvalidBucketState",
-            "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration",
+            _OBJECT_LOCK_VERSIONING_REQUIRED,
             409,
             f"/{bucket_name}",
         )
