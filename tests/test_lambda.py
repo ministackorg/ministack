@@ -8338,7 +8338,8 @@ def _spawn_capture_run_kwargs(monkeypatch, *, endpoint, docker_flags="", config_
         "FunctionArn": "arn:aws:lambda:us-east-1:000000000000:function:test-hg-fn",
     }
     config.update(config_overrides or {})
-    lsvc._spawn_lambda_container(config, _make_zip("def handler(e, c): pass"))
+    container, tmpdir = lsvc._spawn_lambda_container(config, _make_zip("def handler(e, c): pass"))
+    lsvc._kill_pool_entry({"container": container, "tmpdir": tmpdir})
     return captured
 
 
@@ -16482,6 +16483,323 @@ def python_lambda_image(tmp_path_factory):
         client.close()
 
 
+# A runtime that speaks the Lambda Runtime API directly, as a non-AWS base image's runtime interface
+# client does: it reads AWS_LAMBDA_RUNTIME_API, polls /next and posts /response or /error.
+_IMAGE_RUNTIME = """import json, os, urllib.request
+api = os.environ['AWS_LAMBDA_RUNTIME_API']
+base = 'http://' + api + '/2018-06-01/runtime/'
+while True:
+    response = urllib.request.urlopen(base + 'invocation/next')
+    request_id = response.headers['Lambda-Runtime-Aws-Request-Id']
+    event = json.loads(response.read())
+    print('RUNTIME_LOG ' + str(event.get('marker')), flush=True)
+    if event.get('action') == 'exit':
+        os._exit(3)
+    if event.get('action') == 'error':
+        document = {'errorMessage': 'boom', 'errorType': 'ValueError', 'stackTrace': []}
+        url, data = base + 'invocation/' + request_id + '/error', json.dumps(document).encode()
+        headers = {'Lambda-Runtime-Function-Error-Type': 'Unhandled'}
+    else:
+        body = {'request_id': request_id, 'runtime_api': api, 'event': event,
+                'arn': response.headers['Lambda-Runtime-Invoked-Function-Arn'],
+                'deadline_ms': int(response.headers['Lambda-Runtime-Deadline-Ms'])}
+        url, data, headers = base + 'invocation/' + request_id + '/response', json.dumps(body).encode(), {}
+    urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers)).read()
+"""
+
+
+@pytest.fixture(scope="module")
+def runtime_api_image(tmp_path_factory):
+    """Run a Runtime API client directly as the image entrypoint."""
+    docker = pytest.importorskip("docker")
+    try:
+        client = docker.from_env()
+        client.ping()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"Docker daemon unavailable: {exc}")
+    base = "public.ecr.aws/lambda/python:3.12"
+    try:
+        client.images.get(base)
+    except docker.errors.ImageNotFound:
+        client.images.pull(base)
+    tag = "ministack-runtime-api-test:" + uuid.uuid4().hex
+    build_dir = tmp_path_factory.mktemp("runtime-api-image")
+    (build_dir / "Dockerfile").write_text(
+        'FROM ' + base + '\nCOPY runtime.py /runtime.py\nENTRYPOINT ["python3", "-u", "/runtime.py"]\nCMD []\n',
+        encoding="utf-8")
+    (build_dir / "runtime.py").write_text(_IMAGE_RUNTIME, encoding="utf-8")
+    client.images.build(path=str(build_dir), tag=tag, rm=True)
+    try:
+        yield tag
+    finally:
+        client.images.remove(tag, force=True)
+        client.close()
+
+
+@pytest.fixture
+def image_function(monkeypatch, log_state, runtime_api_image):
+    if _svc._get_docker_client() is None:
+        pytest.skip("Docker daemon unavailable")
+    monkeypatch.setattr(_svc, "LAMBDA_EXECUTOR", "docker")
+    monkeypatch.setattr(_svc, "_KEEPALIVE_KILL_ON_RELEASE", False)
+    func = _function()
+    func["config"].update(PackageType="Image", ImageUri=runtime_api_image, Runtime="", Handler="")
+    try:
+        yield func
+    finally:
+        _svc._pool_kill_function("000000000000", func["config"]["FunctionName"])
+
+
+@pytest.mark.parametrize("method,path,status,expected", [
+    ("GET", "invocation/nextx", 404, b"404 page not found\n"),
+    ("GET", "invocation/id/response", 405, b""),
+    ("POST", "invocation/bad/response", 400, b'{"errorMessage":"Invalid request ID","errorType":"InvalidRequestID"}\n'),
+    ("POST", "invocation/bad/error", 400, b'{"errorMessage":"Invalid request ID","errorType":"InvalidRequestID"}\n'),
+    ("POST", "init/error", 403, b'{"errorMessage":"State transition from Running to InitError failed for runtime. '
+                                b'Error: State transition is not allowed","errorType":"InvalidStateTransition"}\n'),
+    ("POST", "invocation/id/response", 202, b'{"status":"OK"}\n'),
+    ("POST", "invocation/id/error", 202, b'{"status":"OK"}\n'),
+    ("POST", "invocation/id/response", 403,
+     b'{"errorMessage":"State transition from RuntimeResponseSentState to InvocationResponse failed for runtime. '
+     b'Error: State transition is not allowed","errorType":"InvalidStateTransition"}\n'),
+    ("POST", "invocation/id/error", 403,
+     b'{"errorMessage":"State transition from RuntimeResponseSentState to InvocationErrorResponse failed for runtime. '
+     b'Error: State transition is not allowed","errorType":"InvalidStateTransition"}\n'),
+])
+def test_container_runtime_api_recorded_replies(image_api, method, path, status, expected):
+    """AWS image runtime, us-east-1, 2026-12-14. Date and invocation identifiers vary."""
+    import http.client
+
+    api = image_api
+    conn = http.client.HTTPConnection("127.0.0.1", api.port, timeout=3)
+    event = b'{"mode": "report", "hello": "world"}'
+    arn = "arn:aws:lambda:us-east-1:111111111111:function:image-probe"
+    trace = "Root=1-12345678-1234567890abcdef12345678;Sampled=0"
+
+    def call(verb, route):
+        conn.request(verb, "/2018-06-01/runtime/" + route, b"{}" if verb == "POST" else None)
+        response = conn.getresponse()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        assert headers.pop("date")
+        return response.status, headers, response.read()
+
+    try:
+        api.submit("id", event, deadline_ms=1797278487597, function_arn=arn, trace_id=trace)
+        code, headers, body = call("GET", "invocation/next")
+        assert (code, body) == (200, event)
+        assert headers == {
+            "content-type": "application/json", "content-length": "36",
+            "lambda-runtime-aws-request-id": "id", "lambda-runtime-deadline-ms": "1797278487597",
+            "lambda-runtime-invocation-id": str(uuid.UUID(headers["lambda-runtime-invocation-id"])),
+            "lambda-runtime-invoked-function-arn": arn, "lambda-runtime-trace-id": trace,
+        }
+        if status == 403 and path != "init/error":
+            assert call("POST", "invocation/id/response")[0] == 202
+        reply_headers = {"content-length": str(len(expected))}
+        if status == 404:
+            reply_headers.update({"content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff"})
+        elif expected:
+            reply_headers["content-type"] = "application/json"
+        sock = conn.sock
+        if status == 202 and path.endswith("/response"):
+            time.sleep(2 * api.BODY_TIMEOUT)
+        assert call(method, path) == (status, reply_headers, expected)
+        if status == 202:
+            assert conn.sock is sock
+            assert api.wait(0) == (path.split("/")[-1], {}, None)
+        elif status != 403 or path == "init/error":
+            assert api.wait(0) is None
+    finally:
+        conn.close()
+
+
+@pytest.fixture
+def image_api():
+    api = lambda_runtime.ContainerRuntimeAPI("127.0.0.1")
+    api.allow({"127.0.0.1"})
+    api.BODY_TIMEOUT = 0.1
+    try:
+        yield api
+    finally:
+        api.close()
+
+
+def test_container_runtime_api_plain_error(image_api, monkeypatch, log_state):
+    func = _function()
+    name = func["config"]["FunctionName"]
+    monkeypatch.setitem(_svc._functions, name, func)
+    base = f"http://127.0.0.1:{image_api.port}/2018-06-01/runtime/invocation/"
+    submit = image_api.submit
+
+    def respond(*args, **kwargs):
+        submit(*args, **kwargs)
+        _urlreq.urlopen(base + "next", timeout=2).read()
+        _urlreq.urlopen(base + "id/error", data=b"not json", timeout=2).read()
+
+    image_api.submit = respond
+    result = _svc._invoke_runtime_api(Mock(), image_api, {}, 2, "id", func["config"])
+    monkeypatch.setattr(_svc, "_execute_function", Mock(return_value=result))
+    status, headers, body = asyncio.run(_svc._invoke(name, {}, {}))
+    assert (status, headers["X-Amz-Function-Error"], body) == (200, "Unhandled", b"not json")
+
+
+@pytest.mark.parametrize("header,data,status", [
+    ("Content-Length: 6291557", b"", 413),
+    ("Content-Length: 6291556", b"", 400),  # allowed size, stalled body
+    ("Content-Length: -1", b"", 400),
+    ("Content-Length: bad", b"", 400),
+    ("Transfer-Encoding: chunked", b"0\r\n" + b"X: a\r\n" * 101 + b"\r\n", 400),
+    ("Transfer-Encoding: chunked", b"0\r\nX: " + b"a" * 8192 + b"\r\n\r\n", 400),
+    ("Transfer-Encoding: chunked", b"1\r\nx\r\n600064\r\n", 413),
+    ("Transfer-Encoding: chunked", b"2\r\n{}\r\n0\r\n\r\n", 202),
+    ("Transfer-Encoding: chunked", b"2\r\n{}\r\n0\r\nLambda-Runtime-Function-Error-Type: X\r\n"
+                                   b"Lambda-Runtime-Function-Error-Body: e30=\r\n\r\n", 202),
+])
+def test_container_runtime_api_body_limit(image_api, header, data, status):
+    api = image_api
+    api.submit("id", b"{}", deadline_ms=1, function_arn="arn")
+
+    def post(rid):
+        with socket.create_connection(("127.0.0.1", api.port), timeout=3) as sock:
+            sock.sendall(f"POST /2018-06-01/runtime/invocation/{rid}/response HTTP/1.1\r\n{header}\r\n\r\n".encode() + data)
+            assert int(sock.recv(1024).split()[1]) == status
+
+    if status == 413:
+        post("id")
+        assert api.wait(0) is None
+    api._take()
+    if status == 413:
+        post("other")
+        assert api.wait(0) is None
+    post("id")
+    if status == 413:
+        assert api.wait(0) == ("error", {
+            "errorMessage": "Response payload size exceeded maximum allowed payload size (6291556 bytes).",
+            "errorType": "Function.ResponseSizeTooLarge",
+        }, None)
+    elif status == 202:
+        assert api.wait(0) == ("response", {}, None)
+
+
+def test_container_runtime_api_closed_on_drop(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(lsvc, "_get_docker_client", lambda: client)
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    config = _function()["config"]
+    config.update(PackageType="Image", ImageUri="example/probe:latest")
+    container, tmpdir = lsvc._spawn_lambda_container(config, None)
+    try:
+        kwargs = client.containers.create.call_args.kwargs
+        env = kwargs["environment"]
+        host, port = env["AWS_LAMBDA_RUNTIME_API"].split(":")
+        assert kwargs["extra_hosts"][host] == "host-gateway"
+        url = f"http://127.0.0.1:{port}/2018-06-01/runtime/init/error"
+        with pytest.raises(_urlerr.HTTPError) as refused:
+            _urlreq.urlopen(url, data=b"{}", timeout=2)
+        assert refused.value.code == 403
+        request = _urlreq.Request(url, data=b"{}", headers={"Host": env["AWS_LAMBDA_RUNTIME_API"]})
+        with _urlreq.urlopen(request, timeout=2) as reply:
+            assert reply.status == 202
+    finally:
+        lsvc._kill_pool_entry({"container": container, "tmpdir": tmpdir})
+    assert env["AWS_ACCOUNT_ID"] == "000000000000"
+    assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "on-demand"
+    assert env["AWS_LAMBDA_LOG_GROUP_NAME"] == "/aws/lambda/" + config["FunctionName"]
+    assert env["LAMBDA_TASK_ROOT"] == "/var/task"
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", int(port)), timeout=2)
+
+
+def test_container_runtime_api_on_the_host_network(monkeypatch):
+    """MiniStack in a `network_mode: host` container has no address of its own: it listens on the bridge gateway."""
+    client = MagicMock()
+    client.containers.get.side_effect = Exception("not found")
+    client.networks.get.return_value.attrs = {"IPAM": {"Config": [{"Gateway": "172.30.0.1"}]}}
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: True)
+    monkeypatch.setattr(lsvc.socket, "socket", MagicMock())
+    assert lsvc._runtime_api_address(client, "") == ("172.30.0.1", "host.docker.internal")
+
+
+def test_container_runtime_api_preserves_snapstart(monkeypatch):
+    monkeypatch.setattr(lsvc, "_running_in_container", lambda: False)
+    env = _spawn_capture_run_kwargs(monkeypatch, endpoint="http://localhost", config_overrides={
+        "PackageType": "Image", "ImageUri": "example/probe:latest", "_ms_runtime_api": "1234/token",
+    })["environment"]
+    assert env["AWS_LAMBDA_RUNTIME_API"] == "host.docker.internal:1234/token"
+    assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "snap-start"
+
+
+def test_container_runtime_api_refuses_other_callers(image_api):
+    image_api.allow({"10.255.255.1"})
+    image_api.submit("id", b"{}", deadline_ms=1, function_arn="arn")
+    base = f"http://127.0.0.1:{image_api.port}/2018-06-01/runtime/"
+    for path in ("invocation/next", "invocation/id/response", "invocation/id/error", "init/error"):
+        with pytest.raises(_urlerr.HTTPError) as refused:
+            _urlreq.urlopen(base + path, data=None if path.endswith("/next") else b"{}", timeout=2)
+        assert refused.value.code == 403
+    assert image_api.taken_at is None
+    assert image_api.wait(0) is None
+
+
+def test_container_runtime_api_before_first_next(image_api):
+    image_api.submit("id", b"{}", deadline_ms=1, function_arn="arn")
+    base = f"http://127.0.0.1:{image_api.port}/2018-06-01/runtime/"
+    with pytest.raises(_urlerr.HTTPError) as early:
+        _urlreq.urlopen(base + "invocation/id/response", data=b"{}", timeout=2)
+    assert early.value.code == 400
+    assert image_api.wait(0) is None
+    error = {"errorMessage": "Unable to import module", "errorType": "Runtime.ImportModuleError"}
+    with _urlreq.urlopen(base + "init/error", data=json.dumps(error).encode(), timeout=2) as resp:
+        assert resp.status == 202
+    assert image_api.wait(0) == ("init_error", error, None)
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_reaches_the_runtime_api(monkeypatch, image_function):
+    spawn = Mock(wraps=_svc._spawn_lambda_container)
+    monkeypatch.setattr(_svc, "_spawn_lambda_container", spawn)
+    seen = set()
+    for marker in ("0", "1"):
+        before = time.time() * 1000
+        logged = len(_messages(image_function)) if seen else 0
+        result = _svc._execute_function(image_function, {"marker": marker})
+        assert not result.get("error"), result
+        body = result["body"]
+        assert body["event"] == {"marker": marker}
+        assert body["runtime_api"]
+        assert body["arn"] == image_function["config"]["FunctionArn"]
+        assert before + 9_000 < body["deadline_ms"] < time.time() * 1000 + 10_000
+        seen.add(body["request_id"])
+        messages = _messages(image_function)[logged:]
+        _assert_platform_lines(messages, body["request_id"])
+        assert sum("RUNTIME_LOG " + marker in m for m in messages) == 1
+    assert len(seen) == 2
+    spawn.assert_called_once()  # The second invocation reused the environment.
+    apis = list(_svc._image_runtime_apis.values())
+    assert apis and all(api.bind_host not in ("0.0.0.0", "", "::") for api in apis)
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_error_is_the_function_error(image_function):
+    """A runtime's POST to /runtime/invocation/<id>/error is the invocation's error, returned as Unhandled."""
+    result = _svc._execute_function(image_function, {"action": "error"})
+    assert result.get("error")
+    assert result["function_error"] == "Unhandled"
+    assert result["body"] == {"errorMessage": "boom", "errorType": "ValueError", "stackTrace": []}
+
+
+@pytest.mark.data_plane
+def test_image_function_runtime_exit_is_runtime_exit_error(image_function):
+    """A runtime that exits mid-invocation fails it with Runtime.ExitError, and the environment is replaced."""
+    result = _svc._execute_function(image_function, {"action": "exit"})
+    assert result.get("error")
+    assert result["body"]["errorType"] == "Runtime.ExitError"
+    assert result["body"]["errorMessage"].endswith("Error: Runtime exited with error: exit status 3")
+    again = _svc._execute_function(image_function, {"marker": "after"})
+    assert not again.get("error"), again
+    assert again["body"]["event"] == {"marker": "after"}
+
+
 @pytest.mark.data_plane
 @pytest.mark.parametrize("package_type", ["Zip", "Image"])
 def test_real_docker_invocations_have_one_platform_log_sequence(monkeypatch, log_state, request, package_type):
@@ -16495,7 +16813,7 @@ def test_real_docker_invocations_have_one_platform_log_sequence(monkeypatch, log
     if package_type == "Image":
         func["config"].update(PackageType="Image", ImageUri=request.getfixturevalue("python_lambda_image"))
     try:
-        _assert_two_invocations(func, rie=True)
+        _assert_two_invocations(func, rie=package_type == "Zip")
         spawn.assert_called_once()  # The second invocation must reuse the environment.
     finally:
         _svc._pool_kill_function("000000000000", func["config"]["FunctionName"])

@@ -8,6 +8,8 @@ re-importing (warm).
 """
 
 import hashlib
+import io
+import ipaddress
 import json
 import logging
 import os
@@ -22,7 +24,7 @@ import time
 import zipfile
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.responses import _12_DIGIT_RE
+from ministack.core.responses import _12_DIGIT_RE, new_uuid
 
 logger = logging.getLogger("lambda_runtime")
 
@@ -2670,3 +2672,263 @@ class ContainerWorker(ProvidedWorker):
         if init_timeout is None:
             init_timeout = max(_PROVIDED_INIT_TIMEOUT, float(self.config.get("Timeout", 3)))
         super()._spawn(init_timeout)
+
+
+_CONTAINER_RESULT_RE = re.compile(r"/2018-06-01/runtime/invocation/([^/]+)/(response|error)")
+
+
+class ContainerRuntimeAPI:
+    """One Runtime API per warm image container, with one invocation in flight."""
+
+    BODY_TIMEOUT = 5
+    BODY_LIMIT = 6291556
+
+    def __init__(self, bind_host: str, hostname: str | None = None):
+        import http.server
+
+        if ipaddress.IPv4Address(bind_host).is_unspecified:
+            raise ValueError("Runtime API requires a specific interface")
+        self._cond = threading.Condition()
+        self._event = None          # (request_id, body, headers) not yet taken by /next
+        self._request_id = None     # the invocation whose result is awaited
+        self._completed_id = None   # the last result until the runtime takes another event
+        self._outcome = None        # (kind, payload, error_type); kind is response, error or init_error
+        self._closed = False
+        self.taken_at = None        # when the runtime took the in-flight event
+        self.logs_since = None      # where the next invocation's share of the container log starts
+        self.bind_host = bind_host
+        self._allowed: set | None = None
+        self._allowed_known = threading.Event()
+        self._polled = False        # the runtime has called /next: Init is over
+        api = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            rbufsize = 0  # Never prefetch payload beyond the declared limit.
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def _read_body(self):
+                lengths = self.headers.get_all("Content-Length", [])
+                encoding = self.headers.get("Transfer-Encoding")
+                if encoding is None:
+                    if not lengths:
+                        return b""
+                    if len(lengths) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
+                        raise ValueError
+                    size = int(lengths[0])
+                elif lengths or encoding.lower() != "chunked":
+                    raise ValueError
+                body = io.BytesIO()
+                while True:
+                    if encoding:
+                        line = self.rfile.readline(128)
+                        if not re.fullmatch(rb"[0-9a-fA-F]+\r\n", line):
+                            raise ValueError
+                        size = int(line, 16)
+                        if not size:
+                            for _ in range(101):  # Up to 100 trailers and the final blank line.
+                                line = self.rfile.readline(8192)
+                                if line == b"\r\n":
+                                    return body.getvalue()
+                                if not line.endswith(b"\r\n"):
+                                    raise ValueError
+                            raise ValueError
+                    if size > api.BODY_LIMIT - body.tell():
+                        raise OverflowError
+                    while size:
+                        chunk = self.rfile.read(min(size, 65536))
+                        if not chunk:
+                            raise ValueError
+                        body.write(chunk)
+                        size -= len(chunk)
+                    if not encoding:
+                        return body.getvalue()
+                    if self.rfile.readline(2) != b"\r\n":
+                        raise ValueError
+
+            def _respond(self, code: int, body: bytes = b"", headers: dict | None = None):
+                self.log_request(code)
+                self.send_response_only(code)
+                self.send_header("Date", self.date_time_string())
+                headers = headers or {}
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                if body and "Content-Type" not in headers:
+                    self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+
+            def _runtime_error(self, status, error_type, message):
+                payload = json.dumps({"errorMessage": message, "errorType": error_type}, separators=(",", ":"))
+                self._respond(status, payload.encode() + b"\n")
+
+            def _invalid_transition(self, current, target):
+                self._runtime_error(
+                    403, "InvalidStateTransition",
+                    f"State transition from {current} to {target} failed for runtime. "
+                    "Error: State transition is not allowed",
+                )
+
+            def _caller_allowed(self) -> bool:
+                if api._caller_allowed(self.client_address[0]) and (
+                    hostname is None or self.headers.get("Host") == f"{hostname}:{api.port}"
+                ):
+                    return True
+                self.close_connection = True
+                self._respond(403, json.dumps({"errorMessage": "Forbidden", "errorType": "AccessDenied"}).encode())
+                return False
+
+            def do_GET(self):
+                if not self._caller_allowed():
+                    return
+                path = self.path.rstrip("/")
+                match = _CONTAINER_RESULT_RE.fullmatch(path)
+                if match and match.group(2) == "response":
+                    self._respond(405)
+                    return
+                if path != "/2018-06-01/runtime/invocation/next":
+                    self._respond(404, b"404 page not found\n", {
+                        "Content-Type": "text/plain; charset=utf-8",
+                        "X-Content-Type-Options": "nosniff",
+                    })
+                    return
+                taken = api._take()
+                if taken is None:
+                    self._respond(500, b'{"errorMessage":"execution environment stopped"}')
+                    return
+                _request_id, body, headers = taken
+                self._respond(200, body or b"{}", headers)
+
+            def do_POST(self):
+                if not self._caller_allowed():
+                    return
+                match = _CONTAINER_RESULT_RE.fullmatch(self.path.rstrip("/"))
+                try:
+                    self.connection.settimeout(api.BODY_TIMEOUT)
+                    try:
+                        body = self._read_body()
+                    finally:
+                        self.connection.settimeout(None)
+                except (ValueError, OverflowError, TimeoutError) as exc:
+                    self.close_connection = True
+                    if isinstance(exc, OverflowError) and match:
+                        api._finish(match[1], "error", {
+                            "errorMessage": f"Response payload size exceeded maximum allowed payload size ({api.BODY_LIMIT} bytes).",
+                            "errorType": "Function.ResponseSizeTooLarge",
+                        }, None)
+                    self._respond(413 if isinstance(exc, OverflowError) else 400)
+                    return
+                try:
+                    payload = json.loads(body)
+                except json.JSONDecodeError:
+                    payload = body.decode("utf-8", errors="replace")
+                error_type = self.headers.get("Lambda-Runtime-Function-Error-Type")
+                if self.path.rstrip("/") == "/2018-06-01/runtime/init/error":
+                    state = api._finish(None, "init_error", payload, error_type)
+                    if state:
+                        self._invalid_transition(state, "InitError")
+                        return
+                    self._respond(202, b'{"status":"OK"}\n')
+                    return
+                if not match:
+                    self._respond(404)
+                    return
+                request_id, kind = match.groups()
+                result = api._finish(request_id, kind, payload, error_type)
+                if isinstance(result, str):
+                    target = "InvocationResponse" if kind == "response" else "InvocationErrorResponse"
+                    self._invalid_transition(result, target)
+                    return
+                if not result:
+                    self._runtime_error(400, "InvalidRequestID", "Invalid request ID")
+                    return
+                self._respond(202, b'{"status":"OK"}\n')
+
+        self._server = http.server.ThreadingHTTPServer((bind_host, 0), Handler)
+        self._server.daemon_threads = True
+        self.port = self._server.server_address[1]
+        threading.Thread(target=self._server.serve_forever, args=(0.05,), daemon=True,
+                         name="ministack-lambda-runtime-api").start()
+
+    def allow(self, addresses) -> None:
+        """The environment's own addresses: the only callers the API answers."""
+        self._allowed = set(addresses)
+        self._allowed_known.set()
+
+    def _caller_allowed(self, address: str) -> bool:
+        self._allowed_known.wait(_PROVIDED_INIT_TIMEOUT)
+        return address in (self._allowed or ())
+
+    def submit(self, request_id: str, body: bytes, *, deadline_ms: int, function_arn: str,
+               trace_id: str | None = None) -> None:
+        headers = {
+            "Lambda-Runtime-Aws-Request-Id": request_id,
+            "Lambda-Runtime-Deadline-Ms": str(deadline_ms),
+            "Lambda-Runtime-Invocation-Id": new_uuid(),
+            "Lambda-Runtime-Invoked-Function-Arn": function_arn,
+        }
+        if trace_id:
+            headers["Lambda-Runtime-Trace-Id"] = trace_id
+        with self._cond:
+            self._event = (request_id, body, headers)
+            self._request_id = request_id
+            self.taken_at = None
+            if self._outcome is None or self._outcome[0] != "init_error":
+                self._outcome = None
+            self._cond.notify_all()
+
+    def wait(self, seconds: float):
+        """The in-flight invocation's outcome, or None if it has not arrived within ``seconds``."""
+        with self._cond:
+            if self._outcome is None and not self._closed:
+                self._cond.wait(seconds)
+            if self._closed:
+                raise RuntimeError("Runtime API closed")
+            return self._outcome
+
+    def abandon(self) -> None:
+        """Forget the in-flight invocation (it timed out); a late result for it is refused."""
+        with self._cond:
+            self._event = self._request_id = None
+
+    def close(self) -> None:
+        with self._cond:
+            self._closed = True
+            self._allowed = set()
+            self._allowed_known.set()
+            self._cond.notify_all()
+        self._server.shutdown()
+        self._server.server_close()
+
+    def _take(self):
+        with self._cond:
+            while self._event is None and not self._closed:
+                self._cond.wait(0.5)
+            if self._closed:
+                return None
+            taken, self._event = self._event, None
+            self._completed_id = None
+            self.taken_at = time.time()
+            self._polled = True
+            return taken
+
+    def _finish(self, request_id, kind: str, payload, error_type):
+        """Record a result, or return the state that prevented it (False for an unknown request ID)."""
+        with self._cond:
+            if kind == "init_error":
+                if self._polled:
+                    return "Running" if self._request_id and self._event is None else "Ready"
+            else:
+                if request_id is not None and request_id == self._completed_id:
+                    return "RuntimeResponseSentState"
+                if request_id is None or request_id != self._request_id or self._event is not None:
+                    return False
+                self._completed_id = request_id
+                self._request_id = None
+            self._outcome = (kind, payload, error_type)
+            self._cond.notify_all()
+            return None if kind == "init_error" else True

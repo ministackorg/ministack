@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **Lambda (Docker) — container images** — Image functions now receive `AWS_LAMBDA_RUNTIME_API` and can use a runtime interface client without starting an emulator on port 8080.
 - **CloudFormation — Lambda custom resource retries** — CloudFormation now invokes custom resource handlers asynchronously so Lambda can retry a function error if the handler fails before sending its response.
 - **Lambda (Docker) — S3 calls to a bucket CloudFormation created after the container started** — a running Lambda container learns each new bucket's virtual-host name when `CreateBucket` runs, but the `AWS::S3::Bucket` resource added buckets without telling it, so a function whose SDK uses virtual-hosted addressing (the Node.js SDK) failed with `getaddrinfo ENOTFOUND <bucket>.s3.<region>.host.docker.internal`. CDK's `autoDeleteObjects` provider hit it on stack delete and rollback. CloudFormation-created buckets now refresh the containers' bucket hosts as `CreateBucket` does.
 - **DynamoDB Streams — records after a restart** — with `PERSIST_STATE=1`, the stream records were lost but the read positions of Lambda event source mappings and pipes were kept, so they skipped as many new records as they had read before. The records are now saved.

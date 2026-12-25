@@ -55,6 +55,7 @@ from urllib.parse import quote, unquote, urlparse
 from ministack.core import container_reaper
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake, run_reentrant, spawn_background
+from ministack.core.lambda_runtime import _PROVIDED_INIT_TIMEOUT as _INIT_PHASE_TIMEOUT
 from ministack.core.lambda_runtime import (
     DURABLE_ENV_VARS,
     HOST_PREFIX_ENV,
@@ -63,6 +64,7 @@ from ministack.core.lambda_runtime import (
     INVOKE_DEPTH_HEADER,
     MISSING_BOOTSTRAP_MESSAGE,
     RESPONSE_FD_ENV,
+    ContainerRuntimeAPI,
     LambdaServiceError,
     RuntimeExitError,
     acquire_worker,
@@ -3705,9 +3707,16 @@ def _is_container_running(container) -> bool:
         return False
 
 
+def _close_image_runtime(container):
+    runtime_api = _image_runtime_apis.pop(getattr(container, "id", None), None)
+    if runtime_api is not None:
+        runtime_api.close()
+
+
 def _kill_pool_entry(entry: dict) -> None:
-    """Stop + remove the container, clean its tmpdir."""
+    """Stop + remove the container, clean its tmpdir, close its Runtime API."""
     container = entry.get("container")
+    _close_image_runtime(container)
     if container is not None:
         try:
             container.stop(timeout=2)
@@ -3754,6 +3763,9 @@ def _pool_acquire(key: str, max_concurrency: int | None):
         # Prune dead containers inline. container.reload() is a cheap Docker API call.
         alive = [e for e in entries if _is_container_running(e["container"])]
         if len(alive) != len(entries):
+            for entry in entries:
+                if entry not in alive:
+                    _close_image_runtime(entry["container"])
             _warm_pool[key] = alive
             entries = alive
         # Reuse a free live container
@@ -4521,6 +4533,57 @@ def _invoke_rie(container, event: dict, timeout: int, request_id: str) -> dict:
     }
 
 
+def _invoke_runtime_api(container, runtime_api, event, timeout: int, request_id: str, config: dict) -> dict:
+    """Allow extra time for Init until the runtime takes the event."""
+    if isinstance(event, dict) and event.get("ResponseURL"):
+        # As in _invoke_rie: the custom-resource callback must reach MiniStack from the container.
+        event = {**event, "ResponseURL": _rewrite_host_for_container(event["ResponseURL"])}
+    started = time.time()
+    since = runtime_api.logs_since or started
+    runtime_api.submit(request_id, json.dumps(event).encode(), deadline_ms=int((started + timeout) * 1000),
+                       function_arn=config.get("FunctionArn", ""), trace_id=_xray_trace_id_for_invocation(config))
+
+    def _logs() -> str:
+        runtime_api.logs_since = time.time()
+        try:
+            return container.logs(stdout=True, stderr=True, since=since).decode("utf-8", errors="replace").strip()
+        except Exception:
+            return ""
+
+    next_check = 0.0
+    while True:
+        outcome = runtime_api.wait(0.1)
+        if outcome is not None:
+            break
+        now = time.time()
+        taken = runtime_api.taken_at
+        if now >= (taken + timeout if taken else started + _INIT_PHASE_TIMEOUT + timeout):
+            runtime_api.abandon()
+            return {"body": {"errorMessage": f"Task timed out after {timeout}.00 seconds",
+                             "errorType": "Sandbox.Timedout"},
+                    "error": True, "function_error": "Unhandled", "log": _logs(), "timeout": True}
+        if now >= next_check:
+            next_check = now + 0.5
+            container.reload()
+            if container.status != "running":
+                runtime_api.abandon()
+                code = int((container.attrs.get("State") or {}).get("ExitCode") or 0)
+                return {"body": {"errorMessage": runtime_exit_message(request_id, runtime_exit_reason(code)),
+                                 "errorType": RuntimeExitError.error_type},
+                        "error": True, "function_error": "Unhandled", "log": _logs()}
+
+    kind, payload, error_type = outcome
+    if kind == "response":
+        result = {"body": payload, "log": _logs()}
+        if isinstance(payload, str):
+            result["raw_payload"] = True
+        return result
+    if not isinstance(payload, (dict, str)):
+        payload = {"errorMessage": str(payload), "errorType": error_type or "Runtime.Unknown"}
+    return {"body": payload, "error": True, "function_error": "Unhandled", "log": _logs(),
+            "init_error": kind == "init_error"}
+
+
 def _parse_docker_flags(flags: str) -> dict:
     """Parse a LAMBDA_DOCKER_FLAGS string into docker-py ``containers.run()`` kwargs.
 
@@ -4687,6 +4750,38 @@ def _declared_docker_platform(config: dict):
         return None
     arch = (config.get("Architectures") or ["x86_64"])[0]
     return "linux/arm64" if arch == "arm64" else "linux/amd64"
+
+
+# Container ID -> the Runtime API MiniStack serves that Image environment (closed with the container).
+_image_runtime_apis: dict[str, ContainerRuntimeAPI] = {}
+
+
+def _runtime_api_address(client, network: str) -> tuple[str, str]:
+    """Return the listener IP and the host name visible inside the image."""
+    if _running_in_container():
+        try:
+            me = client.containers.get(os.environ.get("HOSTNAME", ""))
+            networks = (me.attrs.get("NetworkSettings") or {}).get("Networks") or {}
+            ip = ((networks.get(network or "bridge") or {}).get("IPAddress")
+                  or next((n.get("IPAddress") for n in networks.values() if n.get("IPAddress")), ""))
+            if isinstance(ip, str) and _is_ip_literal(ip) and ip != "0.0.0.0":
+                return ip, ip
+        except Exception as exc:
+            logger.debug("Lambda Runtime API: MiniStack's own container address not found: %s", exc)
+    gateway = runtime_api_bind_host()
+    if gateway == "0.0.0.0":  # In a container on the host's network, the bridge gateway is a local address.
+        try:
+            gateway = client.networks.get("bridge").attrs["IPAM"]["Config"][0]["Gateway"]
+        except Exception as exc:
+            logger.debug("Lambda Runtime API: bridge gateway not found: %s", exc)
+    if isinstance(gateway, str) and _is_ip_literal(gateway) and gateway != "0.0.0.0":
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((gateway, 0))
+            return gateway, "host.docker.internal"
+        except OSError:
+            pass
+    return "127.0.0.1", "host.docker.internal"
 
 
 def _spawn_lambda_container(config: dict, code_zip: bytes | None,
@@ -5037,6 +5132,8 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 continue
             layers_dirs.append(_docker_extracted_dir(layer_zip, "layer"))
 
+    image_runtime = package_type == "Image" and not config.get("_ms_runtime_api")
+
     # Shared environment
     container_env: dict[str, str] = {
         "AWS_DEFAULT_REGION": get_region(),
@@ -5051,7 +5148,14 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         "AWS_LAMBDA_FUNCTION_TIMEOUT": str(timeout),
     }
     container_env.update(execution_credentials(config))
-    if is_provided:
+    if image_runtime:
+        container_env.update({
+            "AWS_ACCOUNT_ID": get_account_id(),
+            "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
+            "AWS_LAMBDA_LOG_GROUP_NAME": (config.get("LoggingConfig") or {}).get("LogGroup")
+            or f"/aws/lambda/{config['FunctionName']}",
+        })
+    if is_provided or image_runtime:
         container_env["LAMBDA_TASK_ROOT"] = "/var/task"
     container_env["_HANDLER"] = handler
     # Layers are merged into /opt directly (see the spawn below), so the docker
@@ -5080,7 +5184,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     # every reuse anyway. Functions that need X-Ray must use the warm
     # Python/Node executor (default for those runtimes), the provided
     # runtime, or the local subprocess executor.
-    if (config.get("TracingConfig") or {}).get("Mode") == "Active":
+    if not image_runtime and (config.get("TracingConfig") or {}).get("Mode") == "Active":
         logger.warning(
             "Lambda %s: TracingConfig.Mode=Active is not supported in the "
             "docker RIE executor (AWS RIE limitation). _X_AMZN_TRACE_ID will "
@@ -5187,7 +5291,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     network = _lambda_network(client)
     if network:
         run_kwargs["network"] = network
-    else:
+    elif not image_runtime:
         # The runtime is reached on its network address when there is one; otherwise on loopback only.
         run_kwargs["ports"] = {"8080/tcp": ("127.0.0.1", None)}
 
@@ -5293,6 +5397,23 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 return _platform_fallback(f"pull failed: {exc}")
             raise RuntimeError(f"Failed to pull image {image}: {exc}")
 
+    runtime_api = None
+    if image_runtime:
+        bind_host, api_host = _runtime_api_address(client, network)
+        # Desktop forwards every container through loopback. Require a private Host
+        # alias there because the peer address no longer identifies the container.
+        alias = f"runtime-{new_uuid()}" if bind_host == "127.0.0.1" else None
+        if alias:
+            api_host = alias
+        if api_host != bind_host:
+            run_kwargs.setdefault("extra_hosts", {}).setdefault(api_host, "host-gateway")
+        runtime_api = ContainerRuntimeAPI(bind_host, alias)
+        container_env["AWS_LAMBDA_RUNTIME_API"] = f"{api_host}:{runtime_api.port}"
+
+    def _close_runtime_api():
+        if runtime_api is not None:
+            runtime_api.close()
+
     # Always create then start, never containers.run(): run() creates the
     # container before starting it and drops the handle when start raises, so
     # a failed start (a daemon read timeout, say) would leave it behind.
@@ -5309,6 +5430,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             _use_docker_cp = True
             container = client.containers.create(**create_kwargs)
     except Exception as exc:
+        _close_runtime_api()
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container create failed: {exc}")
         raise
@@ -5330,6 +5452,13 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
             for target, source in trust_copies or ():
                 _docker_cp_file(container, source, target)
         container.start()
+        if runtime_api is not None:
+            if runtime_api.bind_host == "127.0.0.1":
+                runtime_api.allow({"127.0.0.1"})
+            else:
+                container.reload()
+                networks = (container.attrs.get("NetworkSettings") or {}).get("Networks") or {}
+                runtime_api.allow({n["IPAddress"] for n in networks.values() if isinstance(n.get("IPAddress"), str)})
         if s3_host:
             _register_s3_hosts_container(container, s3_host, s3_buckets)
     except Exception as exc:
@@ -5338,6 +5467,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
         except Exception as rm_exc:
             logger.warning("Lambda %s: could not remove container %s after a failed start: %s",
                            config.get("FunctionName"), getattr(container, "id", "?"), rm_exc)
+        _close_runtime_api()
         if docker_platform and not _is_docker_transport_error(exc):
             return _platform_fallback(f"container start failed: {exc}")
         raise
@@ -5363,21 +5493,17 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
                 container.remove(force=True, v=True)
             except Exception:
                 pass
+            _close_runtime_api()
             return _platform_fallback(
                 f"container exited immediately: {tail or 'no output'}")
 
+    if runtime_api is not None:
+        _image_runtime_apis[container.id] = runtime_api
     return container, tmpdir
 
 
 def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
-    """Execute a Lambda function inside a Docker container using AWS RIE.
-
-    Unifies Zip and Image PackageType through a single warm container pool.
-    Concurrent invocations use separate pooled containers up to
-    `ReservedConcurrentExecutions` (or `_DEFAULT_MAX_CONCURRENCY`).
-    Idle containers are reaped after `_WARM_CONTAINER_TTL` seconds.
-    Reset and shutdown kill every pooled container.
-    """
+    """Pool warm containers serving Zip via RIE and Image via the Runtime API."""
     config = func.get("config") or func
     package_type = config.get("PackageType", "Zip")
     runtime = config.get("Runtime", "python3.12")
@@ -5458,7 +5584,11 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
         time.sleep(0.05)
 
     try:
-        result = _invoke_rie(entry["container"], event, timeout, request_id)
+        runtime_api = _image_runtime_apis.get(getattr(entry["container"], "id", None))
+        if runtime_api is not None:
+            result = _invoke_runtime_api(entry["container"], runtime_api, event, timeout, request_id, config)
+        else:
+            result = _invoke_rie(entry["container"], event, timeout, request_id)
         # `timeout` is _invoke_rie's internal signal to this function; pop it so
         # only the caller-facing keys survive into the invoke response.
         if result.pop("timeout", False):
@@ -5473,8 +5603,8 @@ def _execute_function_docker(func: dict, event: dict, request_id: str) -> dict:
                 name="ministack-lambda-timeout-reaper",
             ).start()
             entry = None
-        elif result.get("error") and not _is_container_running(entry["container"]):
-            # Container died during invocation — evict so next caller doesn't pick a corpse
+        elif result.pop("init_error", False) or (result.get("error") and not _is_container_running(entry["container"])):
+            # A failed initialization or a dead runtime needs a fresh environment.
             _pool_remove(entry)
             entry = None
         return result
@@ -5708,7 +5838,7 @@ def executions_in_flight() -> tuple[int, dict]:
 def _execute_function(func: dict, event: dict, request_id: str | None = None) -> dict:
     """Dispatch an invocation to the right executor and emit CloudWatch Logs.
 
-    - Image PackageType always uses the unified Docker RIE pool.
+    - Image PackageType uses the Docker pool with a per-container Runtime API.
     - LAMBDA_EXECUTOR=docker routes Zip functions through the same pool.
     - provided runtimes use the in-process Runtime API (Go/Rust binaries).
     - python/nodejs use the subprocess warm worker pool.
