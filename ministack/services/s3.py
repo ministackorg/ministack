@@ -5113,6 +5113,9 @@ def _fire_s3_event(
                     "requester": get_account_id(),
                     "source-ip-address": "127.0.0.1",
                 }
+                # AWS leaves the null version out here.
+                if version_id and version_id != "null":
+                    detail["object"]["version-id"] = version_id
                 if reason is not None:
                     detail["reason"] = reason
                 if detail_type == "Object Deleted":
