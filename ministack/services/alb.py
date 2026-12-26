@@ -21,6 +21,7 @@ Supports:
 import asyncio
 import base64
 import contextlib
+import contextvars
 import copy
 import fnmatch
 import json
@@ -33,6 +34,7 @@ import ssl
 import string
 import struct
 import tempfile
+import threading
 import time
 import warnings
 from email.utils import formatdate
@@ -1986,6 +1988,8 @@ def _register_targets(params):
         if t["Id"] not in existing_ids:
             existing.append(t)
             existing_ids.add(t["Id"])
+    if tg_arn in _draining:
+        _draining[tg_arn] = [(t, until) for t, until in _draining[tg_arn] if t["Id"] not in existing_ids]
     return _empty("RegisterTargets")
 
 
@@ -1994,26 +1998,194 @@ def _deregister_targets(params):
     if tg_arn not in _tgs:
         return _error("TargetGroupNotFound", f"Target group '{tg_arn}' not found.")
     to_remove = {t["Id"] for t in _parse_targets_param(params)}
+    tg = _tgs[tg_arn]
+    if tg.get("LoadBalancerArns") and tg.get("TargetType") != "lambda":
+        delay = next((float(a["Value"]) for a in _tg_attrs.get(tg_arn, [])
+                      if a.get("Key") == "deregistration_delay.timeout_seconds"), 300.0)
+        draining = _draining.setdefault(tg_arn, [])
+        draining += [(t, time.time() + delay) for t in _targets.get(tg_arn, []) if t["Id"] in to_remove]
     _targets[tg_arn] = [t for t in _targets.get(tg_arn, []) if t["Id"] not in to_remove]
     return _empty("DeregisterTargets")
+
+
+# DescribeTargetHealth reasons and descriptions as AWS answers them (eu-north-1 captures, 2026-12-25).
+_NOT_IN_USE = ("unused", "Target.NotInUse", "Target group is not configured to receive traffic from the load balancer")
+_NOT_REGISTERED = ("unused", "Target.NotRegistered", "Target is not registered to the target group")
+_REGISTERING = ("initial", "Elb.RegistrationInProgress", "Target registration is in progress")
+_DRAINING = ("draining", "Target.DeregistrationInProgress", "Target deregistration is in progress")
+_CHECKS_DISABLED = ("unavailable", "Target.HealthCheckDisabled", "Health checks are not enabled for this target")
+_TIMED_OUT = ("Target.Timeout", "Request timed out")
+_FAILED = ("Target.FailedHealthChecks", "Health checks failed")
+
+_draining = AccountScopedDict()   # tg_arn -> [(target, drained at)]
+_health = {}                      # (account, tg_arn, target id, port) -> probe state
+_health_lock = threading.Lock()
+_prober = None
+
+
+def _current_draining(tg_arn):
+    now = time.time()
+    kept = [(t, until) for t, until in _draining.get(tg_arn, []) if until > now]
+    if kept:
+        _draining[tg_arn] = kept
+    else:
+        _draining.pop(tg_arn, None)
+    return [t for t, _ in kept]
+
+
+def _probed(tg):
+    """Health checks MiniStack runs itself: HTTP and HTTPS ones on instance and ip targets."""
+    return (tg.get("HealthCheckEnabled", True) and tg.get("TargetType", "instance") in ("instance", "ip")
+            and tg.get("HealthCheckProtocol") in ("HTTP", "HTTPS") and tg.get("ProtocolVersion") != "GRPC")
+
+
+def _health_port(tg, target):
+    port = tg.get("HealthCheckPort") or "traffic-port"
+    return str(target.get("Port", tg.get("Port", 80))) if port == "traffic-port" else str(port)
+
+
+def _code_matches(code, matcher):
+    for part in str(matcher or "200").split(","):
+        low, _, high = part.strip().partition("-")
+        if low.isdigit() and int(low) <= code <= int(high or low):
+            return True
+    return False
+
+
+def _probe(tg, target):
+    """One health check: None when it passes, else (reason, description)."""
+    import http.client
+
+    timeout = float(tg.get("HealthCheckTimeoutSeconds") or 5)
+    host, port = str(target["Id"]), int(_health_port(tg, target))
+    if tg.get("HealthCheckProtocol") == "HTTPS":
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", tg.get("HealthCheckPath") or "/", headers={"User-Agent": "ELB-HealthChecker/2.0"})
+        code = conn.getresponse().status
+    except (TimeoutError, socket.timeout):
+        return _TIMED_OUT
+    except Exception:
+        return _FAILED
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+    if _code_matches(code, (tg.get("Matcher") or {}).get("HttpCode")):
+        return None
+    return "Target.ResponseCodeMismatch", f"Health checks failed with these codes: [{code}]"
+
+
+def _record_probe(key, tg, failure):
+    with _health_lock:
+        state = _health.get(key)
+        if state is None:
+            return
+        state["busy"] = False
+        state["next"] = time.time() + float(tg.get("HealthCheckIntervalSeconds") or 30)
+        if failure is None:
+            state["passed"], state["failed"] = state["passed"] + 1, 0
+            if state["passed"] >= int(tg.get("HealthyThresholdCount") or 5):
+                state["health"] = ("healthy", None, None)
+        else:
+            state["passed"], state["failed"] = 0, state["failed"] + 1
+            if state["failed"] >= int(tg.get("UnhealthyThresholdCount") or 2):
+                state["health"] = ("unhealthy", *failure)
+
+
+def _probe_round(pool):
+    now, live = time.time(), set()
+    for (account, region, tg_arn), tg in _tgs.all_items():
+        if not (tg.get("LoadBalancerArns") and _probed(tg)):
+            continue
+        with request_scope(account, region):
+            targets = list(_targets.get(tg_arn, []))
+        for target in targets:
+            key = (account, tg_arn, target["Id"], _health_port(tg, target))
+            live.add(key)
+            with _health_lock:
+                state = _health.setdefault(key, {"health": _REGISTERING, "passed": 0, "failed": 0,
+                                                 "next": now, "busy": False})
+                if state["busy"] or state["next"] > now:
+                    continue
+                state["busy"] = True
+            pool.submit(lambda key=key, tg=tg, target=target: _record_probe(key, tg, _probe(tg, target)))
+    with _health_lock:
+        for key in [k for k in _health if k not in live]:
+            del _health[key]
+
+
+def _ensure_prober():
+    global _prober
+    with _health_lock:
+        if _prober is not None:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ministack-elbv2-health")
+
+        def loop():
+            while True:
+                try:
+                    _probe_round(pool)
+                except Exception:
+                    logger.exception("ELBv2 health checks failed")
+                time.sleep(1)
+
+        _prober = threading.Thread(target=loop, name="ministack-elbv2-health", daemon=True)
+        _prober.start()
+
+
+def _target_health(tg_arn, tg, target, registered):
+    if not registered:
+        return _NOT_REGISTERED
+    if not tg.get("LoadBalancerArns"):
+        return _NOT_IN_USE
+    if registered == "draining":
+        return _DRAINING
+    if not tg.get("HealthCheckEnabled", True):
+        return _CHECKS_DISABLED
+    if not _probed(tg):
+        return ("healthy", None, None)
+    _ensure_prober()
+    with _health_lock:
+        state = _health.get((get_account_id(), tg_arn, target["Id"], _health_port(tg, target)))
+    return state["health"] if state else _REGISTERING
+
+
+def _target_health_xml(tg_arn, tg, target, registered):
+    lam = tg.get("TargetType") == "lambda"
+    state, reason, description = _target_health(tg_arn, tg, target, registered)
+    zone = "all" if lam else target.get("AvailabilityZone")
+    port = "" if lam else f"<Port>{_esc(str(target.get('Port', tg.get('Port', 80))))}</Port>"
+    return (f"<member><Target><Id>{_esc(str(target['Id']))}</Id>{port}"
+            + (f"<AvailabilityZone>{_esc(zone)}</AvailabilityZone>" if zone and registered else "")
+            + "</Target>"
+            + ("" if lam else f"<HealthCheckPort>{_esc(_health_port(tg, target))}</HealthCheckPort>")
+            + f"<TargetHealth><State>{state}</State>"
+            + (f"<Reason>{reason}</Reason><Description>{_esc(description)}</Description>" if reason else "")
+            + "</TargetHealth></member>")
 
 
 def _describe_target_health(params):
     tg_arn = _p(params, "TargetGroupArn")
     if tg_arn not in _tgs:
         return _error("TargetGroupNotFound", f"Target group '{tg_arn}' not found.")
+    tg = _tgs[tg_arn]
     registered = _targets.get(tg_arn, [])
-    target_filter = {t["Id"] for t in _parse_targets_param(params)}
-    if target_filter:
-        registered = [t for t in registered if t["Id"] in target_filter]
-    default_port = _tgs[tg_arn].get("Port", 80)
-    descs = "".join(
-        f"<member>"
-        f"<Target><Id>{_esc(str(t['Id']))}</Id><Port>{_esc(str(t.get('Port', default_port)))}</Port></Target>"
-        f"<TargetHealth><State>healthy</State></TargetHealth>"
-        f"</member>"
-        for t in registered
-    )
+    draining = _current_draining(tg_arn)
+    wanted = _parse_targets_param(params)
+    if wanted:
+        by_id = {t["Id"]: (t, "draining") for t in draining}
+        by_id.update({t["Id"]: (t, True) for t in registered})
+        found = [by_id.get(t["Id"], (t, False)) for t in wanted]
+    else:
+        found = [(t, True) for t in registered] + [(t, "draining") for t in draining]
+    descs = "".join(_target_health_xml(tg_arn, tg, t, registered_as) for t, registered_as in found)
     return _xml(200, "DescribeTargetHealth",
                 f"<TargetHealthDescriptions>{descs}</TargetHealthDescriptions>")
 
@@ -2958,6 +3130,10 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
         target = random.choice(registered)
         if target_type == "ip":
             target, tg = _network_load_balancer_target(target, tg) or (target, tg)
+        # An HTTP/2 or gRPC target group gets HTTP/2 from an HTTP/2 client (protocol version table).
+        if tg.get("ProtocolVersion") in ("GRPC", "HTTP2") and _client_http_version.get() in ("2", "3"):
+            return await _proxy_h2_target(target, tg, method, raw_path or path,
+                                          headers, body, query_params, raw_query_string)
         return await _proxy_http_target(target, tg, method, raw_path or path,
                                         headers, body, query_params, raw_query_string)
 
@@ -3226,6 +3402,144 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
     return status, out_headers, StreamingResponse(_stream)
 
 
+# Connection-specific fields HTTP/2 forbids (RFC 9113 8.2.2); te survives only as "trailers".
+_H2_DROPPED = frozenset(("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
+                         "content-length", "host"))
+
+
+async def _proxy_h2_target(target, tg, method, path, headers, body, query_params, raw_query_string=None):
+    """Forward over HTTP/2 (TLS with ALPN h2 for an HTTPS target group, else prior knowledge), relaying the
+    response headers, body and trailers, where gRPC sends grpc-status."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    from ministack.core.responses import StreamingResponse
+
+    host = str(target.get("Id", ""))
+    port = int(target.get("Port") or tg.get("Port") or 80)
+    if raw_query_string is None:
+        raw_query_string = urlencode({k: (v if isinstance(v, list) else [v])
+                                      for k, v in (query_params or {}).items()}, doseq=True)
+    tls = str(tg.get("Protocol") or "").upper() == "HTTPS"
+    context = None
+    if tls:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        context.set_alpn_protocols(["h2"])
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=context),
+                                                TARGET_CONNECT_TIMEOUT)
+    except Exception as e:
+        return (502, {"Content-Type": "application/json"},
+                json.dumps({"message": f"Target {host}:{port} connect error: {e}"}).encode())
+
+    conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+    conn.initiate_connection()
+    lowered = {k.lower(): v for k, v in (headers or {}).items()}
+    fields = [(":method", method.upper()), (":scheme", "https" if tls else "http"),
+              (":authority", lowered.get("host") or f"{host}:{port}"),
+              (":path", path + (f"?{raw_query_string}" if raw_query_string else ""))]
+    for name, value in lowered.items():
+        if name in _H2_DROPPED or name.startswith(":") or (name == "te" and value.lower() != "trailers"):
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            fields.append((name, str(item)))
+    data = body if isinstance(body, (bytes, bytearray)) else (body.encode() if body else b"")
+    stream_id = conn.get_next_available_stream_id()
+    conn.send_headers(stream_id, fields, end_stream=not data)
+    pending = bytes(data)
+    events = []
+
+    async def flush():
+        writer.write(conn.data_to_send())
+        await writer.drain()
+
+    async def next_events():
+        """Send what the window allows of the request body, then read the target's next frames."""
+        nonlocal pending
+        while pending:
+            room = min(conn.local_flow_control_window(stream_id), conn.max_outbound_frame_size)
+            if room <= 0:
+                break
+            conn.send_data(stream_id, pending[:room], end_stream=len(pending) <= room)
+            pending = pending[room:]
+        await flush()
+        chunk = await asyncio.wait_for(reader.read(65536), TARGET_IDLE_TIMEOUT)
+        if not chunk:
+            raise ConnectionError("target closed the connection")
+        events.extend(conn.receive_data(chunk))
+        await flush()
+
+    def close():
+        with contextlib.suppress(Exception):
+            writer.close()
+
+    try:
+        response = None
+        while response is None:
+            if not events:
+                await next_events()
+            event = events.pop(0)
+            if isinstance(event, h2.events.ResponseReceived) and event.stream_id == stream_id:
+                response = event
+            elif isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                raise ConnectionError(f"target ended the stream: {event}")
+    except Exception as e:
+        close()
+        return (502, {"Content-Type": "application/json"},
+                json.dumps({"message": f"Target {host}:{port} error: {e}"}).encode())
+
+    status = int(dict(response.headers).get(":status", "502"))
+    out_headers = {}
+    for name, value in response.headers:
+        if not name.startswith(":"):
+            out_headers.setdefault(name, []).append(value)
+    out_headers = {name: values[0] if len(values) == 1 else values for name, values in out_headers.items()}
+    out_headers["date"] = formatdate(usegmt=True)
+    ended = response.stream_ended is not None
+
+    async def _stream(send, receive):
+        disconnected = asyncio.create_task(_await_http_disconnect(receive))
+        trailers = []
+        complete = ended
+        try:
+            while not complete:
+                if not events:
+                    reading = asyncio.create_task(next_events())
+                    done, _ = await asyncio.wait({reading, disconnected}, return_when=asyncio.FIRST_COMPLETED)
+                    if disconnected in done:
+                        reading.cancel()
+                        return
+                    reading.result()
+                    continue
+                event = events.pop(0)
+                if getattr(event, "stream_id", stream_id) != stream_id:
+                    continue
+                if isinstance(event, h2.events.DataReceived):
+                    conn.acknowledge_received_data(event.flow_controlled_length, stream_id)
+                    if event.data:
+                        await send({"type": "http.response.body", "body": event.data, "more_body": True})
+                elif isinstance(event, h2.events.TrailersReceived):
+                    trailers = list(event.headers)
+                elif isinstance(event, h2.events.StreamEnded):
+                    complete = True
+                elif isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                    return
+        except Exception:
+            logger.exception("ALB target %s:%s HTTP/2 stream failed", host, port)
+            return
+        finally:
+            disconnected.cancel()
+            close()
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        await send({"type": "http.response.trailers", "more_trailers": False,
+                    "headers": [(k.encode(), v.encode()) for k, v in trailers]})
+
+    return status, out_headers, StreamingResponse(_stream, trailers=True)
+
+
 # ---------------------------------------------------------------------------
 # Data-plane: main dispatcher
 # ---------------------------------------------------------------------------
@@ -3358,11 +3672,18 @@ def listeners_of(lb):
         return [l for l in _listeners.values() if l["LoadBalancerArn"] == lb["LoadBalancerArn"]]
 
 
+_client_http_version = contextvars.ContextVar("alb_client_http_version", default="1.1")
+
+
 async def dispatch_request(lb, method, path, headers, body, query_params, port=80, client_ip=None,
-                           raw_query_string=None, raw_path=None, client_cert=None):
-    with _lb_scope(lb):
-        return await _dispatch_request(lb, method, path, headers, body, query_params, port, client_ip,
-                                       raw_query_string, raw_path, client_cert)
+                           raw_query_string=None, raw_path=None, client_cert=None, http_version="1.1"):
+    token = _client_http_version.set(http_version)
+    try:
+        with _lb_scope(lb):
+            return await _dispatch_request(lb, method, path, headers, body, query_params, port, client_ip,
+                                           raw_query_string, raw_path, client_cert)
+    finally:
+        _client_http_version.reset(token)
 
 
 async def _dispatch_request(lb, method, path, headers, body, query_params, port, client_ip,
@@ -3783,6 +4104,9 @@ def reset():
     _listeners.clear()
     _rules.clear()
     _targets.clear()
+    _draining.clear()
+    with _health_lock:
+        _health.clear()
     _tags.clear()
     _lb_attrs.clear()
     _tg_attrs.clear()

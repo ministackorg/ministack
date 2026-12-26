@@ -1071,7 +1071,7 @@ def _xml_body(root: Element) -> bytes:
     return XML_DECL + b"\n" + tostring(root, encoding="unicode").encode("utf-8")
 
 
-def _error(code: str, message: str, status: int, resource: str = "",
+def _error(code: str, message: str, status: int, resource: str | None = "",
            extra: dict[str, str] | None = None, headers: dict | None = None) -> tuple:
     """S3 error document. ``extra`` adds error-specific elements after
     ``<Resource>`` (``<Region>``, ``<Endpoint>``, ``<BucketName>``…) and
@@ -1079,7 +1079,8 @@ def _error(code: str, message: str, status: int, resource: str = "",
     root = Element("Error")
     SubElement(root, "Code").text = code
     SubElement(root, "Message").text = message
-    SubElement(root, "Resource").text = resource
+    if resource is not None:
+        SubElement(root, "Resource").text = resource
     for tag, text in (extra or {}).items():
         SubElement(root, tag).text = text
     SubElement(root, "RequestId").text = new_uuid()
@@ -1783,16 +1784,30 @@ def format_head_response(path: str, headers: dict, response: tuple) -> tuple:
     return status, response_headers, b""
 
 
+def _authentication_error(signature, headers: dict) -> tuple | None:
+    """S3's answer to a header-signed request that fails authentication, or None; IAM skips it afterwards."""
+    from ministack.core.iam_actions import _auth_failure
+    from ministack.core.iam_evaluator import AuthError, authenticate
+
+    denied = authenticate(signature.access_key_id, get_account_id())
+    if not isinstance(denied, AuthError):
+        return None
+    code, status, message = _auth_failure("s3", denied.code, denied.message, headers)
+    fields = denied.details
+    if code == "InvalidAccessKeyId":
+        fields = {"AWSAccessKeyId": signature.access_key_id}
+    return _object_error(code, message, status, **fields)
+
+
 def validate_write_request(method: str, path: str, headers: dict, query_params: dict) -> tuple | None:
-    """Before IAM, the encryption and upload-id answers S3 gives ahead of any authorization.
+    """Before IAM, a failed authentication and the encryption and upload-id answers S3 gives ahead of authorization.
 
     Recorded on AWS, us-east-2, under a bucket policy denying PutObject, an identity policy without an S3
     allow and an explicit identity deny: PutObject, CopyObject and CreateMultipartUpload answer the SSE
     header errors and KMS's refusal of the key, UploadPart and CompleteMultipartUpload answer NoSuchUpload
-    for an unknown upload.  Only an authenticated request for an existing bucket; the rest keep their
+    for an unknown upload.  Those need an authenticated request for an existing bucket; the rest keep their
     paths.
     """
-    from ministack.core.iam_evaluator import AuthError, authenticate
     from ministack.core.sigv4 import parse_header_signature
 
     bucket, key = _parse_bucket_key(path, headers)
@@ -1801,9 +1816,10 @@ def validate_write_request(method: str, path: str, headers: dict, query_params: 
     if _write_operation(method, headers, query_params) is None:
         return None
     signature = parse_header_signature(headers)
-    if isinstance(signature, tuple) or isinstance(authenticate(signature.access_key_id, get_account_id()), AuthError):
-        return None  # The shared malformed-signature and authentication answers.
-    return write_request_error(method, bucket, key, headers, query_params)
+    if isinstance(signature, tuple):
+        return None  # Keep the shared malformed-signature handling.
+    return (_authentication_error(signature, headers)
+            or write_request_error(method, bucket, key, headers, query_params))
 
 
 def _write_operation(method: str, headers: dict, query_params: dict) -> str | None:
@@ -1863,8 +1879,6 @@ def validate_object_request(method: str, path: str, headers: dict, query_params:
     bucket's home; PUT, HEAD and DELETE check the home first. Copy, multipart, presigned and
     subresource requests keep their existing validation paths.
     """
-    from ministack.core.iam_actions import _auth_failure
-    from ministack.core.iam_evaluator import AuthError, authenticate
     from ministack.core.sigv4 import parse_header_signature
 
     bucket, key = _parse_bucket_key(path, headers)
@@ -1903,13 +1917,9 @@ def validate_object_request(method: str, path: str, headers: dict, query_params:
                 "AuthorizationHeaderMalformed", "The authorization header is malformed; "
                 f"the region '{signature.region}' is wrong; expecting '{endpoint_region}'", 400, Region=endpoint_region,
             )
-    denied = authenticate(signature.access_key_id, get_account_id())
-    if isinstance(denied, AuthError):
-        code, status, message = _auth_failure("s3", denied.code, denied.message, headers)
-        fields = denied.details
-        if code == "InvalidAccessKeyId":
-            fields = {"AWSAccessKeyId": signature.access_key_id}
-        return _object_error(code, message, status, **fields)
+    denied = _authentication_error(signature, headers)
+    if denied is not None:
+        return denied
     if record is None:
         return _object_error("NoSuchBucket", "The specified bucket does not exist", 404, BucketName=bucket)
     return None
@@ -3624,6 +3634,8 @@ def _get_bucket_versioning(name: str):
     status = _bucket_versioning.get(name)
     if status:
         SubElement(root, "Status").text = status
+    if _bucket_object_lock.get(name):
+        SubElement(root, "MfaDelete").text = "Disabled"
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 
 
@@ -3807,14 +3819,6 @@ def _get_bucket_lifecycle(name: str):
                     xml += f"<Date>{t['Date']}</Date>"
                 xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
                 xml += "</Transition>"
-            for t in rule.get("NoncurrentVersionTransitions", []):
-                xml += "<NoncurrentVersionTransition>"
-                if "NoncurrentDays" in t:
-                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
-                if "NewerNoncurrentVersions" in t:
-                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
-                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
-                xml += "</NoncurrentVersionTransition>"
             if "Expiration" in rule:
                 exp = rule["Expiration"]
                 xml += "<Expiration>"
@@ -3825,6 +3829,14 @@ def _get_bucket_lifecycle(name: str):
                 if "ExpiredObjectDeleteMarker" in exp:
                     xml += f"<ExpiredObjectDeleteMarker>{str(exp['ExpiredObjectDeleteMarker']).lower()}</ExpiredObjectDeleteMarker>"
                 xml += "</Expiration>"
+            for t in rule.get("NoncurrentVersionTransitions", []):
+                xml += "<NoncurrentVersionTransition>"
+                if "NoncurrentDays" in t:
+                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
+                if "NewerNoncurrentVersions" in t:
+                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
+                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
+                xml += "</NoncurrentVersionTransition>"
             if "NoncurrentVersionExpiration" in rule:
                 nve = rule["NoncurrentVersionExpiration"]
                 xml += "<NoncurrentVersionExpiration>"
@@ -7756,6 +7768,8 @@ def _delete_object_annotation(bucket_name: str, key: str, headers: dict, query_p
 # Object Lock
 # ---------------------------------------------------------------------------
 
+_OBJECT_LOCK_VERSIONING_REQUIRED = "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration"
+
 
 def _get_object_lock_configuration(bucket_name: str):
     bucket = _ensure_bucket(bucket_name)
@@ -7768,7 +7782,8 @@ def _get_object_lock_configuration(bucket_name: str):
             "ObjectLockConfigurationNotFoundError",
             "Object Lock configuration does not exist for this bucket",
             404,
-            f"/{bucket_name}",
+            resource=None,
+            extra={"BucketName": bucket_name},
         )
 
     root = Element("ObjectLockConfiguration", xmlns=S3_NS)
@@ -7794,7 +7809,7 @@ def _put_object_lock_configuration(bucket_name: str, body: bytes):
     if versioning != "Enabled":
         return _error(
             "InvalidBucketState",
-            "Versioning must be 'Enabled' on the bucket to apply a Object Lock configuration",
+            _OBJECT_LOCK_VERSIONING_REQUIRED,
             409,
             f"/{bucket_name}",
         )

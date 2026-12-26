@@ -33,6 +33,7 @@ Container execution: if Docker socket is available, RunTask actually runs contai
 
 import base64
 import copy
+import io
 import ipaddress
 import json
 import logging
@@ -40,6 +41,7 @@ import math
 import os
 import re
 import secrets
+import tarfile
 import threading
 import time
 import uuid
@@ -1971,6 +1973,12 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["volumes"] = binds
     if cap_add:
         kwargs["cap_add"] = cap_add
+    if cdef.get("readonlyRootFilesystem"):
+        kwargs["read_only"] = True
+    if cdef.get("memory"):
+        kwargs["mem_limit"] = f"{int(cdef['memory'])}m"
+    if (cdef.get("healthCheck") or {}).get("command"):
+        kwargs["healthcheck"] = _docker_healthcheck(cdef["healthCheck"])
     if td.get("pidMode") == "host":
         kwargs["pid_mode"] = "host"
     if host_mode:
@@ -1988,6 +1996,25 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["platform"] = docker_platform
 
     return kwargs
+
+
+def _docker_healthcheck(check):
+    """An ECS healthCheck as Docker's, with ECS's defaults (API_HealthCheck)."""
+    seconds = 1_000_000_000
+    return {"test": list(check["command"]), "interval": int(check.get("interval") or 30) * seconds,
+            "timeout": int(check.get("timeout") or 5) * seconds, "retries": int(check.get("retries") or 3),
+            "start_period": int(check.get("startPeriod") or 0) * seconds}
+
+
+_DOCKER_HEALTH = {"healthy": "HEALTHY", "unhealthy": "UNHEALTHY"}
+
+
+def _task_health(statuses, essentials):
+    """UNHEALTHY if an essential container is, else UNKNOWN if one is, else HEALTHY (API_HealthCheck)."""
+    essential = [s for i, s in enumerate(statuses) if i >= len(essentials) or essentials[i]]
+    if "UNHEALTHY" in essential:
+        return "UNHEALTHY"
+    return "UNKNOWN" if not essential or "UNKNOWN" in essential else "HEALTHY"
 
 
 _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
@@ -2194,6 +2221,65 @@ def _start_awslogs_forwarder(container, cdef, task_id):
         name=f"ministack-ecs-awslogs-{task_id[:8]}-{cdef.get('name', 'container')}",
     )
     thread.start()
+
+
+_FIRELENS_PORT = 24224
+_FIRELENS_CONFIG_PATH = "fluent-bit/etc/fluent-bit.conf"
+
+
+def _firelens_router(td):
+    for cdef in td.get("containerDefinitions", []):
+        if (cdef.get("firelensConfiguration") or {}).get("type") == "fluentbit":
+            return cdef
+    return None
+
+
+def _firelens_containers(td):
+    return [c for c in td.get("containerDefinitions", [])
+            if (c.get("logConfiguration") or {}).get("logDriver") == "awsfirelens"]
+
+
+def _firelens_secret_env(td):
+    """The router's variables for the `secretOptions` its generated configuration refers to."""
+    env = {}
+    for cdef in _firelens_containers(td):
+        options = _resolve_container_secrets({"secrets": cdef["logConfiguration"].get("secretOptions") or []})
+        env.update({f"{name}_{cdef['name']}": value for name, value in options.items()})
+    return env
+
+
+def _firelens_config(td, task_arn, cluster_arn):
+    """The fluent-bit configuration ECS generates for a task's log router."""
+    lines = ["[INPUT]", "    Name forward", "    Listen 0.0.0.0", f"    Port {_FIRELENS_PORT}", "",
+             "[FILTER]", "    Name record_modifier", "    Match *",
+             f"    Record ecs_cluster {cluster_arn.rsplit('/', 1)[-1]}",
+             f"    Record ecs_task_arn {task_arn}",
+             f"    Record ecs_task_definition {td['family']}:{td['revision']}", ""]
+    for cdef in _firelens_containers(td):
+        name = cdef["name"]
+        options = dict(cdef["logConfiguration"].get("options") or {})
+        options.pop("log-driver-buffer-limit", None)
+        for option, rule in (("include-pattern", "Regex"), ("exclude-pattern", "Exclude")):
+            if option in options:
+                lines += ["[FILTER]", "    Name grep", f"    Match {name}-firelens*",
+                          f"    {rule} log {options.pop(option)}", ""]
+        for secret in cdef["logConfiguration"].get("secretOptions") or []:
+            options[secret["name"]] = f"${{{secret['name']}_{name}}}"
+        lines += ["[FILTER]", "    Name modify", f"    Match {name}-firelens*", f"    Set container_name {name}", ""]
+        if options:
+            lines += ["[OUTPUT]", f"    Match {name}-firelens*", *(f"    {k} {v}" for k, v in options.items()), ""]
+    return "\n".join(lines)
+
+
+def _firelens_archive(config):
+    """The configuration as a tar for put_archive: no host path is shared with the daemon."""
+    data = config.encode()
+    entry = tarfile.TarInfo(_FIRELENS_CONFIG_PATH)
+    entry.size = len(data)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as bundle:
+        bundle.addfile(entry, io.BytesIO(data))
+    return archive.getvalue()
 
 
 class _SecretResolutionError(Exception):
@@ -2502,7 +2588,8 @@ def _attach_started_container(task, container, index, metadata_token, ecs_networ
     with resource_lock("ecs-task", task_arn):
         if not _task_is_active(task_arn, task):
             return False
-        task.setdefault("_docker_ids", []).append(container_id)
+        position = sum(1 for c in task.get("containers", [])[:index] if c.get("runtimeId"))
+        task.setdefault("_docker_ids", []).insert(position, container_id)
         if index < len(task.get("containers", [])):
             task["containers"][index]["runtimeId"] = container_id[:12]
             task["containers"][index]["lastStatus"] = "RUNNING"
@@ -2650,13 +2737,33 @@ def _load_held_image(docker_client, image, platform, principal_arn=None):
     return loaded
 
 
+def _run_container(docker_client, image, run_kwargs, archive=None):
+    """`containers.run`, with *archive* unpacked into the container before it starts."""
+    if archive is None:
+        return docker_client.containers.run(image, **run_kwargs)
+    from docker.errors import ImageNotFound
+    try:
+        container = docker_client.containers.create(image, **run_kwargs)
+    except ImageNotFound:
+        docker_client.images.pull(image, platform=run_kwargs.get("platform"))
+        container = docker_client.containers.create(image, **run_kwargs)
+    try:
+        container.put_archive("/", archive)
+        container.start()
+    except Exception:
+        _remove_docker_container(docker_client, container)
+        raise
+    return container
+
+
 def _run_docker_container(
         docker_client, cdef, run_kwargs, *, refresh_image=False, allow_cached=True,
-        cache_image=None, fallback_image=None, auth_config=None, execution_role=None):
+        cache_image=None, fallback_image=None, auth_config=None, execution_role=None,
+        archive=None):
     def run():
         held = _load_held_image(docker_client, cdef["image"], run_kwargs.get("platform"), execution_role)
         if held:
-            return docker_client.containers.run(held, **run_kwargs)
+            return _run_container(docker_client, held, run_kwargs, archive)
         create_image = cdef["image"]
         if refresh_image:
             try:
@@ -2688,7 +2795,7 @@ def _run_docker_container(
                     break
                 else:
                     raise _ImagePullError(str(exc)) from exc
-        return docker_client.containers.run(create_image, **run_kwargs)
+        return _run_container(docker_client, create_image, run_kwargs, archive)
 
     container = None
     try:
@@ -2805,7 +2912,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             _cleanup_task_resources(task, docker_client)
             return
 
-    for i, cdef in enumerate(td.get("containerDefinitions", [])):
+    router = _firelens_router(td) if holder is not None else None
+    for i, cdef in sorted(enumerate(td.get("containerDefinitions", [])), key=lambda pair: pair[1] is not router):
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
         if not active:
@@ -2821,6 +2929,8 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         }
         env = {e["name"]: e["value"] for e in cdef.get("environment", [])}
         env.update(_resolve_container_secrets(cdef))
+        if cdef is router:
+            env.update(_firelens_secret_env(td))
         env.update(env_override)
 
         _fill_pull_through(cdef, td, docker_client)
@@ -2872,6 +2982,13 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             for key in ("network", "ports", "extra_hosts"):
                 run_kwargs.pop(key, None)
             run_kwargs["network_mode"] = f"container:{net_container.id}"
+        archive = None
+        if cdef is router:
+            archive = _firelens_archive(_firelens_config(td, task_arn, cluster_arn))
+        elif router is not None and cdef in _firelens_containers(td):
+            run_kwargs["log_config"] = {"type": "fluentd", "config": {
+                "fluentd-address": f"{_task_ip(task)}:{_FIRELENS_PORT}", "fluentd-async": "true",
+                "tag": f"{cdef['name']}-firelens-{task_id}"}}
 
         with resource_lock("ecs-task", task_arn):
             active = _task_is_active(task_arn, task)
@@ -2888,6 +3005,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
             fallback_image=cdef["image"] if digest and "@" not in cdef["image"] else None,
             auth_config=_resolve_repository_credentials(cdef) if deployment else None,
             execution_role=td.get("executionRoleArn"),
+            archive=archive,
         )
 
         if not _attach_started_container(
@@ -3072,6 +3190,10 @@ def _run_task(data):
                 bool(container.get("essential", True))
                 for container in td.get("containerDefinitions", [])
             ],
+            "_container_health_checks": [
+                index for index, container in enumerate(td.get("containerDefinitions", []))
+                if (container.get("healthCheck") or {}).get("command")
+            ],
             "_container_stop_timeouts": [
                 container.get("stopTimeout") or 30
                 for container in td.get("containerDefinitions", [])
@@ -3195,6 +3317,7 @@ def _maybe_mark_stopped(task, docker_client=None):
             return
         docker_ids = list(task["_docker_ids"])
         essentials = list(task.get("_container_essentials") or [])
+        checked = set(task.get("_container_health_checks") or [])
 
     docker_client = docker_client or _get_docker()
     if not docker_client:
@@ -3214,6 +3337,10 @@ def _maybe_mark_stopped(task, docker_client=None):
                 pass
             if getattr(container, "status", None) != "exited":
                 all_stopped = False
+                health = (container.attrs.get("State") or {}).get("Health") or {}
+                with resource_lock("ecs-task", task_arn):
+                    if index < len(task.get("containers", [])) and index in checked:
+                        task["containers"][index]["healthStatus"] = _DOCKER_HEALTH.get(health.get("Status"), "UNKNOWN")
                 continue
             result = container.wait()
             container_exit_code = result.get("StatusCode", 0)
@@ -3233,6 +3360,10 @@ def _maybe_mark_stopped(task, docker_client=None):
         if index >= len(essentials) or essentials[index]:
             essential_exited = True
 
+    with resource_lock("ecs-task", task_arn):
+        if _task_is_active(task_arn, task) and task.get("lastStatus") == "RUNNING":
+            task["healthStatus"] = _task_health(
+                [c.get("healthStatus", "UNKNOWN") for c in task.get("containers", [])], essentials)
     if not essential_exited and not all_stopped:
         return
 

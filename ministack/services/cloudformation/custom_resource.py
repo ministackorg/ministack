@@ -141,11 +141,13 @@ def invoke_custom_resource(
 
     event_obj = register_token(token)
 
+    # CloudFormation invokes the function asynchronously, so a function error
+    # is retried by Lambda (MaximumRetryAttempts, default 2) with the same event.
     try:
         exec_record = _lambda_svc._execution_record_for_config(func_record, func_config)
-        _lambda_svc._execute_function_with_config_scope(exec_record, cfn_event)
+        _lambda_svc.invoke_async_with_retry(exec_record, cfn_event)
     except Exception as exc:
-        logger.warning("Custom resource Lambda raised synchronously: %s", exc)
+        logger.warning("Custom resource Lambda could not be invoked: %s", exc)
 
     signalled = event_obj.wait(timeout=service_timeout)
 

@@ -1688,7 +1688,7 @@ def test_scheduler_round_trip():
 
 def test_scheduler_restart_keeps_the_last_run(monkeypatch):
     """A completed at() schedule does not run again after a restart, a rate() schedule runs one interval after
-    its last run, and a cron() schedule does not make up for the runs it missed."""
+    its last run was due, and a cron() schedule does not make up for the runs it missed."""
     from ministack.core.responses import get_region, set_request_region
     from ministack.services import eventbridge
 
@@ -1729,7 +1729,8 @@ def test_scheduler_restart_keeps_the_last_run(monkeypatch):
 
         _round_trip_dict(mod, "scheduler")
         assert tick(7300) == ["due-while-down", "hourly"]
-        assert tick(10810) == ["cron"]
+        assert tick(10790) == []
+        assert tick(10810) == ["cron", "hourly"]
     finally:
         mod.reset()
         set_request_region(original_region)
@@ -1879,6 +1880,19 @@ def test_mwaa_restore_preserves_resource_region_outside_boot_scope(
         mod.reset()
         set_request_account_id(original_account)
         set_request_region(original_region)
+
+
+def test_dynamodb_stream_records_round_trip():
+    """Lambda and Pipes persist their read positions, so the stream records they index outlive a restart too."""
+    def populate(mod):
+        mod._stream_records["orders"] = [{"eventID": "read"}, {"eventID": "unread"}]
+        mod._stream_trimmed["orders"] = 3
+
+    def observe(mod):
+        assert mod.stream_records_since("orders", 4, 10) == [{"eventID": "unread"}]
+        assert mod.stream_end_position("orders") == 5
+
+    _round_trip("dynamodb", "dynamodb", populate, observe)
 
 
 def test_pipes_round_trip():
