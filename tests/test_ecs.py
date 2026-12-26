@@ -481,6 +481,43 @@ def test_ecs_run_task_metadata_v4(ecs):
 
 @requires_ecs_docker
 @pytest.mark.data_plane
+def test_ecs_container_settings_and_health_checks_reach_docker(ecs):
+    import docker
+    client = docker.from_env()
+    ecs.create_cluster(clusterName="health-c")
+    ecs.register_task_definition(
+        family="health-td", networkMode="bridge", requiresCompatibilities=["EC2"],
+        containerDefinitions=[
+            {"name": "ok", "image": "alpine:3", "memory": 64, "readonlyRootFilesystem": True, "essential": True,
+             "command": ["sleep", "300"], "healthCheck": {"command": ["CMD-SHELL", "true"], "interval": 5}},
+            {"name": "bad", "image": "alpine:3", "memory": 64, "essential": True, "command": ["sleep", "300"],
+             "healthCheck": {"command": ["CMD-SHELL", "exit 1"], "interval": 5, "retries": 1}},
+            {"name": "plain", "image": "alpine:3", "memory": 64, "essential": False, "command": ["sleep", "300"]}],
+    )
+    task_arn = ecs.run_task(cluster="health-c", taskDefinition="health-td", launchType="EC2")["tasks"][0]["taskArn"]
+    prefix = f"ministack-ecs-{task_arn.rsplit('/', 1)[-1][:8]}"
+
+    def task():
+        return ecs.describe_tasks(cluster="health-c", tasks=[task_arn])["tasks"][0]
+
+    def health():
+        return {c["name"]: c.get("healthStatus") for c in task()["containers"]}
+
+    try:
+        _wait_until(lambda: health() == {"ok": "HEALTHY", "bad": "UNHEALTHY", "plain": "UNKNOWN"}, timeout=120)
+        assert task()["healthStatus"] == "UNHEALTHY"
+        attrs = client.containers.get(f"{prefix}-ok").attrs
+        assert attrs["HostConfig"]["ReadonlyRootfs"] is True
+        assert attrs["HostConfig"]["Memory"] == 64 * 1024 * 1024
+        assert attrs["Config"]["Healthcheck"] == {"Test": ["CMD-SHELL", "true"], "Interval": 5_000_000_000,
+                                                  "Timeout": 5_000_000_000, "Retries": 3}
+        assert client.containers.get(f"{prefix}-plain").attrs["HostConfig"]["ReadonlyRootfs"] is False
+    finally:
+        ecs.stop_task(cluster="health-c", task=task_arn)
+
+
+@requires_ecs_docker
+@pytest.mark.data_plane
 def test_ecs_awsvpc_task_reads_its_role_from_the_relative_uri(ecs):
     import docker
     client = docker.from_env()

@@ -735,6 +735,31 @@ def test_sns_fifo_dedup_passthrough(sns, sqs):
     attrs = msg.get("Attributes", {})
     assert attrs.get("MessageGroupId") == "grp-1"
 
+def test_sns_fifo_envelope_carries_the_sequence_number_and_no_signature(sns, sqs):
+    # AWS capture, eu-north-1: the FIFO envelope has the Publish SequenceNumber and no signature fields.
+    topic_arn = sns.create_topic(Name="intg-sns-fifo-env.fifo", Attributes={"FifoTopic": "true"})["TopicArn"]
+    q_url = sqs.create_queue(QueueName="intg-sns-fifo-env-q.fifo", Attributes={"FifoQueue": "true"})["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    sqs.set_queue_attributes(QueueUrl=q_url, Attributes={"Policy": json.dumps(sqs_policy_allow_sns(q_arn, topic_arn))})
+    sns.subscribe(TopicArn=topic_arn, Protocol="sqs", Endpoint=q_arn)
+
+    published = [sns.publish(TopicArn=topic_arn, Message="one", Subject="subj", MessageGroupId="g",
+                             MessageDeduplicationId="env-1")["SequenceNumber"]]
+    published += [r["SequenceNumber"] for r in sns.publish_batch(TopicArn=topic_arn, PublishBatchRequestEntries=[
+        {"Id": "b", "Message": "two", "MessageGroupId": "g", "MessageDeduplicationId": "env-2"}])["Successful"]]
+
+    bodies = []
+    while len(bodies) < 2:
+        msgs = sqs.receive_message(QueueUrl=q_url, MaxNumberOfMessages=10, WaitTimeSeconds=2).get("Messages", [])
+        assert msgs
+        bodies += [json.loads(m["Body"], object_pairs_hook=list) for m in msgs]
+    assert [k for k, _ in bodies[0]] == ["Type", "MessageId", "SequenceNumber", "TopicArn", "Subject", "Message",
+                                         "Timestamp", "UnsubscribeURL"]
+    assert [k for k, _ in bodies[1]] == ["Type", "MessageId", "SequenceNumber", "TopicArn", "Message",
+                                         "Timestamp", "UnsubscribeURL"]
+    assert [dict(b)["SequenceNumber"] for b in bodies] == published
+
+
 def test_sns_to_sqs_fanout(sns, sqs):
     """SNS publish fans out to multiple SQS subscribers."""
     topic_arn = sns.create_topic(Name="intg-fanout-topic")["TopicArn"]

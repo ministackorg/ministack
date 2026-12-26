@@ -1544,7 +1544,12 @@ def authenticate(access_key_id: str, account_id: str) -> AuthError | ResolvedCre
     else:
         skewed = request_time_failure(signature)
         if skewed:
-            return AuthError(*skewed)
+            details = {}
+            if signature.service == "s3":
+                details = {"RequestTime": signature.amz_date,
+                           "ServerTime": _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                           "MaxAllowedSkewMilliseconds": "900000"}
+            return AuthError(*skewed, details=details)
     if signature.region_set is not None and signature.service != "s3" and not region_set_covers(
             signature.region_set, get_region()):
         # A region set without the region serving the request is refused like an unknown key; S3 checks its own.

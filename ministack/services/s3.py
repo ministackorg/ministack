@@ -1785,10 +1785,7 @@ def format_head_response(path: str, headers: dict, response: tuple) -> tuple:
 
 
 def _authentication_error(signature, headers: dict) -> tuple | None:
-    """S3's answer to a header-signed request whose credentials, signing time or signature fail, or None.
-
-    authenticate() checks a request once and IAM enforcement then skips it, so the caller must return this answer.
-    """
+    """S3's answer to a header-signed request that fails authentication, or None; IAM skips it afterwards."""
     from ministack.core.iam_actions import _auth_failure
     from ministack.core.iam_evaluator import AuthError, authenticate
 
@@ -3822,14 +3819,6 @@ def _get_bucket_lifecycle(name: str):
                     xml += f"<Date>{t['Date']}</Date>"
                 xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
                 xml += "</Transition>"
-            for t in rule.get("NoncurrentVersionTransitions", []):
-                xml += "<NoncurrentVersionTransition>"
-                if "NoncurrentDays" in t:
-                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
-                if "NewerNoncurrentVersions" in t:
-                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
-                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
-                xml += "</NoncurrentVersionTransition>"
             if "Expiration" in rule:
                 exp = rule["Expiration"]
                 xml += "<Expiration>"
@@ -3840,6 +3829,14 @@ def _get_bucket_lifecycle(name: str):
                 if "ExpiredObjectDeleteMarker" in exp:
                     xml += f"<ExpiredObjectDeleteMarker>{str(exp['ExpiredObjectDeleteMarker']).lower()}</ExpiredObjectDeleteMarker>"
                 xml += "</Expiration>"
+            for t in rule.get("NoncurrentVersionTransitions", []):
+                xml += "<NoncurrentVersionTransition>"
+                if "NoncurrentDays" in t:
+                    xml += f"<NoncurrentDays>{t['NoncurrentDays']}</NoncurrentDays>"
+                if "NewerNoncurrentVersions" in t:
+                    xml += f"<NewerNoncurrentVersions>{t['NewerNoncurrentVersions']}</NewerNoncurrentVersions>"
+                xml += f"<StorageClass>{t.get('StorageClass', 'STANDARD_IA')}</StorageClass>"
+                xml += "</NoncurrentVersionTransition>"
             if "NoncurrentVersionExpiration" in rule:
                 nve = rule["NoncurrentVersionExpiration"]
                 xml += "<NoncurrentVersionExpiration>"

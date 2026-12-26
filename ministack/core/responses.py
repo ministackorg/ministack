@@ -662,10 +662,12 @@ class StreamingResponse:
     final frame unsent so the client sees a truncated response.
     """
 
-    __slots__ = ("runner",)
+    __slots__ = ("runner", "trailers")
 
-    def __init__(self, runner):
+    def __init__(self, runner, trailers=False):
+        # trailers: the runner ends with an http.response.trailers message (HTTP/2 only).
         self.runner = runner
+        self.trailers = trailers
 
 
 # ---------------------------------------------------------------------------
