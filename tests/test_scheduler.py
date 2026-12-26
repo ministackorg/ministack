@@ -1102,6 +1102,87 @@ def test_scheduler_scheduled_time_after_a_schedule_starts_over(tick, created_sta
     assert tick(80) == []
 
 
+@pytest.fixture
+def queues(monkeypatch):
+    """Two empty queues, "target" and "dlq", and what a consumer reads from them in the test's own process."""
+    from ministack.services import sqs
+
+    sqs.reset()
+    for name in ("target", "dlq"):
+        sqs._act_create_queue({"QueueName": name}, "")
+
+    def _tick(second):
+        monkeypatch.setattr(scheduler_mod.time, "time", lambda: float(second))
+        scheduler_mod._tick_schedules()
+        read = {}
+        for name in ("target", "dlq"):
+            queue = sqs._queue_by_arn(f"arn:aws:sqs:us-east-1:000000000000:{name}")
+            read[name] = [(m["body"], {k: v["StringValue"] for k, v in m["message_attributes"].items()})
+                          for m in queue["messages"]]
+            queue["messages"].clear()
+        return read
+
+    yield _tick
+    sqs.reset()
+
+
+@pytest.mark.parametrize("created_by", ["CreateSchedule", "stack"])
+@pytest.mark.parametrize("retry_policy, exhausted", [
+    ({"MaximumRetryAttempts": 0}, {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts"}),
+    (None, {}),
+])
+def test_scheduler_missing_queue_goes_to_the_dead_letter_queue(queues, created_by, retry_policy, exhausted):
+    """Observed on AWS (us-east-1, 2026-12-23): with either retry policy, one message arrived, without retries.
+    Its body was the SendMessage call and its attributes were these."""
+    from ministack.services.cloudformation import provisioners
+    from ministack.services.sqs import _queue_url
+
+    props = _schedule_props("rate(1 hour)", "<aws.scheduler.scheduled-time> <aws.scheduler.execution-id>")
+    props["Target"].update(Arn="arn:aws:sqs:us-east-1:000000000000:missing",
+                           DeadLetterConfig={"Arn": "arn:aws:sqs:us-east-1:000000000000:dlq"})
+    if retry_policy:
+        props["Target"]["RetryPolicy"] = retry_policy
+    queues(0)
+    if created_by == "stack":
+        provisioners._scheduler_schedule_create("Job", {"Name": "job", **props}, "stack")
+    else:
+        assert _request("POST", "/schedules/job", props)[0] == 200
+
+    read = queues(10)
+    assert read["target"] == []
+    [(body, attributes)] = read["dlq"]
+    execution_id = attributes.pop("EXECUTION_ID")
+    assert str(uuid.UUID(execution_id)) == execution_id
+    assert body == (f'{{"MessageBody":"1970-01-01T00:00:00Z {execution_id}",'
+                    f'"QueueUrl":"{_queue_url("missing")}"}}')
+    assert attributes == {
+        "CONTAINS_INVALID_PAYLOAD": "false",
+        "ERROR_CODE": "AWS.SimpleQueueService.NonExistentQueue",
+        "ERROR_MESSAGE": "The specified queue does not exist.",
+        "IS_PAYLOAD_TRUNCATED": "false",
+        "RETRY_ATTEMPTS": "0",
+        "SCHEDULED_TIME": "1970-01-01T00:00:00Z",
+        "SCHEDULE_ARN": "arn:aws:scheduler:us-east-1:000000000000:schedule/default/job",
+        "TARGET_ARN": "arn:aws:sqs:us-east-1:000000000000:missing",
+        **exhausted,
+    }
+    assert queues(20) == {"target": [], "dlq": []}
+
+
+@pytest.mark.parametrize("dead_letter_config", [
+    None, {"Arn": "arn:aws:sqs:us-east-1:000000000000:missing-too"}, {"Arn": "not-an-arn"}, "not an object",
+])
+def test_scheduler_failed_delivery_does_not_stop_the_other_schedules(queues, dead_letter_config):
+    lost = _schedule_props("rate(1 hour)", "lost")
+    lost["Target"].update(Arn="arn:aws:sqs:us-east-1:000000000000:missing", DeadLetterConfig=dead_letter_config)
+    delivered = _schedule_props("rate(1 hour)", "delivered")
+    delivered["Target"]["DeadLetterConfig"] = {"Arn": "arn:aws:sqs:us-east-1:000000000000:dlq"}
+    queues(0)
+    for name, props in (("lost", lost), ("delivered", delivered)):
+        assert _request("POST", f"/schedules/{name}", props)[0] == 200
+    assert queues(10) == {"target": [("delivered", {})], "dlq": []}
+
+
 def _epoch(utc):
     return _dt.datetime.fromisoformat(utc).replace(tzinfo=_dt.timezone.utc).timestamp()
 

@@ -701,16 +701,52 @@ def _next_cron_epoch(fields, after, zone):
 _CONTEXT_ATTRIBUTE_RE = re.compile(r"<aws\.scheduler\.(schedule-arn|scheduled-time|execution-id|attempt-number)>")
 
 
-def _with_context_attributes(text, sched, due):
+def _scheduled_time(due):
+    return datetime.fromtimestamp(int(due), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _with_context_attributes(text, sched, due, execution_id):
     """``text`` with Scheduler's context attributes filled in for a run due at the epoch ``due``. The values
     go in as plain text, also outside JSON strings, and one run has one execution ID (AWS capture)."""
     values = {
         "schedule-arn": sched.get("Arn") or "",
-        "scheduled-time": datetime.fromtimestamp(int(due), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "execution-id": new_uuid(),
+        "scheduled-time": _scheduled_time(due),
+        "execution-id": execution_id,
         "attempt-number": "1",  # MiniStack makes one attempt per run
     }
     return _CONTEXT_ATTRIBUTE_RE.sub(lambda m: values[m.group(1)], text)
+
+
+def _send_to_dlq(target, sched, due, execution_id, payload):
+    """Put the SendMessage call that failed because the target queue doesn't exist on the schedule's dead-letter
+    queue. AWS does so at once, also with the default RetryPolicy (AWS capture)."""
+    from ministack.services import eventbridge as _eb
+    from ministack.services import sqs as _sqs
+
+    dlq_arn = (target.get("DeadLetterConfig") or {}).get("Arn")
+    queue = parse_arn(target["Arn"])
+    if not dlq_arn or queue.service != "sqs":
+        return
+    attributes = {
+        "CONTAINS_INVALID_PAYLOAD": "false",
+        "ERROR_CODE": "AWS.SimpleQueueService.NonExistentQueue",
+        "ERROR_MESSAGE": "The specified queue does not exist.",
+        "EXECUTION_ID": execution_id,
+        "IS_PAYLOAD_TRUNCATED": "false",
+        "RETRY_ATTEMPTS": "0",
+        "SCHEDULED_TIME": _scheduled_time(due),
+        "SCHEDULE_ARN": sched.get("Arn") or "",
+        "TARGET_ARN": target["Arn"],
+    }
+    # A stack can store the number as text.
+    if str((target.get("RetryPolicy") or {}).get("MaximumRetryAttempts")) == "0":
+        attributes["EXHAUSTED_RETRY_CONDITION"] = "MaximumRetryAttempts"
+    body = {"MessageBody": payload, "QueueUrl": _sqs._queue_url_for_account(queue.account_id, queue.resource)}
+    try:
+        _eb._dispatch_to_sqs(parse_arn(dlq_arn), json.dumps(body, separators=(",", ":"), ensure_ascii=False), {},
+                             {k: {"DataType": "String", "StringValue": v} for k, v in attributes.items()})
+    except (ArnParseError, _eb._TargetDeliveryError) as exc:
+        logger.warning("Scheduler: dead-letter queue %s not delivered: %s", dlq_arn, exc)
 
 
 def _is_event_bus_arn(arn):
@@ -789,8 +825,9 @@ def _tick_schedules():
             target = sched.get("Target") or {}
             if not target.get("Arn"):
                 continue
+            execution_id = new_uuid()
             if isinstance(target.get("Input"), str):
-                target = {**target, "Input": _with_context_attributes(target["Input"], sched, due)}
+                target = {**target, "Input": _with_context_attributes(target["Input"], sched, due, execution_id)}
             # Fire under the schedule's own account and region so target dispatch
             # observes the same request scope as the schedule resource.
             set_request_account_id(account_id)
@@ -818,7 +855,10 @@ def _tick_schedules():
                 event["DetailType"] = eb_params["DetailType"]
             try:
                 if publish:
-                    _eb._invoke_target(target, event, sched, from_rule=False)
+                    try:
+                        _eb._invoke_target(target, event, sched, from_rule=False)
+                    except _eb._TargetDeliveryError as failure:
+                        _send_to_dlq(target, sched, due, execution_id, failure.payload)
             except Exception:
                 logger.exception(
                     "Scheduler dispatch error for %s (account %s, region %s)",
