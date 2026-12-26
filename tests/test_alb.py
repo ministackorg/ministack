@@ -418,8 +418,11 @@ def test_elbv2_register_deregister_targets(elbv2):
     assert len(health["TargetHealthDescriptions"]) == 2
     ids = {d["Target"]["Id"] for d in health["TargetHealthDescriptions"]}
     assert ids == {"i-0001", "i-0002"}
+    # AWS capture: a target group no load balancer forwards to has unused targets.
     for d in health["TargetHealthDescriptions"]:
-        assert d["TargetHealth"]["State"] == "healthy"
+        assert d["HealthCheckPort"] == "80"
+        assert d["TargetHealth"] == {"State": "unused", "Reason": "Target.NotInUse",
+                                     "Description": "Target group is not configured to receive traffic from the load balancer"}
 
     elbv2.deregister_targets(TargetGroupArn=tg_arn, Targets=[{"Id": "i-0001"}])
     health2 = elbv2.describe_target_health(TargetGroupArn=tg_arn)
@@ -427,6 +430,89 @@ def test_elbv2_register_deregister_targets(elbv2):
     assert health2["TargetHealthDescriptions"][0]["Target"]["Id"] == "i-0002"
 
     elbv2.delete_target_group(TargetGroupArn=tg_arn)
+
+def _start_health_server(status):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_elbv2_target_health_follows_the_health_checks(elbv2):
+    import socket
+
+    ok, mismatch = _start_health_server(200), _start_health_server(404)
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(8)  # accepts the connection, never answers: the check times out
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    refused_port = closed.getsockname()[1]
+    closed.close()
+    ports = {"ok": ok.server_address[1], "mismatch": mismatch.server_address[1],
+             "timeout": silent.getsockname()[1], "refused": refused_port}
+    lb_arn = elbv2.create_load_balancer(Name="qa-health")["LoadBalancers"][0]["LoadBalancerArn"]
+    groups = {}
+    for name, port in ports.items():
+        groups[name] = elbv2.create_target_group(
+            Name=f"qa-health-{name}", Protocol="HTTP", Port=80, VpcId="vpc-00000001", TargetType="ip",
+            HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=2, HealthyThresholdCount=2,
+            UnhealthyThresholdCount=2)["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.modify_target_group_attributes(TargetGroupArn=groups[name], Attributes=[
+            {"Key": "deregistration_delay.timeout_seconds", "Value": "3"}])
+        elbv2.register_targets(TargetGroupArn=groups[name], Targets=[{"Id": "127.0.0.1", "Port": port}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[
+        {"Type": "forward", "ForwardConfig": {"TargetGroups": [
+            {"TargetGroupArn": arn, "Weight": 1} for arn in groups.values()]}}])["Listeners"][0]["ListenerArn"]
+
+    def health():
+        return {name: [d["TargetHealth"] for d in elbv2.describe_target_health(
+                    TargetGroupArn=arn)["TargetHealthDescriptions"]] for name, arn in groups.items()}
+
+    try:
+        assert health()["ok"] == [{"State": "initial", "Reason": "Elb.RegistrationInProgress",
+                                   "Description": "Target registration is in progress"}]
+        expected = {
+            "ok": [{"State": "healthy"}],
+            "mismatch": [{"State": "unhealthy", "Reason": "Target.ResponseCodeMismatch",
+                          "Description": "Health checks failed with these codes: [404]"}],
+            "timeout": [{"State": "unhealthy", "Reason": "Target.Timeout", "Description": "Request timed out"}],
+            "refused": [{"State": "unhealthy", "Reason": "Target.FailedHealthChecks",
+                         "Description": "Health checks failed"}],
+        }
+        deadline = time.time() + 30
+        while health() != expected and time.time() < deadline:
+            time.sleep(1)
+        assert health() == expected
+
+        target = [{"Id": "127.0.0.1", "Port": ports["ok"]}]
+        elbv2.deregister_targets(TargetGroupArn=groups["ok"], Targets=target)
+        assert health()["ok"] == [{"State": "draining", "Reason": "Target.DeregistrationInProgress",
+                                   "Description": "Target deregistration is in progress"}]
+        time.sleep(4)
+        assert health()["ok"] == []
+        named = elbv2.describe_target_health(TargetGroupArn=groups["ok"], Targets=target)
+        assert named["TargetHealthDescriptions"][0]["TargetHealth"]["Reason"] == "Target.NotRegistered"
+    finally:
+        elbv2.delete_listener(ListenerArn=l_arn)
+        for arn in groups.values():
+            elbv2.delete_target_group(TargetGroupArn=arn)
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        for server in (ok, mismatch):
+            _stop_server(server)
+        silent.close()
+
 
 def test_elbv2_tags(elbv2):
     lb_arn = elbv2.create_load_balancer(
@@ -1088,6 +1174,117 @@ def _start_echo_server(tls=False):
 def _stop_server(server):
     server.shutdown()
     server.server_close()
+
+
+def _start_h2_echo_server():
+    """An HTTP/2 prior-knowledge target that answers like a gRPC server: the request in the body, grpc-status in
+    trailers, and the protocol it was spoken to in a header."""
+    import socket
+    import threading
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+
+    def serve(sock):
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        conn.initiate_connection()
+        sock.sendall(conn.data_to_send())
+        requests = {}
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                return
+            for event in conn.receive_data(data):
+                if isinstance(event, h2.events.RequestReceived):
+                    requests[event.stream_id] = {"headers": dict(event.headers), "body": b""}
+                elif isinstance(event, h2.events.DataReceived):
+                    requests[event.stream_id]["body"] += event.data
+                    conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                elif isinstance(event, h2.events.StreamEnded):
+                    req = requests.pop(event.stream_id)
+                    body = json.dumps({"path": req["headers"][":path"], "te": req["headers"].get("te"),
+                                       "body": req["body"].decode()}).encode()
+                    conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "application/grpc"),
+                                                        ("x-spoken", "h2")])
+                    conn.send_data(event.stream_id, body)
+                    conn.send_headers(event.stream_id, [("grpc-status", "0"), ("grpc-message", "ok")],
+                                      end_stream=True)
+            sock.sendall(conn.data_to_send())
+
+    def accept():
+        while True:
+            try:
+                sock, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(sock,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener
+
+
+def _h2_request(path, body):
+    """POST over HTTP/2 prior knowledge to the gateway; returns (headers, body, trailers)."""
+    import socket
+    from urllib.parse import urlparse
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    url = urlparse(_endpoint)
+    sock = socket.create_connection((url.hostname, url.port or 80), timeout=10)
+    conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+    conn.initiate_connection()
+    conn.send_headers(1, [(":method", "POST"), (":scheme", "http"), (":authority", url.netloc), (":path", path),
+                          ("content-type", "application/grpc"), ("te", "trailers")])
+    conn.send_data(1, body, end_stream=True)
+    sock.sendall(conn.data_to_send())
+    headers, data, trailers = {}, b"", {}
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            for event in conn.receive_data(chunk):
+                if isinstance(event, h2.events.ResponseReceived):
+                    headers = dict(event.headers)
+                elif isinstance(event, h2.events.DataReceived):
+                    data += event.data
+                    conn.acknowledge_received_data(event.flow_controlled_length, 1)
+                elif isinstance(event, h2.events.TrailersReceived):
+                    trailers = dict(event.headers)
+                elif isinstance(event, h2.events.StreamEnded):
+                    return headers, data, trailers
+            sock.sendall(conn.data_to_send())
+    finally:
+        sock.close()
+    return headers, data, trailers
+
+
+def test_elbv2_dataplane_grpc_target_group_speaks_http2_with_trailers(elbv2):
+    server = _start_h2_echo_server()
+    port = server.getsockname()[1]
+    lb_name = "dp-alb-grpc"
+    lb_arn = elbv2.create_load_balancer(Name=lb_name)["LoadBalancers"][0]["LoadBalancerArn"]
+    tg_arn = elbv2.create_target_group(Name=f"{lb_name}-tg", Protocol="HTTP", Port=port, VpcId="vpc-00000001",
+                                       TargetType="ip", ProtocolVersion="GRPC")["TargetGroups"][0]["TargetGroupArn"]
+    elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": "127.0.0.1", "Port": port}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[
+        {"Type": "forward", "TargetGroupArn": tg_arn}])["Listeners"][0]["ListenerArn"]
+    try:
+        headers, data, trailers = _h2_request(f"/_alb/{lb_name}/pkg.Svc/Call", b"payload")
+        assert headers[":status"] == "200" and headers["x-spoken"] == "h2"
+        assert json.loads(data) == {"path": "/pkg.Svc/Call", "te": "trailers", "body": "payload"}
+        assert trailers == {"grpc-status": "0", "grpc-message": "ok"}
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        server.close()
 
 
 def test_elbv2_dataplane_forwards_the_client_host_header(elbv2):

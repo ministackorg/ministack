@@ -926,6 +926,7 @@ async def _send_streaming_response(send, receive, status, headers, streaming):
             "type": "http.response.start",
             "status": status,
             "headers": _asgi_header_list(headers),
+            **({"trailers": True} if streaming.trailers else {}),
         }
     )
     try:
@@ -2420,7 +2421,7 @@ async def _handle_lambda_url_request(host: str, path: str, method: str, headers:
 
 async def _handle_alb_request(
     host: str, path: str, method: str, headers: dict, body: bytes, query_params: dict, raw_query_string: str | None = None,
-    raw_path: str | None = None,
+    raw_path: str | None = None, http_version: str = "1.1",
 ):
     """Handle ALB data-plane requests for host-based and /_alb-prefixed addressing."""
     if not _is_potential_alb_request(host, path):
@@ -2457,7 +2458,7 @@ async def _handle_alb_request(
     try:
         return await alb_module.dispatch_request(
             load_balancer, method, dispatch_path, headers, body, query_params, alb_port,
-            raw_query_string=raw_query_string, raw_path=raw_dispatch_path,
+            raw_query_string=raw_query_string, raw_path=raw_dispatch_path, http_version=http_version,
         )
     except Exception as e:
         logger.exception("Error in ALB data-plane dispatch: %s", e)
@@ -3075,7 +3076,8 @@ async def _handle_special_data_plane_request(
         if AUTH and (target := _s3_cors_target(host, path, path_style=False)):
             response[1].update(_get_module("s3").cors_response_headers(target[0], method, headers))
         return _with_data_plane_headers(response, request_id, include_s3_id=True, wildcard_cors=not AUTH)
-    if response := await _handle_alb_request(host, path, method, headers, body, query_params, raw_query_string, raw_path):
+    if response := await _handle_alb_request(host, path, method, headers, body, query_params, raw_query_string, raw_path,
+                                             http_version):
         # A load balancer passes its target's headers through; CORS and request ids are the application's.
         return response
     # A distribution's alternate domain name yields to every service that claims the Host.

@@ -13,6 +13,7 @@ import urllib.request
 import uuid
 import uuid as _uuid_mod
 from datetime import datetime
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit
 from xml.etree import ElementTree
 from xml.etree.ElementTree import fromstring
@@ -11583,6 +11584,35 @@ def test_s3_governance_bypass_needs_an_object_lock_bucket(s3):
         s3.delete_bucket(Bucket=bkt)
 
 
+def test_s3_missing_object_lock_configuration_error_names_bucket(s3):
+    # Captured on AWS us-east-1, 2026-12-14.
+    bucket = _bucket(s3)
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.get_object_lock_configuration(Bucket=bucket)
+        response = exc.value.response
+        assert response["ResponseMetadata"]["HTTPStatusCode"] == 404
+        assert response["ResponseMetadata"]["HTTPHeaders"]["content-type"] == "application/xml"
+        assert response["Error"] == {
+            "Code": "ObjectLockConfigurationNotFoundError",
+            "Message": "Object Lock configuration does not exist for this bucket",
+            "BucketName": bucket,
+        }
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_object_lock_enables_versioning_with_mfa_delete_disabled(s3):
+    # Captured on AWS us-east-1, 2026-12-14.
+    bucket = _bucket(s3, ObjectLockEnabledForBucket=True)
+    try:
+        result = s3.get_bucket_versioning(Bucket=bucket)
+        assert result.pop("ResponseMetadata")["HTTPStatusCode"] == 200
+        assert result == {"Status": "Enabled", "MFADelete": "Disabled"}
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
 def test_s3_object_lock_bucket_refuses_suspended_versioning(s3):
     """Recorded on AWS (eu-north-1, 2026-11-22)."""
     bkt = f"intg-s3-lock-susp-{_uuid_mod.uuid4().hex[:8]}"
@@ -13710,6 +13740,86 @@ def test_s3_write_checks_answer_before_authorization_contract(auth_enabled, iam_
             with pytest.raises(ClientError) as exc:
                 client.put_object(Bucket=bucket, Key="k", Body=b"x")
             assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+
+
+_SIGNED_WRITES = {
+    "CreateMultipartUpload": lambda client, target: client.create_multipart_upload(
+        Bucket=target.bucket, Key="new", ContentDisposition="attachment"),
+    "UploadPart": lambda client, target: client.upload_part(**target.upload, PartNumber=2, Body=b"x"),
+    "CompleteMultipartUpload": lambda client, target: client.complete_multipart_upload(
+        **target.upload, MultipartUpload={"Parts": [{"ETag": target.etag, "PartNumber": 1}]}),
+    "CopyObject": lambda client, target: client.copy_object(
+        Bucket=target.bucket, Key="copy", CopySource={"Bucket": target.bucket, "Key": "source"}),
+    "PutObject-access-point": lambda client, target: client.put_object(Bucket=target.alias, Key="put", Body=b"x"),
+}
+
+
+@pytest.fixture
+def signed_write_target(s3, bucket, access_point, iam_user):
+    """What ``_SIGNED_WRITES`` write to, and ``client(secret=None)`` for a user allowed all of S3, signing with
+    the user's own secret unless one is given."""
+    s3.put_object(Bucket=bucket, Key="source", Body=b"x")
+    upload = {"Bucket": bucket, "Key": "k", "UploadId": s3.create_multipart_upload(Bucket=bucket, Key="k")["UploadId"]}
+    etag = s3.upload_part(**upload, PartNumber=1, Body=b"x")["ETag"]
+    with second_access_key(iam_user(policy=_ALLOW_ALL_S3)) as (key, own_secret):
+        def client(secret=None):
+            return boto3.client("s3", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id=key,
+                                aws_secret_access_key=secret or own_secret,
+                                config=Config(retries={"total_max_attempts": 1}))
+
+        yield SimpleNamespace(bucket=bucket, alias=access_point[1]["Alias"], upload=upload, etag=etag, client=client)
+    for pending in s3.list_multipart_uploads(Bucket=bucket).get("Uploads", []):
+        s3.abort_multipart_upload(Bucket=bucket, Key=pending["Key"], UploadId=pending["UploadId"])
+
+
+def _assert_signed_write(call, refusal):
+    """The call answers 403 with the code *refusal*, or succeeds when that is None."""
+    if refusal is None:
+        assert call()["ResponseMetadata"]["HTTPStatusCode"] == 200
+        return
+    with pytest.raises(ClientError) as exc:
+        call()
+    assert (_status(exc), _code(exc)) == (403, refusal)
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("secret", [None, "wrong"], ids=["right-secret", "wrong-secret"])
+@pytest.mark.parametrize("operation", _SIGNED_WRITES)
+def test_s3_write_secret_contract(auth_enabled, signed_write_target, operation, secret):
+    """The writes checked before IAM refuse a wrong secret; AUTH=false serves any."""
+    client = signed_write_target.client(secret)
+    _assert_signed_write(lambda: _SIGNED_WRITES[operation](client, signed_write_target),
+                         "SignatureDoesNotMatch" if auth_enabled and secret else None)
+
+
+@pytest.mark.auth_contract
+def test_s3_create_multipart_upload_header_changed_after_signing_contract(auth_enabled, signed_write_target):
+    client = signed_write_target.client()
+    client.meta.events.register_first("before-send.s3.CreateMultipartUpload", lambda request, **_: (
+        request.headers.__setitem__("Content-Disposition", "inline")))
+    _assert_signed_write(lambda: _SIGNED_WRITES["CreateMultipartUpload"](client, signed_write_target),
+                         "SignatureDoesNotMatch" if auth_enabled else None)
+
+
+@pytest.mark.auth_contract
+def test_s3_create_multipart_upload_signed_an_hour_ago_contract(auth_enabled, signed_write_target):
+    from datetime import timedelta
+    from unittest import mock
+
+    import botocore.auth
+
+    client = signed_write_target.client()
+    signed_at = botocore.auth.get_current_datetime() - timedelta(hours=1)
+    with mock.patch.object(botocore.auth, "get_current_datetime", return_value=signed_at):
+        _assert_signed_write(lambda: _SIGNED_WRITES["CreateMultipartUpload"](client, signed_write_target),
+                             "RequestTimeTooSkewed" if auth_enabled else None)
+        if auth_enabled:
+            with pytest.raises(ClientError) as exc:
+                _SIGNED_WRITES["CreateMultipartUpload"](client, signed_write_target)
+            error = exc.value.response["Error"]
+            assert error["RequestTime"] == signed_at.strftime("%Y%m%dT%H%M%SZ")
+            assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", error["ServerTime"])
+            assert error["MaxAllowedSkewMilliseconds"] == "900000"
 
 
 @pytest.mark.auth_contract

@@ -103,6 +103,55 @@ def test_logs_filter_log_events_by_identifier_arn(logs):
     resp = logs.filter_log_events(logGroupIdentifier=arn, filterPattern="ERROR")
     assert len(resp["events"]) >= 1
 
+_JSON_PATTERN_EVENTS = [
+    '{"a":"x","n":5,"b":true,"z":null,"arr":["p","q"],"o":{"c":"deep","k":1.5}}',
+    '{"a":"xy","n":10,"b":false,"arr":[],"o":{"c":"other"}}', '{"a":"y","n":"5","s":"ERROR here"}',
+    '{"A":"x","n":-3}', '[1,2,3]', 'plain text a=x', '{"a": "x" , "broken": ', '{"n":5.0,"e":1e3}',
+    '{"ip":"10.0.0.1","msg":"hello world"}', '  {"a":"x","lead":"space"}', '{"a":"X"}', '{"a":["x","y"]}',
+]
+
+
+# AWS capture, eu-north-1: the events FilterLogEvents returned (1-based into _JSON_PATTERN_EVENTS).
+@pytest.mark.parametrize("pattern,expected", [
+    ('{ $.a = "x" }', [1, 10]),
+    ('{ $.n > 5 }', [2]),
+    ('{ $.missing NOT EXISTS }', [1, 2, 3, 4, 8, 9, 10, 11, 12]),
+    ('{ $.a = "x*" }', [1, 2, 10]),
+    ('{ $.arr[*] = "q" }', [1]),
+    ('{ $.n = 5 }', [1, 3, 8]),
+    ('{ $.n >= 5 }', [1, 2, 8]),
+    ('{ $.a != "x" }', [2, 3, 11]),
+    ('{ $.b IS TRUE }', [1]),
+    ('{ $.z IS NULL }', [1]),
+    ('{ (($.a = "x") || ($.a = "y")) && $.n = 5 }', [1, 3]),
+    ('{ $.s = %ERROR% }', [3]),
+])
+def test_logs_filter_log_events_json_pattern(logs, pattern, expected):
+    group = f"/cwl/json-{_uuid_mod.uuid4().hex[:8]}"
+    logs.create_log_group(logGroupName=group)
+    logs.create_log_stream(logGroupName=group, logStreamName="s")
+    now = int(time.time() * 1000)
+    logs.put_log_events(logGroupName=group, logStreamName="s",
+                        logEvents=[{"timestamp": now + i, "message": m} for i, m in enumerate(_JSON_PATTERN_EVENTS)])
+    events = logs.filter_log_events(logGroupName=group, filterPattern=pattern)["events"]
+    assert [e["message"] for e in events] == [_JSON_PATTERN_EVENTS[i - 1] for i in expected]
+
+
+@pytest.mark.parametrize("pattern,message", [
+    ("{ $.a = }", "Invalid filter pattern"),
+    ("{ }", "Invalid filter pattern"),
+    ('{ $.a = "x" ', "If a filter pattern starts with '{' it must end with '}'"),
+    ('{ $.n > "5" }', "Invalid character(s) in term '\"5\"'"),
+])
+def test_logs_filter_log_events_invalid_json_pattern(logs, pattern, message):
+    group = f"/cwl/json-bad-{_uuid_mod.uuid4().hex[:8]}"
+    logs.create_log_group(logGroupName=group)
+    with pytest.raises(ClientError) as exc:
+        logs.filter_log_events(logGroupName=group, filterPattern=pattern)
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc.value.response["Error"]["Message"] == message
+
+
 def test_logs_create_group_v2(logs):
     logs.create_log_group(logGroupName="/cwl/cg-v2")
     resp = logs.describe_log_groups(logGroupNamePrefix="/cwl/cg-v2")
