@@ -80,7 +80,7 @@ class TestClusterLifecycle:
 
         updated = dsql.update_cluster(identifier=identifier, deletionProtectionEnabled=True)
         assert updated["identifier"] == identifier
-        assert updated["status"] == "ACTIVE"
+        assert updated["status"] == "UPDATING"
         assert dsql.get_cluster(identifier=identifier)["deletionProtectionEnabled"] is True
         dsql.update_cluster(identifier=identifier, deletionProtectionEnabled=False)
 
@@ -263,14 +263,11 @@ class TestClusterLifecycle:
             assert exc.value.code == 400, bad
             assert exc.value.headers["x-amzn-errortype"] == "ValidationException"
 
-    def test_update_cluster_empty_body_rejected(self, dsql):
+    def test_update_cluster_without_members_accepted(self, dsql):
         identifier = _create(dsql)
         try:
-            with pytest.raises(ClientError) as exc:
-                dsql.update_cluster(identifier=identifier)
-            err = exc.value.response["Error"]
-            assert err["Code"] == "ValidationException"
-            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert dsql.update_cluster(identifier=identifier)["status"] == "UPDATING"
+            assert _wait_active(dsql, identifier)["deletionProtectionEnabled"] is True
         finally:
             _cleanup(dsql, identifier)
 
@@ -289,6 +286,242 @@ class TestClusterLifecycle:
             assert second["status"] == "DELETING"
             assert second["arn"] == first["arn"]
             assert second["creationTime"] == first["creationTime"]
+        finally:
+            _cleanup(dsql, identifier)
+
+
+def _raw(method, path, body=None, region="us-east-1"):
+    """Plain HTTP: the pinned botocore model predates the recovery members."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"{_ENDPOINT}{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"Host": f"dsql.{region}.localhost", "Content-Type": "application/json",
+                 "Authorization": f"AWS4-HMAC-SHA256 Credential=test/20261223/{region}/dsql/aws4_request, "
+                                  "SignedHeaders=host, Signature=0"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=10)
+    except urllib.error.HTTPError as e:
+        resp = e
+    payload = resp.read()
+    return resp.status, json.loads(payload) if payload else None
+
+
+class TestPointInTimeRecovery:
+    """API only. Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    @pytest.fixture
+    def make(self):
+        ids = []
+
+        def _make(**members):
+            status, body = _raw("POST", "/cluster", {"deletionProtectionEnabled": False, **members})
+            if status == 200:
+                ids.append(body["identifier"])
+            return status, body
+
+        yield _make
+        for i in ids:
+            _raw("POST", f"/cluster/{i}", {"deletionProtectionEnabled": False})
+            _raw("POST", f"/cluster/{i}", {"recoveryPeriodInDays": 0})
+            _raw("DELETE", f"/cluster/{i}")
+
+    @staticmethod
+    def _source(identifier, when):
+        return {"pointInTime": {"sourceClusterIdentifier": identifier, "target": {"timestamp": when}}}
+
+    def test_off_by_default(self, make):
+        _, body = make()
+        assert body["recoveryDetails"] == {"recoveryPeriodInDays": 0}
+        assert body["metricGroups"] == []
+
+    @pytest.mark.parametrize("days,constraint", [
+        (36, "less than or equal to 35"), (-1, "greater than or equal to 0")])
+    def test_period_bounds(self, make, days, constraint):
+        status, body = make(recoveryPeriodInDays=days)
+        assert status == 400
+        assert body["message"] == (
+            "1 validation error detected: Value at 'recoveryPeriodInDays' failed to satisfy "
+            f"constraint: Member must have value {constraint}")
+        assert "reason" not in body
+
+    def test_changing_the_period_keeps_the_window(self, make):
+        _, body = make(recoveryPeriodInDays=2)
+        path = f"/cluster/{body['identifier']}"
+        assert _raw("POST", path, {"recoveryPeriodInDays": 3})[1]["status"] == "UPDATING"
+        details = _raw("GET", path)[1]["recoveryDetails"]
+        assert details["recoveryPeriodInDays"] == 3
+        assert details["earliestRecoverableTime"] == body["recoveryDetails"]["earliestRecoverableTime"]
+        _raw("POST", path, {"recoveryPeriodInDays": 0})
+        assert _raw("GET", path)[1]["recoveryDetails"] == {"recoveryPeriodInDays": 0}
+
+    def test_metric_groups(self, make):
+        group = {"metricGroup": "STATEMENT_STATISTICS"}
+        _, body = make(metricGroups=[group])
+        path = f"/cluster/{body['identifier']}"
+        assert body["metricGroups"] == [group]
+        _raw("POST", path, {})
+        assert _raw("GET", path)[1]["metricGroups"] == [group]
+        _raw("POST", path, {"metricGroups": []})
+        assert _raw("GET", path)[1]["metricGroups"] == []
+        assert "enum value set: [STATEMENT_STATISTICS]" in make(metricGroups=[{"metricGroup": "X"}])[1]["message"]
+        status, body = make(metricGroups=[group, group])
+        assert (status, body["reason"]) == (400, "fieldValidationFailed")
+
+    def test_deleted_cluster_lifecycle(self, make):
+        _, body = make(recoveryPeriodInDays=2, tags={"a": "1"}, policy="{}")
+        i, path = body["identifier"], f"/cluster/{body['identifier']}"
+        assert _raw("DELETE", path)[1]["status"] == "DELETING"
+
+        assert _raw("GET", path)[0] == 404
+        assert _raw("DELETE", path)[0] == 404
+        assert _raw("GET", f"/stream/{i}")[0] == 404
+        assert _raw("GET", f"{path}/policy")[1]["resourceType"] == "policy"
+        status, got = _raw("GET", f"{path}?include-deleted=true")
+        assert (status, got["status"], got["tags"]) == (200, "DELETED", {"a": "1"})
+        assert got["recoveryDetails"]["recoverableUntil"] == pytest.approx(got["deletionTime"] + 2 * 86400)
+        listed = lambda q: [c["identifier"] for c in _raw("GET", f"/cluster{q}")[1]["clusters"]]  # noqa: E731
+        assert i not in listed("")
+        assert i in listed("?include-deleted=true")
+
+        for member, field in (("deletionProtectionEnabled", "deletion-protection-enabled"),
+                              ("metricGroups", "metric-groups")):
+            status, err = _raw("POST", path, {member: []})
+            assert (status, err["fieldList"][0]["name"]) == (400, field)
+        assert "can't increase the recovery period" in _raw("POST", path, {"recoveryPeriodInDays": 3})[1]["message"]
+        assert _raw("POST", path, {"recoveryPeriodInDays": 1})[0] == 200
+        assert _raw("POST", path, {"recoveryPeriodInDays": 0})[0] == 200
+        assert _raw("GET", f"{path}?include-deleted=true")[0] == 404
+
+    def test_restore_copies_what_the_request_omits(self, make):
+        group = [{"metricGroup": "STATEMENT_STATISTICS"}]
+        _, src = make(recoveryPeriodInDays=2, metricGroups=group, tags={"a": "1", "b": "1"}, policy="{}")
+        when = src["recoveryDetails"]["earliestRecoverableTime"]
+        status, body = _raw("POST", "/cluster", {
+            "source": self._source(src["identifier"], when), "tags": {"b": "2"}})
+        assert status == 200
+        restored = f"/cluster/{body['identifier']}"
+        try:
+            assert body["source"] == {"pointInTime": {"sourceClusterArn": src["arn"]}}
+            assert body["metricGroups"] == group
+            assert body["deletionProtectionEnabled"] is False
+            assert body["recoveryDetails"]["recoveryPeriodInDays"] == 2
+            assert _raw("GET", restored)[1]["tags"] == {"a": "1", "b": "2"}
+            assert _raw("GET", f"{restored}/policy")[1]["policy"] == "{}"
+        finally:
+            _raw("POST", restored, {"recoveryPeriodInDays": 0})
+            _raw("DELETE", restored)
+
+    def test_restore_from_a_deleted_cluster(self, make):
+        _, src = make(recoveryPeriodInDays=1)
+        time.sleep(0.05)
+        _raw("DELETE", f"/cluster/{src['identifier']}")
+        gone = _raw("GET", f"/cluster/{src['identifier']}?include-deleted=true")[1]["deletionTime"]
+        spec = {"pointInTime": {"sourceClusterIdentifier": src["arn"],
+                                "target": {"timespec": {"seconds": int(gone), "nanos": int(gone % 1 * 1e9) - 1000000}}}}
+        assert make(source=spec, recoveryPeriodInDays=0)[0] == 200
+        assert make(source=self._source(src["arn"], gone + 60))[0] == 400
+
+    def test_restore_errors(self, make):
+        _, plain = make()
+        _, src = make(recoveryPeriodInDays=1)
+        start = src["recoveryDetails"]["earliestRecoverableTime"]
+        cases = [
+            ({}, 400, "source that you specified isn't valid"),
+            ({"pointInTime": {"target": {"timestamp": 1}}}, 400, "Member must not be null"),
+            ({"pointInTime": {"sourceClusterIdentifier": src["identifier"], "target": {}}}, 400,
+             "Required field missing: source.pointInTime.target"),
+            (self._source("nope", start), 400, "source cluster identifier isn't valid"),
+            (self._source("a" * 26, start), 404, "doesn't exist. Verify the ARN"),
+            (self._source(plain["identifier"], start), 400, "recovery isn't enabled"),
+            (self._source(src["identifier"], start - 60), 400, "outside the source cluster's recovery window"),
+            (self._source(src["identifier"], start + 3600), 400, "outside the source cluster's recovery window"),
+        ]
+        for source, code, message in cases:
+            status, body = make(source=source)
+            assert (status, message in body["message"]) == (code, True), body
+
+    def test_deleted_clusters_persist_and_expire(self, monkeypatch):
+        """In-process: a record survives a restart without a backend, then expires."""
+        import json
+
+        from ministack.core.responses import AccountRegionScopedDict
+
+        def fresh_stores():
+            for name in ("_clusters", "_deleted_clusters", "_tags"):
+                monkeypatch.setattr(dsql_mod, name, AccountRegionScopedDict())
+
+        monkeypatch.setattr(dsql_mod, "DSQL_STRICT", False)
+        fresh_stores()
+        _, _, body = dsql_mod._create_cluster(
+            {"deletionProtectionEnabled": False, "recoveryPeriodInDays": 1, "tags": {"a": "1"}})
+        cluster = json.loads(body)
+        identifier = cluster["identifier"]
+        dsql_mod._delete_cluster(identifier, {})
+        saved = dsql_mod.get_state()
+        fresh_stores()
+        assert dsql_mod._deleted_cluster(identifier) is None
+        dsql_mod.load_persisted_state(saved)
+        assert identifier not in dsql_mod._clusters
+        assert dsql_mod._deleted_cluster(identifier)["status"] == "DELETED"
+        dsql_mod._deleted_clusters[identifier]["deletionTime"] -= 86400
+        assert dsql_mod._deleted_cluster(identifier) is None
+        assert cluster["arn"] not in dsql_mod._tags
+
+
+class TestMultiRegion:
+    def test_three_regions_wait_for_each_other(self):
+        """PENDING_SETUP measured (eu-central-1 2026-12-23); the switch to
+        ACTIVE once all three list each other is from the AWS documentation."""
+        regions = ("us-east-1", "us-east-2", "us-west-2")
+        arns = {}
+        enabled = {"multiRegionEnabled": True}
+        path = lambda region: f"/cluster/{arns[region].rsplit('/', 1)[1]}"  # noqa: E731
+        try:
+            for region in regions:
+                status, body = _raw("POST", "/cluster", {
+                    "deletionProtectionEnabled": False, "multiRegionProperties": enabled}, region)
+                assert status == 200
+                arns[region] = body["arn"]
+                assert body["multiRegionProperties"] == {"clusters": [body["arn"]]}
+            for region in regions:
+                deadline = time.time() + 60  # CREATING first with a real backend
+                while (got := _raw("GET", path(region), region=region)[1])["status"] == "CREATING":
+                    assert time.time() < deadline
+                    time.sleep(0.5)
+                assert got["status"] == "PENDING_SETUP"
+                peers = [a for r, a in arns.items() if r != region]
+                body = _raw("POST", path(region), {
+                    "multiRegionProperties": {**enabled, "clusters": peers}}, region)[1]
+                assert body["status"] == "UPDATING"
+            for region in regions:
+                got = _raw("GET", path(region), region=region)[1]
+                assert got["status"] == "ACTIVE"
+                assert set(got["multiRegionProperties"]["clusters"]) == set(arns.values())
+        finally:
+            for region in arns:
+                _raw("DELETE", path(region), region=region)
+
+    @pytest.mark.parametrize("props,message", [
+        ({}, "because multiRegionProperties is empty"),
+        ({"multiRegionEnabled": False, "witnessRegion": "us-west-2"}, "is contradictory"),
+        ({"witnessRegion": "us-east-1"}, "must be different from the cluster Region"),
+    ])
+    def test_refused_properties(self, props, message):
+        status, body = _raw("POST", "/cluster", {"multiRegionProperties": props})
+        assert (status, body["reason"]) == (400, "fieldValidationFailed")
+        assert message in body["message"]
+
+    def test_single_region_cluster_cannot_become_multi_region(self, dsql):
+        identifier = _create(dsql)
+        try:
+            status, body = _raw("POST", f"/cluster/{identifier}", {
+                "multiRegionProperties": {"multiRegionEnabled": True}})
+            assert status == 400
+            assert "provided for a single-Region cluster" in body["message"]
         finally:
             _cleanup(dsql, identifier)
 
@@ -709,8 +942,13 @@ class TestClassifyStatement:
             ("SELECT 1", "other"),
             ("SET search_path TO public", "other"),
             ("SHOW server_version", "other"),
-            ("GRANT SELECT ON t TO r", "other"),
-            ("REVOKE SELECT ON t FROM r", "other"),
+            ("GRANT SELECT ON t TO r", "ddl"),
+            ("REVOKE SELECT ON t FROM r", "ddl"),
+            ("COMMENT ON TABLE t IS 'x'", "ddl"),
+            ("SAVEPOINT a", "savepoint"),
+            ("RELEASE SAVEPOINT a", "release"),
+            ("ROLLBACK TO a", "rollback_to"),
+            ("ROLLBACK WORK TO SAVEPOINT a", "rollback_to"),
             ("AWS IAM GRANT r TO 'arn:aws:iam::123456789012:role/x'", "ddl"),
             ("aws iam revoke r FROM 'arn:aws:iam::123456789012:role/x'", "ddl"),
             # Leading comments must not hide the statement keyword.
@@ -866,8 +1104,6 @@ class TestDenylist:
             "CREATE DATABASE foo",
             "CREATE TYPE mood AS ENUM ('sad')",
             "CREATE EXTENSION pgcrypto",
-            "CREATE TRIGGER trg AFTER INSERT ON t EXECUTE FUNCTION f()",
-            "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
             "CREATE TABLESPACE ts LOCATION '/tmp/x'",
             "CREATE TEMP TABLE t (a int)",
             "CREATE TEMPORARY TABLE t (a int)",
@@ -877,11 +1113,7 @@ class TestDenylist:
             "NOTIFY chan",
             "UNLISTEN chan",
             "TRUNCATE t",
-            "DO $$ BEGIN NULL; END $$",
-            "SAVEPOINT sp",
             "LOCK TABLE t IN ACCESS EXCLUSIVE MODE",
-            "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$",
-            "CREATE FUNCTION f() RETURNS int LANGUAGE C AS 'x'",
             "CREATE MATERIALIZED VIEW mv AS SELECT 1",
             "CREATE TABLE t (a int) PARTITION BY RANGE (a)",
             "CREATE TABLE p (a int, EXCLUDE (a WITH =))",
@@ -898,7 +1130,6 @@ class TestDenylist:
             "VACUUM FULL ANALYZE t",
             "CLUSTER t USING idx",
             "REINDEX TABLE t",
-            "ALTER SYSTEM SET work_mem = '4MB'",
             "PREPARE TRANSACTION 'gid'",
             "COMMIT PREPARED 'gid'",
             "ROLLBACK PREPARED 'gid'",
@@ -943,12 +1174,158 @@ class TestDenylist:
         assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
 
 
+class TestSavepointState:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    def _txn(self, *stmts):
+        txn = dsql_mod.TxnState()
+        for sql in ("BEGIN", *stmts):
+            txn.apply(sql)
+        return txn
+
+    def test_rollback_to_forgets_undone_ddl(self):
+        txn = self._txn("SAVEPOINT a", "CREATE TABLE x (i int)", "ROLLBACK TO a")
+        assert txn.in_txn
+        assert dsql_mod.validate("INSERT INTO t VALUES (1)", txn) is None
+
+    def test_rollback_to_restores_row_count(self):
+        rows = "INSERT INTO t VALUES " + ",".join(["(1)"] * 2000)
+        txn = self._txn("SAVEPOINT a", rows)
+        assert dsql_mod.validate(rows, txn).sqlstate == "54000"
+        txn.apply("ROLLBACK TO a")
+        assert dsql_mod.validate(rows, txn) is None
+
+    def test_release_keeps_counters(self):
+        txn = self._txn("SAVEPOINT a", "INSERT INTO t VALUES (1)", "RELEASE a")
+        assert dsql_mod.validate("CREATE TABLE x (i int)", txn).sqlstate == "0A000"
+        assert txn.savepoints == []
+
+    def test_newest_namesake_wins_and_names_fold(self):
+        txn = self._txn("SAVEPOINT A", "INSERT INTO t VALUES (1)", "SAVEPOINT a", 'SAVEPOINT "A"')
+        txn.apply("ROLLBACK TO a")
+        assert [name for name, _ in txn.savepoints] == ["a", "a"]
+        assert txn.dml_seen
+
+    @pytest.mark.parametrize("sql", ["COMMIT AND CHAIN", "ROLLBACK AND CHAIN"])
+    def test_and_chain_refused(self, sql):
+        err = dsql_mod.validate(sql, self._txn())
+        assert (err.sqlstate, err.message) == ("0A000", "using AND CHAIN not supported")
+
+
+class TestProceduralSql:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    FN = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ {} $$"
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$",
+            "CALL p()",
+            "DO $$ BEGIN RAISE NOTICE 'x'; END $$",
+            "DO LANGUAGE plpgsql 'BEGIN NULL; END'",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE 'plpgsql' AS $$ BEGIN RETURN 1; END $$",
+            # Text in a body or string is not a clause.
+            "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'LANGUAGE c' $$",
+            FN.format("BEGIN RAISE EXCEPTION 'x' USING ERRCODE = 'P0001'; END"),
+            FN.format("BEGIN RAISE EXCEPTION 'EXCEPTION WHEN'; END"),
+            FN.format("DECLARE c CURSOR FOR SELECT 1; BEGIN RETURN 1; END"),
+            FN.format("DECLARE open int; BEGIN RETURN CASE WHEN true THEN open ELSE 1 END; END"),
+            "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE OR REPLACE TRIGGER g AFTER UPDATE OF truncate ON t EXECUTE FUNCTION f()"
+            .replace("truncate", '"truncate"'),
+            "SET CONSTRAINTS ALL DEFERRED",
+        ],
+    )
+    def test_accepted(self, sql):
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
+    @pytest.mark.parametrize(
+        "sql,sqlstate,message",
+        [
+            (FN.format("BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 0; END"),
+             "0A000", "unsupported PL/pgSQL feature: EXCEPTION blocks"),
+            ("DO $$ BEGIN RAISE LOG 'x'; EXCEPTION WHEN others THEN NULL; END $$",
+             "0A000", "unsupported PL/pgSQL feature: EXCEPTION blocks"),
+            (FN.format("DECLARE c refcursor; BEGIN OPEN c FOR SELECT 1; RETURN 1; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("DECLARE c refcursor; x int; BEGIN FETCH NEXT FROM c INTO x; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("DECLARE c CURSOR FOR SELECT 1; BEGIN FOR r IN c LOOP NULL; END LOOP; END"),
+             "0A000", "unsupported PL/pgSQL feature: explicit cursors"),
+            (FN.format("BEGIN RAISE DEBUG 'x'; RETURN 1; END"),
+             "0A000", "unsupported PL/pgSQL feature: RAISE LOG/DEBUG"),
+            ("CREATE FUNCTION f() RETURNS int LANGUAGE c AS 'x'",
+             "0A000", "CREATE FUNCTION with language c not supported"),
+            ("DO LANGUAGE sql $$ SELECT 1 $$", "0A000", "DO with language sql not supported"),
+            ("CREATE PROCEDURE p() LANGUAGE c AS 'x'", "42501", "permission denied for language c"),
+            ("CREATE TRIGGER g AFTER TRUNCATE ON t EXECUTE FUNCTION f()",
+             "0A000", "TRUNCATE triggers not supported"),
+            ("CREATE EVENT TRIGGER g ON ddl_command_start EXECUTE FUNCTION f()",
+             "0A000", "unsupported statement: CreateEventTrig"),
+            ("ALTER TRIGGER g ON t DEPENDS ON EXTENSION e",
+             "0A000", "unsupported statement: AlterObjectDepends"),
+        ],
+    )
+    def test_refused(self, sql, sqlstate, message):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert (err.sqlstate, err.message) == (sqlstate, message)
+
+    def test_fetch_from_undeclared_name_is_left_to_the_backend(self):
+        sql = self.FN.format("DECLARE x int; BEGIN FETCH c INTO x; RETURN 1; END")
+        assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
+    def test_begin_atomic_body_is_one_statement(self):
+        body = ("CREATE PROCEDURE p() BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; "
+                "SELECT 2; END")
+        assert dsql_mod.split_statements(f"{body}; SELECT 3") == [body, "SELECT 3"]
+
+
+class TestAlterSystem:
+    """Measured on Aurora DSQL, eu-central-1 2026-12-23."""
+
+    @pytest.mark.parametrize(
+        "sql,sqlstate,message",
+        [
+            ("ALTER SYSTEM SET work_mem = '4MB'", "0A000",
+             'ALTER SYSTEM does not support parameter "work_mem"'),
+            ("ALTER SYSTEM SET dsql.enable_batched_nestloop TO off", "0A000",
+             'ALTER SYSTEM does not support parameter "dsql.enable_batched_nestloop"'),
+            ("ALTER SYSTEM RESET work_mem", "42501", 'permission denied to set parameter "work_mem"'),
+            ("ALTER SYSTEM SET work_mem TO DEFAULT", "42501",
+             'permission denied to set parameter "work_mem"'),
+        ],
+    )
+    def test_refused(self, sql, sqlstate, message):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert (err.sqlstate, err.message) == (sqlstate, message)
+
+    def test_reset_all_accepted(self):
+        assert dsql_mod.validate("ALTER SYSTEM RESET ALL", dsql_mod.TxnState()) is None
+
+    @pytest.mark.parametrize(
+        "sql", ["ALTER SYSTEM SET dsql_audit.log = 'all'", "ALTER SYSTEM RESET dsql_audit.log",
+                "SET dsql_audit.log = 'all'"])
+    def test_audit_parameters_need_a_delivery(self, sql):
+        err = dsql_mod.validate(sql, dsql_mod.TxnState())
+        assert err.sqlstate == "55000"
+        assert err.message == ('cannot change audit configuration parameter "dsql_audit.log" '
+                               "while a region has no audit delivery")
+        assert err.detail == "No audit delivery exists in: us-east-1."
+
+
 class TestColumnTypes:
+    @pytest.mark.parametrize("typ", ["inet", "cidr", "macaddr", "macaddr8"])
+    def test_network_types_accepted(self, typ):
+        for sql in (f"CREATE TABLE t (c {typ} PRIMARY KEY)", f"ALTER TABLE t ADD COLUMN c {typ}"):
+            assert dsql_mod.validate(sql, dsql_mod.TxnState()) is None
+
     @pytest.mark.parametrize(
         "typ",
         [
             "serial", "bigserial", "smallserial",
-            "money", "xml", "inet", "cidr", "macaddr", "macaddr8",
+            "money", "xml", "inet[]",
             "bit", "bit varying", "varbit",
             "point", "line", "lseg", "box", "path", "polygon", "circle",
             "hstore",
@@ -1471,6 +1848,9 @@ class TestDsqlSettings:
 
         assert dsql_mod.PG_COMMAND == [
             "postgres", "-c", "dsql.enable_batched_nestloop=on",
+            "-c", "dsql_audit.log=none", "-c", "dsql_audit.log_parameter=off",
+            "-c", "dsql_audit.log_parameter_max_size=0", "-c", "dsql_audit.log_rows=off",
+            "-c", "dsql_audit.log_statement=on",
             "-c", "default_transaction_isolation=repeatable read",
         ]
 
@@ -1805,8 +2185,8 @@ class TestTxnDiscipline:
         txn.apply("CREATE TABLE a (x int)")
         err = dsql_mod.validate("INSERT INTO a VALUES (1)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "cannot be mixed" in err.message
+        assert (err.sqlstate, err.message, err.detail) == (
+            "0A000", "ddl and dml are not supported in the same transaction", "ddl count: 1, dml count: 1")
 
     def test_commit_resets_state(self):
         txn = dsql_mod.TxnState()
@@ -1832,8 +2212,7 @@ class TestTxnLimits:
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3001))
         err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert isinstance(err, dsql_mod.DsqlError)
-        assert err.sqlstate == "25006"
-        assert "3,000" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction row limit exceeded")
 
     def test_exactly_3000_rows_allowed(self):
         sql = "INSERT INTO t VALUES " + ",".join(f"({i})" for i in range(3000))
@@ -1847,13 +2226,14 @@ class TestTxnLimits:
         txn.apply(batch)
         err = dsql_mod.validate(batch, txn)  # 2000 + 2000 > 3000
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "3,000" in err.message
+        assert err.message == "transaction row limit exceeded"
 
     def test_oversized_statement_rejected(self):
         sql = "INSERT INTO t VALUES ('" + "x" * (10 * 1024 * 1024 + 1) + "')"
         err = dsql_mod.validate(sql, dsql_mod.TxnState())
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "10 MiB" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction size limit 10mb exceeded")
+        assert err.detail == "Current transaction size 10.00mb > 10mb"
 
     def test_duration_limit(self):
         txn = dsql_mod.TxnState()
@@ -1861,7 +2241,7 @@ class TestTxnLimits:
         txn.started_at -= 301  # simulate a 5+ minute old transaction
         err = dsql_mod.validate("INSERT INTO t VALUES (1)", txn)
         assert isinstance(err, dsql_mod.DsqlError)
-        assert "5 minute" in err.message
+        assert (err.sqlstate, err.message) == ("54000", "transaction age limit of 300s exceeded")
 
     def test_values_tuple_count(self):
         assert dsql_mod._values_tuple_count("INSERT INTO t VALUES (1, '(a'), (2)") == 2
@@ -2466,8 +2846,8 @@ class TestExtendedProtocol:
                 f"({i})" for i in range(3100)
             )
             result = c.extended(big)
-            assert result.sqlstate == "25006"
-            assert "3,000 row" in result.message
+            assert result.sqlstate == "54000"
+            assert result.message == "transaction row limit exceeded"
 
     def test_locking_clause_rules_apply_over_parse(self, dsql_proxy):
         with _WireClient(dsql_proxy) as c:
@@ -3790,6 +4170,84 @@ class TestLiveProxy:
         finally:
             conn.close()
 
+    def test_savepoints_through_the_proxy(self, dsql_proxy):
+        with _WireClient(dsql_proxy) as c:
+            assert c.simple("SAVEPOINT a").sqlstate == "25P01"
+            c.simple("CREATE TABLE sp_live (id int PRIMARY KEY)")
+            for run in (c.simple, c.extended):
+                run("BEGIN")
+                assert run("INSERT INTO sp_live VALUES (1)").ok
+                assert run("SAVEPOINT a").ok
+                # Refused by Postgres, then by the proxy: both recover.
+                assert run("INSERT INTO sp_live VALUES (1)").sqlstate == "23505"
+                assert run("SELECT 1").sqlstate == "25P02"
+                assert run("ROLLBACK TO a").ok
+                assert run("CREATE TABLE sp_no (i int)").sqlstate == "0A000"
+                assert run("SELECT 1").sqlstate == "25P02"
+                assert run("ROLLBACK TO SAVEPOINT a").ok
+                assert run("INSERT INTO sp_live VALUES (2)").ok
+                assert run("COMMIT").ok
+                assert run("DELETE FROM sp_live WHERE id IN (1, 2)").ok
+            c.simple("BEGIN")
+            assert c.simple("ROLLBACK TO nope").sqlstate == "3B001"
+            c.simple("ROLLBACK")
+            assert c.simple("BEGIN; SAVEPOINT a; INSERT INTO sp_live VALUES (3); "
+                            "ROLLBACK TO a; COMMIT").ok
+            assert c.simple("DROP TABLE sp_live").ok
+
+    def test_triggers_and_procedures_through_the_proxy(self, dsql_proxy):
+        psycopg2 = pytest.importorskip("psycopg2")
+        conn = _pg_connect(dsql_proxy)
+        try:
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE pl_live (id int PRIMARY KEY, ip inet, v int)")
+            cur.execute("CREATE FUNCTION pl_tr() RETURNS trigger LANGUAGE plpgsql AS "
+                        "$$ BEGIN NEW.v := NEW.id * 2; RETURN NEW; END $$")
+            cur.execute("CREATE TRIGGER pl_g BEFORE INSERT ON pl_live FOR EACH ROW "
+                        "EXECUTE FUNCTION pl_tr()")
+            cur.execute("CREATE PROCEDURE pl_p(n int) LANGUAGE plpgsql AS "
+                        "$$ BEGIN INSERT INTO pl_live VALUES (n, '10.0.0.1'); COMMIT; END $$")
+            cur.execute("CALL pl_p(21)")
+            cur.execute("SELECT id, host(ip), v FROM pl_live")
+            assert cur.fetchall() == [(21, "10.0.0.1", 42)]
+            # Reserved SQLSTATEs are refused when the RAISE runs.
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '40001'; END $$")
+            assert exc.value.pgcode == "0A000"
+            assert "RAISE with internal error code is not permitted" in str(exc.value)
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("DO $$ BEGIN RAISE EXCEPTION 'x' USING ERRCODE = '23505'; END $$")
+            assert exc.value.pgcode == "23505"
+            for sql in ("DROP TABLE pl_live", "DROP FUNCTION pl_tr", "DROP PROCEDURE pl_p"):
+                cur.execute(sql)
+        finally:
+            conn.close()
+
+    def test_max_1000_schemas(self, dsql_proxy, pg_backend):
+        psycopg2 = pytest.importorskip("psycopg2")
+        # Fill up on the backend directly: 1,000 round trips would be slow.
+        direct = psycopg2.connect(host=pg_backend[0], port=pg_backend[1], user="postgres", dbname="postgres")
+        direct.autocommit = True
+        conn = _pg_connect(dsql_proxy)
+        try:
+            cur, admin = conn.cursor(), direct.cursor()
+            admin.execute("SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' "
+                          "AND nspname NOT IN ('information_schema', 'public', 'sys')")
+            missing = 1000 - admin.fetchone()[0]
+            admin.execute(f"DO $$ BEGIN FOR i IN 1..{missing} LOOP "
+                          "EXECUTE 'CREATE SCHEMA lim_' || i; END LOOP; END $$")
+            with pytest.raises(psycopg2.Error) as exc:
+                cur.execute("CREATE SCHEMA lim_over")
+            assert exc.value.pgcode == "54000"
+            assert "creating more than 1000 schemas is not allowed" in str(exc.value)
+            cur.execute("CREATE SCHEMA IF NOT EXISTS lim_1")
+        finally:
+            admin.execute("DO $$ DECLARE r record; BEGIN FOR r IN SELECT nspname FROM pg_namespace "
+                          "WHERE nspname LIKE 'lim\\_%' LOOP EXECUTE 'DROP SCHEMA ' || r.nspname; "
+                          "END LOOP; END $$")
+            conn.close()
+            direct.close()
+
     def test_max_24_indexes_per_table(self, dsql_proxy):
         psycopg2 = pytest.importorskip("psycopg2")
         conn = _pg_connect(dsql_proxy)
@@ -3801,24 +4259,30 @@ class TestLiveProxy:
                 cur.fetchone()  # consume the job_id row
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute("CREATE INDEX ASYNC idx_live_24 ON idx_live (a)")
-            assert exc.value.pgcode == "0A000"
+            assert exc.value.pgcode == "54000"
             assert "24 indexes" in str(exc.value)
             cur.execute("DROP TABLE idx_live")
         finally:
             conn.close()
 
     def test_oc001_stale_catalog(self, dsql_proxy):
-        """A txn that outlives another session's DDL gets 40001 OC001 once."""
+        """A txn that outlives another session's DDL gets 40001 OC001, and no
+        savepoint recovers it: only a full rollback does."""
         psycopg2 = pytest.importorskip("psycopg2")
         stale = _pg_connect(dsql_proxy, autocommit=False)
         other = _pg_connect(dsql_proxy)
         try:
             stale.cursor().execute("SELECT 1")  # opens txn, caches catalog
+            stale.cursor().execute("SAVEPOINT a")
             other.cursor().execute("CREATE TABLE oc_live (a int)")  # bumps it
             with pytest.raises(psycopg2.Error) as exc:
                 stale.cursor().execute("SELECT 1")
             assert exc.value.pgcode == "40001"
             assert "OC001" in str(exc.value)
+            with pytest.raises(psycopg2.Error) as exc:
+                stale.cursor().execute("ROLLBACK TO a")
+            assert exc.value.pgcode == "40001"
+            stale.rollback()
             # Retry on the same session sees the fresh catalog.
             stale.cursor().execute("SELECT 1")
             other.cursor().execute("DROP TABLE oc_live")
@@ -3869,8 +4333,8 @@ class TestLiveProxy:
             )
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute(big)
-            assert exc.value.pgcode == "25006"
-            assert "3,000" in str(exc.value)
+            assert exc.value.pgcode == "54000"
+            assert "transaction row limit exceeded" in str(exc.value)
             cur.execute("SELECT count(*) FROM rl_live")
             assert cur.fetchone()[0] == 0
             cur.execute("DROP TABLE rl_live")
@@ -3885,8 +4349,8 @@ class TestLiveProxy:
             cur.execute("CREATE TABLE tx_live (a int)")  # psycopg2 sends BEGIN
             with pytest.raises(psycopg2.Error) as exc:
                 cur.execute("INSERT INTO tx_live VALUES (1)")
-            assert exc.value.pgcode == "25006"
-            assert "cannot be mixed" in str(exc.value)
+            assert exc.value.pgcode == "0A000"
+            assert "ddl and dml are not supported" in str(exc.value)
             conn.rollback()
         finally:
             conn.close()

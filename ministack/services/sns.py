@@ -1027,7 +1027,7 @@ def publish_internal(
         msg_id = new_uuid()
 
     _fanout(topic_arn, msg_id, message, subject, message_structure, msg_attrs,
-            message_group_id=message_group_id, message_dedup_id=dedup_id)
+            message_group_id=message_group_id, message_dedup_id=dedup_id, sequence_number=seq_number)
     logger.info(
         "SNS%s publish to %s: %s", " FIFO" if seq_number else "", topic_arn, message[:100]
     )
@@ -1204,7 +1204,7 @@ def _publish_batch(params):
                 }
 
             _fanout(topic_arn, msg_id, message, subject, message_structure, msg_attrs,
-                    message_group_id=group_id, message_dedup_id=dedup_id)
+                    message_group_id=group_id, message_dedup_id=dedup_id, sequence_number=seq_number)
 
             successful += (
                 "<member>"
@@ -1238,7 +1238,7 @@ def _publish_batch(params):
 
 def _fanout(topic_arn: str, msg_id: str, message: str, subject: str,
             message_structure: str = "", message_attributes: dict | None = None,
-            message_group_id: str = "", message_dedup_id: str = ""):
+            message_group_id: str = "", message_dedup_id: str = "", sequence_number: str | None = None):
     topic = _topic_by_arn_any_scope(topic_arn)
     if not topic:
         return
@@ -1264,7 +1264,7 @@ def _fanout(topic_arn: str, msg_id: str, message: str, subject: str,
         raw = sub.get("attributes", {}).get("RawMessageDelivery", "false") == "true"
         envelope = _build_envelope(
             topic_arn, msg_id, effective_message, subject,
-            message_attributes or {}, raw
+            message_attributes or {}, raw, sequence_number
         )
 
         if protocol == "sqs":
@@ -2126,13 +2126,14 @@ def _check_numeric(value: float, conditions: list) -> bool:
 
 
 def _build_envelope(topic_arn: str, msg_id: str, message: str, subject: str,
-                    message_attributes: dict, raw: bool) -> str:
+                    message_attributes: dict, raw: bool, sequence_number: str | None = None) -> str:
     if raw:
         return message
 
     envelope = {
         "Type": "Notification",
         "MessageId": msg_id,
+        "SequenceNumber": sequence_number,
         "TopicArn": topic_arn,
         "Subject": subject or None,
         "Message": message,
@@ -2142,6 +2143,9 @@ def _build_envelope(topic_arn: str, msg_id: str, message: str, subject: str,
         "SigningCertURL": "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-fake.pem",
         "UnsubscribeURL": f"http://{_HOST}:{_PORT}/?Action=Unsubscribe&SubscriptionArn=arn:aws:sns:{get_region()}:{get_account_id()}:example",
     }
+    if sequence_number:  # A FIFO topic's envelope is unsigned (AWS capture, eu-north-1).
+        for key in ("SignatureVersion", "Signature", "SigningCertURL"):
+            del envelope[key]
 
     if message_attributes:
         formatted = {}

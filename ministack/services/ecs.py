@@ -1973,6 +1973,12 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["volumes"] = binds
     if cap_add:
         kwargs["cap_add"] = cap_add
+    if cdef.get("readonlyRootFilesystem"):
+        kwargs["read_only"] = True
+    if cdef.get("memory"):
+        kwargs["mem_limit"] = f"{int(cdef['memory'])}m"
+    if (cdef.get("healthCheck") or {}).get("command"):
+        kwargs["healthcheck"] = _docker_healthcheck(cdef["healthCheck"])
     if td.get("pidMode") == "host":
         kwargs["pid_mode"] = "host"
     if host_mode:
@@ -1990,6 +1996,25 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         kwargs["platform"] = docker_platform
 
     return kwargs
+
+
+def _docker_healthcheck(check):
+    """An ECS healthCheck as Docker's, with ECS's defaults (API_HealthCheck)."""
+    seconds = 1_000_000_000
+    return {"test": list(check["command"]), "interval": int(check.get("interval") or 30) * seconds,
+            "timeout": int(check.get("timeout") or 5) * seconds, "retries": int(check.get("retries") or 3),
+            "start_period": int(check.get("startPeriod") or 0) * seconds}
+
+
+_DOCKER_HEALTH = {"healthy": "HEALTHY", "unhealthy": "UNHEALTHY"}
+
+
+def _task_health(statuses, essentials):
+    """UNHEALTHY if an essential container is, else UNKNOWN if one is, else HEALTHY (API_HealthCheck)."""
+    essential = [s for i, s in enumerate(statuses) if i >= len(essentials) or essentials[i]]
+    if "UNHEALTHY" in essential:
+        return "UNHEALTHY"
+    return "UNKNOWN" if not essential or "UNKNOWN" in essential else "HEALTHY"
 
 
 _PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
@@ -3165,6 +3190,10 @@ def _run_task(data):
                 bool(container.get("essential", True))
                 for container in td.get("containerDefinitions", [])
             ],
+            "_container_health_checks": [
+                index for index, container in enumerate(td.get("containerDefinitions", []))
+                if (container.get("healthCheck") or {}).get("command")
+            ],
             "_container_stop_timeouts": [
                 container.get("stopTimeout") or 30
                 for container in td.get("containerDefinitions", [])
@@ -3288,6 +3317,7 @@ def _maybe_mark_stopped(task, docker_client=None):
             return
         docker_ids = list(task["_docker_ids"])
         essentials = list(task.get("_container_essentials") or [])
+        checked = set(task.get("_container_health_checks") or [])
 
     docker_client = docker_client or _get_docker()
     if not docker_client:
@@ -3307,6 +3337,10 @@ def _maybe_mark_stopped(task, docker_client=None):
                 pass
             if getattr(container, "status", None) != "exited":
                 all_stopped = False
+                health = (container.attrs.get("State") or {}).get("Health") or {}
+                with resource_lock("ecs-task", task_arn):
+                    if index < len(task.get("containers", [])) and index in checked:
+                        task["containers"][index]["healthStatus"] = _DOCKER_HEALTH.get(health.get("Status"), "UNKNOWN")
                 continue
             result = container.wait()
             container_exit_code = result.get("StatusCode", 0)
@@ -3326,6 +3360,10 @@ def _maybe_mark_stopped(task, docker_client=None):
         if index >= len(essentials) or essentials[index]:
             essential_exited = True
 
+    with resource_lock("ecs-task", task_arn):
+        if _task_is_active(task_arn, task) and task.get("lastStatus") == "RUNNING":
+            task["healthStatus"] = _task_health(
+                [c.get("healthStatus", "UNKNOWN") for c in task.get("containers", [])], essentials)
     if not essential_exited and not all_stopped:
         return
 
