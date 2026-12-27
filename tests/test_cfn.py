@@ -9897,6 +9897,282 @@ def test_cfn_wafv2_web_acl_update_keeps_its_id_and_arn(cfn, wafv2):
         _delete_cfn_test_stack(cfn, stack_name)
 
 
+def _cfn_ip_set_template(uid, scope="REGIONAL", addresses=("192.0.2.0/24",),
+                         description="before", version="IPV4", with_acl=False):
+    resources = {
+        "Blocked": {
+            "Type": "AWS::WAFv2::IPSet",
+            "Properties": {
+                "Name": f"cfn-ipset-{uid}",
+                "Scope": scope,
+                "Description": description,
+                "IPAddressVersion": version,
+                "Addresses": list(addresses),
+                "Tags": [{"Key": "from", "Value": "cfn"}],
+            },
+        },
+    }
+    if with_acl:
+        resources["Acl"] = {
+            "Type": "AWS::WAFv2::WebACL",
+            "Properties": {
+                "Name": f"cfn-ipset-acl-{uid}",
+                "Scope": scope,
+                "DefaultAction": {"Allow": {}},
+                "Rules": [{
+                    "Name": "block-listed",
+                    "Priority": 0,
+                    "Action": {"Block": {}},
+                    "Statement": {"IPSetReferenceStatement": {
+                        "Arn": {"Fn::GetAtt": ["Blocked", "Arn"]}}},
+                    "VisibilityConfig": {
+                        "SampledRequestsEnabled": False,
+                        "CloudWatchMetricsEnabled": False,
+                        "MetricName": "blocked",
+                    },
+                }],
+                "VisibilityConfig": {
+                    "SampledRequestsEnabled": False,
+                    "CloudWatchMetricsEnabled": False,
+                    "MetricName": "acl",
+                },
+            },
+        }
+    return json.dumps({
+        "Resources": resources,
+        "Outputs": {
+            "SetRef": {"Value": {"Ref": "Blocked"}},
+            "SetId": {"Value": {"Fn::GetAtt": ["Blocked", "Id"]}},
+            "SetArn": {"Value": {"Fn::GetAtt": ["Blocked", "Arn"]}},
+        },
+    })
+
+
+@pytest.mark.parametrize(
+    ("scope", "arn_segment"), [("REGIONAL", "regional"), ("CLOUDFRONT", "global")])
+def test_cfn_wafv2_ip_set_reads_back_through_the_sdk(cfn, wafv2, scope, arn_segment):
+    """Ref is name|id|scope and GetAtt gives Arn and Id (aws-resource-wafv2-ipset);
+    GetIPSet and ListIPSets read back what the stack created, and deleting the
+    stack removes it."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name,
+                     TemplateBody=_cfn_ip_set_template(uid, scope=scope))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+        assert _output(stack, "SetRef") == f"{name}|{set_id}|{scope}"
+        assert _output(stack, "SetArn") == (
+            f"arn:aws:wafv2:us-east-1:000000000000:{arn_segment}/ipset/{name}/{set_id}")
+
+        got = wafv2.get_ip_set(Name=name, Scope=scope, Id=set_id)["IPSet"]
+        assert got["ARN"] == _output(stack, "SetArn")
+        assert got["Addresses"] == ["192.0.2.0/24"]
+        assert got["IPAddressVersion"] == "IPV4"
+        assert got["Description"] == "before"
+        assert [s["Id"] for s in wafv2.list_ip_sets(Scope=scope)["IPSets"]
+                if s["Name"] == name] == [set_id]
+        tags = wafv2.list_tags_for_resource(ResourceARN=got["ARN"])
+        assert tags["TagInfoForResource"]["TagList"] == [{"Key": "from", "Value": "cfn"}]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+    assert name not in {s["Name"] for s in wafv2.list_ip_sets(Scope=scope)["IPSets"]}
+
+
+def test_cfn_wafv2_ip_set_update_keeps_its_id_and_rolls_the_lock_token(cfn, wafv2):
+    """Addresses and Description are No interruption on the resource
+    reference, so the set keeps its id and ARN; a rename or a new Scope is a
+    replacement."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-upd-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+        before = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(
+            uid, addresses=("192.0.2.0/24", "198.51.100.7/32"), description="after"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") == set_id
+        after = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)
+        assert after["IPSet"]["Addresses"] == ["192.0.2.0/24", "198.51.100.7/32"]
+        assert after["IPSet"]["Description"] == "after"
+        assert after["LockToken"] != before["LockToken"]
+
+        renamed = _cfn_ip_set_template(uid, description="after").replace(
+            f'"Name": "{name}"', f'"Name": "{name}-b"')
+        cfn.update_stack(StackName=stack_name, TemplateBody=renamed)
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") != set_id
+        assert [s["Name"] for s in wafv2.list_ip_sets(Scope="REGIONAL")["IPSets"]
+                if s["Name"].startswith(name)] == [f"{name}-b"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_version_only_change_is_a_silent_no_op(cfn, wafv2):
+    """Recorded from a real account (us-east-1, 2026-12-11): changing only
+    IPAddressVersion gives UPDATE_COMPLETE and GetIPSet still answers IPV4,
+    because UpdateIPSet has no IPAddressVersion member."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-ver-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, version="IPV6"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") == set_id
+        got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
+        assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV4", ["192.0.2.0/24"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_version_and_addresses_to_ipv6_fails_address_validation(cfn, wafv2):
+    """Recorded from a real account: the new addresses are validated against
+    the set's existing IPV4 version, so the update fails with the service's
+    InvalidRequest handler error and rolls back."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-v6-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id = _output(stack, "SetId")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(
+            uid, addresses=("2001:db8::/32",), version="IPV6"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "")
+                   for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                   if e["LogicalResourceId"] == "Blocked" and e["ResourceStatus"] == "UPDATE_FAILED"]
+        assert len(reasons) == 1
+        assert ('Resource handler returned message: "Error reason: The parameter contains formatting '
+                'that is not valid., field: IP_ADDRESS, parameter: 2001:db8::/32 (Service: Wafv2, '
+                'Status Code: 400') in reasons[0]
+        assert "HandlerErrorCode: InvalidRequest" in reasons[0]
+        got = wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]
+        assert (got["IPAddressVersion"], got["Addresses"]) == ("IPV4", ["192.0.2.0/24"])
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_tags_update_in_place(cfn, wafv2):
+    """Recorded from a real account: a changed Tags value is applied to the
+    existing set (same id), and the stack is UPDATE_COMPLETE."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-tags-{uid}"
+    name = f"cfn-ipset-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        set_id, arn = _output(stack, "SetId"), _output(stack, "SetArn")
+
+        template = json.loads(_cfn_ip_set_template(uid))
+        template["Resources"]["Blocked"]["Properties"]["Tags"] = [{"Key": "from", "Value": "cfn-v2"}]
+        cfn.update_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SetId") == set_id
+        tags = wafv2.list_tags_for_resource(ResourceARN=arn)["TagInfoForResource"]["TagList"]
+        assert tags == [{"Key": "from", "Value": "cfn-v2"}]
+        assert wafv2.get_ip_set(Name=name, Scope="REGIONAL", Id=set_id)["IPSet"]["Id"] == set_id
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_description_pattern_fails_the_stack(cfn):
+    """Recorded from a real account: a Description under the pattern's
+    three-character minimum is refused before the set is created."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-desc-{uid}"
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, description="d1"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] in ("ROLLBACK_COMPLETE", "CREATE_FAILED"), stack.get("StackStatusReason")
+        reasons = " ".join(e.get("ResourceStatusReason", "")
+                           for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"])
+        assert "#/Description: failed validation constraint for keyword [pattern]" in reasons
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_wafv2_ip_set_refuses_a_name_already_used_in_the_scope(cfn, wafv2):
+    """CreateIPSet lists WAFDuplicateItemException, so a stack whose set has
+    the Name and Scope of an existing one fails instead of creating a second."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-dup-{uid}"
+    name = f"cfn-ipset-{uid}"
+    made = wafv2.create_ip_set(Name=name, Scope="REGIONAL", IPAddressVersion="IPV4",
+                               Addresses=["192.0.2.0/24"])["Summary"]
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        reasons = [e.get("ResourceStatusReason", "")
+                   for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+                   if e["LogicalResourceId"] == "Blocked" and e["ResourceStatus"] == "CREATE_FAILED"]
+        assert len(reasons) == 1
+        assert ('Resource handler returned message: "AWS WAF couldn\u2019t perform the operation because '
+                'some resource in your request is a duplicate of an existing one. (Service: Wafv2, '
+                'Status Code: 400') in reasons[0]
+        assert "HandlerErrorCode: AlreadyExists" in reasons[0]
+        assert [s["Id"] for s in wafv2.list_ip_sets(Scope="REGIONAL")["IPSets"]
+                if s["Name"] == name] == [made["Id"]]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=made["Id"], LockToken=made["LockToken"])
+
+
+def test_cfn_wafv2_web_acl_rule_references_the_ip_set(cfn, wafv2):
+    """A web ACL rule whose IPSetReferenceStatement takes the set's GetAtt Arn
+    reads back with that ARN, and the set can be updated underneath it."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-ipset-acl-{uid}"
+
+    cfn.create_stack(StackName=stack_name,
+                     TemplateBody=_cfn_ip_set_template(uid, with_acl=True))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        acl = next(a for a in wafv2.list_web_acls(Scope="REGIONAL")["WebACLs"]
+                   if a["Name"] == f"cfn-ipset-acl-{uid}")
+        rules = wafv2.get_web_acl(Name=acl["Name"], Scope="REGIONAL", Id=acl["Id"])["WebACL"]["Rules"]
+        assert rules[0]["Statement"]["IPSetReferenceStatement"]["ARN"] == _output(stack, "SetArn")
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(
+            uid, addresses=("203.0.113.0/24",), with_acl=True))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert wafv2.get_ip_set(Name=f"cfn-ipset-{uid}", Scope="REGIONAL",
+                                Id=_output(stack, "SetId"))["IPSet"]["Addresses"] == ["203.0.113.0/24"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
 def _cfn_backup_template(uid, hour, tag, encryption_key_arn=None):
     vault_props = {
         "BackupVaultName": f"cfn-vault-{uid}",
