@@ -4914,6 +4914,8 @@ def _cron_next_fire(fields, after_dt: datetime) -> datetime | None:
     iterate every minute.  Returns None if no match is found within 4 years.
     """
     min_s, hr_s, dom_struct, mon_s, dow_struct, yr_s, dom_raw, dow_raw = fields
+    if not mon_s:
+        return None  # a range that wraps around, such as NOV-FEB, which _cron_field doesn't expand
     dt = after_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
