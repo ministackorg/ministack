@@ -573,6 +573,8 @@ subnet = ec2.create_subnet(
 | `AWS::EC2::VPC` | VPC ID | VpcId, DefaultSecurityGroup, DefaultNetworkAcl |
 | `AWS::EC2::Subnet` | Subnet ID | SubnetId, AvailabilityZone |
 | `AWS::EC2::SecurityGroup` | SG ID | GroupId, VpcId |
+| `AWS::EC2::SecurityGroupIngress` | Security group rule ID | Id |
+| `AWS::EC2::SecurityGroupEgress` | Security group rule ID | Id |
 | `AWS::EC2::InternetGateway` | IGW ID | InternetGatewayId |
 | `AWS::EC2::VPCGatewayAttachment` | Attachment ID | — |
 | `AWS::EC2::RouteTable` | RTB ID | RouteTableId |
@@ -611,6 +613,7 @@ subnet = ec2.create_subnet(
 | `AWS::Signer::SigningProfile` | Profile ARN | Arn, ProfileName, ProfileVersion, ProfileVersionArn |
 | `AWS::Signer::ProfilePermission` | `<statement id>\|<profile name>` | — |
 | `AWS::WAFv2::WebACL` | WebACL ID | Arn, Id |
+| `AWS::WAFv2::IPSet` | `name\|id\|scope` | Arn, Id |
 | `AWS::CloudFront::Distribution` | Distribution ID | Arn, DomainName, Id |
 | `AWS::CloudWatch::Alarm` | Alarm name | Arn |
 | `AWS::CloudWatch::Dashboard` | Dashboard name | — |
