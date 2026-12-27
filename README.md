@@ -613,6 +613,7 @@ subnet = ec2.create_subnet(
 | `AWS::WAFv2::WebACL` | WebACL ID | Arn, Id |
 | `AWS::CloudFront::Distribution` | Distribution ID | Arn, DomainName, Id |
 | `AWS::CloudWatch::Alarm` | Alarm name | Arn |
+| `AWS::Budgets::Budget` | Budget name | — |
 | `AWS::CloudWatch::Dashboard` | Dashboard name | — |
 | `AWS::RDS::DBCluster` | Cluster ID | Arn, Endpoint.Address, Endpoint.Port, ReadEndpoint.Address |
 | `AWS::RDS::DBSubnetGroup` | Subnet group name | DBSubnetGroupArn |

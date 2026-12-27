@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **CloudFormation — `AWS::Budgets::Budget`** — stacks can now create, update and delete budgets with their notifications and tags. Changing the notifications of a budget with an explicit name fails with `AlreadyExists`, as on AWS. Contributed by @hiddengearz.
 - **Aurora DSQL — PL/pgSQL, procedures and `DO`** — with `DSQL_STRICT=1` they were refused. PL/pgSQL functions, `CREATE PROCEDURE`, `CALL` and `DO` now run, while `EXCEPTION` blocks, explicit cursors, `RAISE LOG`/`DEBUG` and other languages answer `0A000`, and a `RAISE` with a reserved SQLSTATE fails when it runs, as on the live service (eu-central-1, 2026-12-23). Contributed by @vivedo.
 - **Aurora DSQL — triggers** — `CREATE TRIGGER` was refused. Row, statement and constraint triggers now work, with `SET CONSTRAINTS`; `TRUNCATE` and event triggers answer `0A000`, as on the live service. Contributed by @vivedo.
 - **Aurora DSQL — savepoints** — `SAVEPOINT` was refused. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` now work over both protocols; `ROLLBACK TO` recovers a failed transaction and takes back what the undone statements counted toward the transaction limits. `AND CHAIN` answers `0A000`. Contributed by @vivedo.
@@ -19,6 +20,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Aurora DSQL — three-Region clusters** — `multiRegionEnabled` creates a cluster that reads `PENDING_SETUP` until three clusters list each other (the peering step follows the AWS documentation), and contradictory or empty `multiRegionProperties` answer the live service's errors. Peers share no data. Contributed by @vivedo.
 
 ### Fixed
+- **Budgets — whole-number amounts** — a `BudgetLimit` of `1` reads back as `1.0`, and a new budget's `ActualSpend` is `0.0`, as on AWS. Contributed by @hiddengearz.
 - **Aurora DSQL — transaction limit errors** — the row, size, age and 24-index limits answered `25006` or `0A000` and now `54000` with the live service's message, and DML after DDL answers `0A000` instead of `25006`. `COMMENT`, `GRANT` and `REVOKE` count as DDL. Contributed by @vivedo.
 - **Aurora DSQL — `UpdateCluster` without members** — it answered `ValidationException`. It is now accepted, and every update answers with status `UPDATING`, as on the live service. Contributed by @vivedo.
 - **CloudFormation — metric math alarms** — `AWS::CloudWatch::Alarm` now accepts `Metrics`, and an update can switch an alarm between `Metrics` and `MetricName`. A request with both is refused, in a stack and in `PutMetricAlarm`. Metric math expressions are stored but not evaluated. Contributed by @hiddengearz.
