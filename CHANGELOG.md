@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **CloudFormation — standalone security group rules** — `AWS::EC2::SecurityGroupIngress` and `AWS::EC2::SecurityGroupEgress` failed as unrecognized resource types. Stacks now create, update and delete them, `Ref` and `Id` return the `sgr-` ID, a rule the group already has is accepted under the same ID, and a standalone egress rule removes the default allow-all one. `GroupName` and `SourceSecurityGroupName` are refused. Contributed by @hiddengearz.
 - **Aurora DSQL — PL/pgSQL, procedures and `DO`** — with `DSQL_STRICT=1` they were refused. PL/pgSQL functions, `CREATE PROCEDURE`, `CALL` and `DO` now run, while `EXCEPTION` blocks, explicit cursors, `RAISE LOG`/`DEBUG` and other languages answer `0A000`, and a `RAISE` with a reserved SQLSTATE fails when it runs, as on the live service (eu-central-1, 2026-12-23). Contributed by @vivedo.
 - **Aurora DSQL — triggers** — `CREATE TRIGGER` was refused. Row, statement and constraint triggers now work, with `SET CONSTRAINTS`; `TRUNCATE` and event triggers answer `0A000`, as on the live service. Contributed by @vivedo.
 - **Aurora DSQL — savepoints** — `SAVEPOINT` was refused. `SAVEPOINT`, `RELEASE` and `ROLLBACK TO` now work over both protocols; `ROLLBACK TO` recovers a failed transaction and takes back what the undone statements counted toward the transaction limits. `AND CHAIN` answers `0A000`. Contributed by @vivedo.
