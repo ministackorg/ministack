@@ -1031,6 +1031,8 @@ def _validate_template_statics(template: dict) -> None:
 _WRITABLE_SCHEMA_PROPERTIES = {
     "AWS::Events::Archive": frozenset(("ArchiveName", "Description", "EventPattern", "KmsKeyIdentifier",
                                        "RetentionDays", "SourceArn")),
+    # A nested attribute of the object-valued WorkloadIdentityDetails (measured on AWS).
+    "AWS::BedrockAgentCore::Runtime": frozenset(("WorkloadIdentityDetails.WorkloadIdentityArn",)),
 }
 
 
