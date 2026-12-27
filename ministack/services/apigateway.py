@@ -1807,12 +1807,21 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
         if k.lower() not in ("host", "content-length"):
             req.add_header(k, v)
     try:
-        status, resp_headers_raw, resp_body = await _urlopen_async(req, _PROXY_TIMEOUT_SECONDS)
+        timeout_ms = int(integration.get("timeoutInMillis") or 0)
+    except (TypeError, ValueError):
+        timeout_ms = 0
+    timeout = min(timeout_ms / 1000, _PROXY_TIMEOUT_SECONDS) if timeout_ms > 0 else _PROXY_TIMEOUT_SECONDS
+    try:
+        status, resp_headers_raw, resp_body = await asyncio.wait_for(
+            _urlopen_async(req, timeout), timeout)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
         return status, resp_headers, resp_body
     except urllib.error.HTTPError as e:
         return e.code, {"Content-Type": "application/json"}, e.read()
     except Exception as ex:
+        if isinstance(ex, (asyncio.TimeoutError, TimeoutError)) or isinstance(
+                getattr(ex, "reason", None), TimeoutError):
+            return 503, {"Content-Type": "application/json"}, b'{"message":"Service Unavailable"}'
         return 502, {"Content-Type": "application/json"}, json.dumps({"message": str(ex)}).encode()
 
 
