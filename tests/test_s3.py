@@ -2747,6 +2747,7 @@ def test_s3_eventbridge_notification(s3, sqs, eb):
     assert body["detail-type"] == "Object Created"
     assert body["detail"]["bucket"]["name"] == "s3-eb-bkt"
     assert body["detail"]["object"]["key"] == "hello.txt"
+    assert "version-id" not in body["detail"]["object"]
     assert body["detail"]["reason"] == "PutObject"
 
 
@@ -2831,6 +2832,7 @@ def test_s3_eventbridge_notification_copy_reason(s3, sqs, eb):
     body = json.loads(msgs["Messages"][0]["Body"])
     assert body["detail-type"] == "Object Created"
     assert body["detail"]["object"]["key"] == "dst.txt"
+    assert "version-id" not in body["detail"]["object"]
     assert body["detail"]["reason"] == "CopyObject"
 
 
@@ -2863,6 +2865,40 @@ def test_s3_eventbridge_notification_object_deleted(s3, sqs, eb):
     assert body["detail-type"] == "Object Deleted"
     assert body["detail"]["reason"] == "DeleteObject"
     assert body["detail"]["deletion-type"] == "Permanently Deleted"
+    assert "version-id" not in body["detail"]["object"]
+
+
+def test_s3_eventbridge_notification_version_id(s3, sqs, eb):
+    """``object.version-id`` is the version the request made, or the delete marker, but never ``null``."""
+    bucket = _bucket(s3, versioned=True)
+    s3.put_bucket_notification_configuration(
+        Bucket=bucket,
+        NotificationConfiguration={"EventBridgeConfiguration": {}},
+    )
+    queue_url, queue_arn = _queue(sqs, bucket)
+    eb.put_rule(
+        Name=bucket,
+        EventPattern=json.dumps({"source": ["aws.s3"], "detail": {"bucket": {"name": [bucket]}}}),
+        State="ENABLED",
+    )
+    eb.put_targets(Rule=bucket, Targets=[{"Id": "t", "Arn": queue_arn}])
+
+    def event_object():
+        [msg] = sqs.receive_message(QueueUrl=queue_url, WaitTimeSeconds=5)["Messages"]
+        sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+        return json.loads(msg["Body"])["detail"]["object"]
+
+    put = s3.put_object(Bucket=bucket, Key="src.txt", Body=b"x")
+    assert event_object()["version-id"] == put["VersionId"]
+    copied = s3.copy_object(Bucket=bucket, Key="dst.txt", CopySource=f"{bucket}/src.txt")
+    assert event_object()["version-id"] == copied["VersionId"]
+    deleted = s3.delete_object(Bucket=bucket, Key="src.txt")
+    assert event_object()["version-id"] == deleted["VersionId"]
+
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Suspended"})
+    assert s3.delete_object(Bucket=bucket, Key="dst.txt")["VersionId"] == "null"
+    assert "version-id" not in event_object()
+
 
 def test_s3_list_object_versions(s3):
     s3.create_bucket(Bucket="s3-ver-bkt")

@@ -9144,6 +9144,96 @@ def _ec2_sg_delete(physical_id, props):
     _ec2._tags.pop(physical_id, None)
 
 
+def _ec2_sg_rule_group(props):
+    """The security group a standalone rule belongs to."""
+    for name in ("GroupName", "SourceSecurityGroupName"):
+        if props.get(name):
+            raise ValueError(f"Properties.{name} is not supported; use the security group ID.")
+    _ec2._ensure_defaults_initialized()
+    group = _ec2._security_groups.get(props.get("GroupId"))
+    if group is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{props.get('GroupId')}' does not exist")
+    return group
+
+
+def _ec2_sg_is_default_egress(perm):
+    return (perm["IpProtocol"] == "-1" and [r["CidrIp"] for r in perm["IpRanges"]] == ["0.0.0.0/0"]
+            and not (perm["Ipv6Ranges"] or perm["PrefixListIds"] or perm["UserIdGroupPairs"]))
+
+
+def _ec2_sg_rule_create(is_egress, logical_id, props):
+    # AWS::EC2::SecurityGroupIngress/Egress fail at create without IpProtocol; the EC2 error is the reason.
+    if not props.get("IpProtocol"):
+        raise ValueError('Resource handler returned message: "' + _sdk_error(
+            "Invalid value 'null' for protocol. VPC security group rules must specify protocols explicitly.",
+            "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
+    group = _ec2_sg_rule_group(props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    perm = _ec2_sg_permissions([props])[0]
+    # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
+    # (inline or standalone) and answers the same sgr- id.
+    existing = next((e for e in group[key] if _ec2._rules_match(perm, e)), None)
+    if existing is not None:
+        rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, existing)
+        return rule_id, {"Id": rule_id}
+    rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, perm)
+    perm["SecurityGroupRuleId"] = rule_id
+    if is_egress:
+        # A group with an explicit egress rule no longer has the default allow-all one.
+        group[key] = [e for e in group[key] if not _ec2_sg_is_default_egress(e)]
+    group[key].append(perm)
+    return rule_id, {"Id": rule_id}
+
+
+def _ec2_sg_ingress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(False, logical_id, props)
+
+
+def _ec2_sg_egress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(True, logical_id, props)
+
+
+def _ec2_sg_rule_update(is_egress, physical_id, old_props, new_props):
+    """Description is the only in-place property; the engine replaces the rule for any other change."""
+    group = _ec2_sg_rule_group(new_props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    description = new_props.get("Description")
+    for perm in group[key]:
+        if perm.get("SecurityGroupRuleId") != physical_id:
+            continue
+        for ranges in ("IpRanges", "Ipv6Ranges", "PrefixListIds", "UserIdGroupPairs"):
+            for entry in perm[ranges]:
+                if description:
+                    entry["Description"] = description
+                else:
+                    entry.pop("Description", None)
+    return physical_id, {"Id": physical_id}
+
+
+def _ec2_sg_ingress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(False, physical_id, old_props, new_props)
+
+
+def _ec2_sg_egress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(True, physical_id, old_props, new_props)
+
+
+def _ec2_sg_rule_delete(is_egress, physical_id, props):
+    """Revoke the rule; a group already deleted took the rule with it."""
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    for group in _ec2._security_groups.values():
+        group[key] = [perm for perm in group[key] if perm.get("SecurityGroupRuleId") != physical_id]
+    _ec2._tags.pop(physical_id, None)
+
+
+def _ec2_sg_ingress_delete(physical_id, props):
+    _ec2_sg_rule_delete(False, physical_id, props)
+
+
+def _ec2_sg_egress_delete(physical_id, props):
+    _ec2_sg_rule_delete(True, physical_id, props)
+
+
 def _ec2_igw_create(logical_id, props, stack_name):
     igw_id = _ec2._new_igw_id()
     _ec2._internet_gateways[igw_id] = {
@@ -16045,6 +16135,13 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
     "AWS::ApplicationAutoScaling::ScalingPolicy": ("PolicyName", "ResourceId", "ScalableDimension",
                                                    "ScalingTargetId", "ServiceNamespace"),
+    # Every property but Description is "Update requires: Replacement".
+    "AWS::EC2::SecurityGroupIngress": (
+        "CidrIp", "CidrIpv6", "FromPort", "GroupId", "GroupName", "IpProtocol", "SourcePrefixListId",
+        "SourceSecurityGroupId", "SourceSecurityGroupName", "SourceSecurityGroupOwnerId", "ToPort"),
+    "AWS::EC2::SecurityGroupEgress": (
+        "CidrIp", "CidrIpv6", "DestinationPrefixListId", "DestinationSecurityGroupId", "FromPort",
+        "GroupId", "IpProtocol", "ToPort"),
     "AWS::Events::Archive": ("ArchiveName", "SourceArn"),
     "AWS::CloudFormation::StackSet": ("PermissionModel", "StackSetName"),
     "AWS::DocDB::DBCluster": ("AvailabilityZones", "DBClusterIdentifier", "DBSubnetGroupName", "KmsKeyId",
@@ -16890,6 +16987,16 @@ _RESOURCE_HANDLERS = {
         "update": _ec2_sg_update,
         "update_with_logical_id": True,
         "delete": _ec2_sg_delete,
+    },
+    "AWS::EC2::SecurityGroupIngress": {
+        "create": _ec2_sg_ingress_create,
+        "update": _ec2_sg_ingress_update,
+        "delete": _ec2_sg_ingress_delete,
+    },
+    "AWS::EC2::SecurityGroupEgress": {
+        "create": _ec2_sg_egress_create,
+        "update": _ec2_sg_egress_update,
+        "delete": _ec2_sg_egress_delete,
     },
     "AWS::EC2::InternetGateway": {
         "create": _ec2_igw_create,

@@ -2583,6 +2583,7 @@ class _TargetDeliveryError(Exception):
     def __init__(self, code, message):
         super().__init__(message)
         self.code, self.message = code, message
+        self.payload = None  # what the target would have received, set for a schedule
 
 
 def _send_to_target_dlq(target, event_json, rule, failure, retry_attributes=None):
@@ -2600,7 +2601,8 @@ def _send_to_target_dlq(target, event_json, rule, failure, retry_attributes=None
 
 
 def _invoke_target(target, event, rule, view=None, from_rule=True):
-    """Deliver ``event`` to ``target``; a schedule passes ``from_rule`` False and itself as ``rule``."""
+    """Deliver ``event`` to ``target``; a schedule passes ``from_rule`` False and itself as ``rule``, and
+    gets a refused delivery raised, because its dead-letter messages have another format."""
     arn = target.get("Arn", "")
 
     # The tree the rule matched on, so a rule cannot fire on a field whose
@@ -2674,9 +2676,11 @@ def _invoke_target(target, event, rule, view=None, from_rule=True):
             logger.warning("EventBridge: unsupported target type for ARN %s", arn)
     except _TargetDeliveryError as failure:
         logger.warning("EventBridge: target %s not delivered: %s %s", arn, failure.code, failure.message)
-        if from_rule:
-            # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
-            _send_to_target_dlq(target, event_payload, rule, failure)
+        if not from_rule:
+            failure.payload = event_payload
+            raise
+        # The DLQ gets what the target would have: Input, InputPath or InputTransformer applied (AWS capture).
+        _send_to_target_dlq(target, event_payload, rule, failure)
     except Exception as e:
         logger.error("EventBridge target dispatch error for %s: %s", arn, e)
 
