@@ -2357,6 +2357,27 @@ def test_apigw_http_proxy_timeout_is_configurable(monkeypatch):
     assert _timeout_from_env("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", 5.0) == 9.0
 
 
+def test_apigw_http_proxy_returns_503_for_asyncio_timeout(monkeypatch):
+    if asyncio.TimeoutError is TimeoutError:
+        # Model Python 3.10, where asyncio's timeout is a separate exception.
+        class AsyncioTimeoutError(Exception):
+            pass
+
+        monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
+
+    async def _timed_out(*_args):
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(_apigw, "_urlopen_async", _timed_out)
+    status, headers, body = asyncio.run(_apigw._invoke_http_proxy(
+        {"integrationUri": "http://example.test"}, "/", "GET", {}, b"", {},
+    ))
+
+    assert (status, headers["Content-Type"], body) == (
+        503, "application/json", b'{"message":"Service Unavailable"}',
+    )
+
+
 def test_apigw_routekey_in_lambda_event(apigw, lam):
     """routeKey in Lambda event should reflect the matched route, not hardcoded $default."""
     import urllib.request as _urlreq
