@@ -10205,6 +10205,68 @@ def test_s3_copy_of_an_object_its_acl_opens_to_another_account(copy_across_accou
     assert _denied(copier.copy_object, Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"})
 
 
+@pytest.mark.auth_contract
+def test_s3_upload_part_copy_into_a_deleted_bucket_does_not_read_the_source(copy_across_accounts):
+    """An upload whose bucket is gone cannot take a part from another account's private object."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_object(Bucket=src, Key="k", Body=b"secret")
+    part = {"Bucket": dst, "Key": "multi", "PartNumber": 1, "CopySource": {"Bucket": src, "Key": "k"},
+            "UploadId": copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]}
+    assert _denied(copier.upload_part_copy, **part)
+    copier.delete_bucket(Bucket=dst)
+    try:
+        with pytest.raises(ClientError) as err:
+            copier.upload_part_copy(**part)
+        assert err.value.response["Error"]["Code"] == "NoSuchBucket"
+    finally:
+        copier.create_bucket(Bucket=dst)
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_object_with_an_upload_id_still_needs_the_tag_grant(copy_across_accounts):
+    """Only partNumber and uploadId together make a part copy, which takes no tags."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    _allow_account(owner, src, "222222222222", "s3:GetObject")
+
+    def add_upload_id(request, **_):
+        request.url += "?uploadId=x"
+
+    copier.meta.events.register("before-sign.s3.CopyObject", add_upload_id)
+    assert _denied(copier.copy_object, Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"})
+
+
+@pytest.mark.auth_contract
+def test_s3_anonymous_copy_needs_the_tag_grant_on_the_destination(copy_across_accounts):
+    """A public policy without PutObjectTagging refuses an unsigned copy that writes tags, as it does a signed one."""
+    owner, _, src, _ = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    owner.delete_public_access_block(Bucket=src)
+    owner.put_bucket_policy(Bucket=src, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject"],
+        "Resource": f"arn:aws:s3:::{src}/*"}]}))
+    for directive in ({}, {"x-amz-tagging-directive": "REPLACE", "x-amz-tagging": "c=d"}):
+        copied = requests.put(f"{ENDPOINT}/{src}/copy", headers={"x-amz-copy-source": f"{src}/tagged", **directive})
+        assert copied.status_code == 403, directive
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_takes_the_version_its_grant_was_checked_for(copy_across_accounts):
+    """A blank versionId in front of a real one does not turn the version's grant into one for the current object."""
+    owner, copier, src, dst = copy_across_accounts
+    old = owner.put_object(Bucket=src, Key="k", Body=b"old")["VersionId"]
+    owner.put_object(Bucket=src, Key="k", Body=b"new")
+    _allow_account(owner, src, "222222222222", "s3:GetObjectVersion")
+    source = f"{src}/k?versionId=&versionId={old}"
+    copier.copy_object(Bucket=dst, Key="copy", CopySource=source)
+    upload_id = copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]
+    part = copier.upload_part_copy(Bucket=dst, Key="multi", UploadId=upload_id, PartNumber=1, CopySource=source)
+    copier.complete_multipart_upload(Bucket=dst, Key="multi", UploadId=upload_id, MultipartUpload={
+        "Parts": [{"PartNumber": 1, "ETag": part["CopyPartResult"]["ETag"]}]})
+    for key in ("copy", "multi"):
+        assert copier.get_object(Bucket=dst, Key=key)["Body"].read() == b"old"
+
+
 # ---------------------------------------------------------------------------
 # Cross-Region Replication (#2158)
 # ---------------------------------------------------------------------------

@@ -1668,6 +1668,9 @@ def _apply_bucket_scope(method: str, bucket: str, key: str, headers: dict,
     if anonymous:
         if not _foreign_bucket_allows(owner, bucket, key, method, query_params, "", headers):
             return _error("AccessDenied", "Access Denied", 403, f"/{bucket}/{key}" if key else f"/{bucket}")
+        copy_denied = _copy_destination_denied(owner, bucket, key, headers, query_params, "")
+        if copy_denied is not None:
+            return copy_denied
         set_request_account_id(owner)
         return None
     caller = get_account_id()
@@ -1716,7 +1719,7 @@ def _copied_extras(headers: dict, query_params: dict) -> tuple[bool, bool]:
     """Whether a CopyObject takes the tags and the annotations of its source along. UploadPartCopy takes neither."""
     owner, bucket_name, key, version = _copy_source_object(headers)
     bucket = _buckets.get_scoped(owner, None, bucket_name)
-    if bucket is None or "uploadId" in query_params:
+    if bucket is None or {"partNumber", "uploadId"} <= query_params.keys():
         return False, False
     stored = (bucket_name, key, _resolve_subresource_version({"versionId": version}, bucket, key))
     return (headers.get("x-amz-tagging-directive", "COPY").upper() != "REPLACE"
@@ -6997,7 +7000,7 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
     # containing "?versionId" arrives encoded (%3FversionId) and must stay
     # part of the key, while a real versionId qualifier arrives as a bare "?".
     raw_source = headers.get("x-amz-copy-source", "").lstrip("/")
-    raw_path, _, src_query = raw_source.partition("?")
+    raw_path = raw_source.partition("?")[0]
     src_path = url_unquote(raw_path)
     src_parts = src_path.split("/", 1)
     if len(src_parts) < 2:
@@ -7016,9 +7019,7 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
 
     # A `?versionId=` on the copy source selects a specific version to copy,
     # rather than the current object (AWS copies that exact version).
-    src_version_id = None
-    if src_query:
-        src_version_id = _parse_qs(src_query, keep_blank_values=True).get("versionId", [None])[0]
+    *_, src_version_id = _copy_source_object(headers)
 
     dest_bucket = _ensure_bucket(bucket_name)
     if dest_bucket is None:
@@ -9393,6 +9394,10 @@ def _upload_part(bucket_name: str, key: str, body: bytes, query_params: dict, he
 
 def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, headers: dict):
     """UploadPartCopy — copy a range from an existing object as a multipart part."""
+    # An upload outlives its deleted bucket, and without a bucket nothing has checked the access to the source.
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+
     upload_id = _qp(query_params, "uploadId")
     part_number = int(_qp(query_params, "partNumber", "1"))
 
@@ -9409,7 +9414,7 @@ def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, heade
     # CopyObject does: a key containing "?versionId" arrives encoded and must
     # stay part of the key, while a real versionId qualifier is a bare "?".
     raw_source = headers.get("x-amz-copy-source", "").lstrip("/")
-    raw_path, _, src_query = raw_source.partition("?")
+    raw_path = raw_source.partition("?")[0]
     src_parts = url_unquote(raw_path).split("/", 1)
     if len(src_parts) < 2:
         return _error("InvalidArgument", "Copy Source must mention the source bucket and key", 400)
@@ -9423,9 +9428,7 @@ def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, heade
 
     # A `?versionId=` on the copy source selects the exact version to copy the
     # range from, not the current object.
-    src_version_id = None
-    if src_query:
-        src_version_id = _parse_qs(src_query, keep_blank_values=True).get("versionId", [None])[0]
+    *_, src_version_id = _copy_source_object(headers)
 
     if src_version_id:
         ventry = next(
