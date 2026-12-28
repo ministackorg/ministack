@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — event filters** — some event source mapping filters silently dropped records or let the wrong ones through. For example, a filter for items without a `deletedAt` attribute never invoked the function, and `$or`, `equals-ignore-case` and array values never matched. Filters now follow the same rules as EventBridge patterns, as on AWS. Contributed by @antonie-popovic.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
