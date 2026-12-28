@@ -3016,6 +3016,12 @@ async def handle_request(
     return status, resp_headers, resp_body
 
 
+# Bucket configurations this service does not serve. Unrouted, a PUT or DELETE would create or delete the bucket itself.
+_UNSERVED_BUCKET_CONFIGURATIONS = {
+    "abac", "analytics", "default-storage-class", "inventory", "metadataAnnotationTable", "metadataConfiguration",
+    "metadataInventoryTable", "metadataJournalTable", "metadataTable", "metrics"}
+
+
 def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, query_params: dict) -> tuple:
     if method == "GET" and not bucket:
         return _list_buckets(query_params, _signed_region(headers, query_params))
@@ -3146,6 +3152,11 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
         if "publicAccessBlock" in query_params:
             return _get_public_access_block(bucket)
         return _list_objects_v1(bucket, query_params)
+
+    if method in ("PUT", "DELETE") and _UNSERVED_BUCKET_CONFIGURATIONS & query_params.keys():
+        if _ensure_bucket(bucket) is None:
+            return _no_such_bucket(bucket)
+        return _error("NotImplemented", "This bucket configuration is not implemented", 501, f"/{bucket}")
 
     if method == "PUT":
         if "policy" in query_params:

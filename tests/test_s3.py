@@ -14500,6 +14500,25 @@ def test_s3_list_parts_checksums_follow_the_upload(s3):
         s3.delete_bucket(Bucket=bucket)
 
 
+@pytest.mark.parametrize("config", [
+    "abac", "analytics", "default-storage-class", "inventory", "metadataAnnotationTable", "metadataConfiguration",
+    "metadataInventoryTable", "metadataJournalTable", "metadataTable", "metrics"])
+def test_s3_unserved_bucket_configuration_does_not_create_or_delete_the_bucket(s3, config):
+    bucket = f"unserved-{_uuid_mod.uuid4().hex[:8]}"
+    url = f"{ENDPOINT}/{bucket}?{config}&id=c"
+    for call in (requests.put, requests.delete):
+        missing = call(url)
+        assert (missing.status_code, "<Code>NoSuchBucket</Code>" in missing.text) == (404, True)
+    s3.create_bucket(Bucket=bucket)
+    try:
+        for call in (requests.put, requests.delete):
+            refused = call(url)
+            assert (refused.status_code, "<Code>NotImplemented</Code>" in refused.text) == (501, True)
+        assert s3.head_bucket(Bucket=bucket)
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
 def _it_config(config_id, tierings=(("ARCHIVE_ACCESS", 90),), **extra):
     return {"Id": config_id, "Status": "Enabled",
             "Tierings": [{"AccessTier": t, "Days": d} for t, d in tierings], **extra}

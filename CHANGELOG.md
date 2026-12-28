@@ -26,6 +26,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Aurora DSQL — transaction limit errors** — the row, size, age and 24-index limits answered `25006` or `0A000` and now `54000` with the live service's message, and DML after DDL answers `0A000` instead of `25006`. `COMMENT`, `GRANT` and `REVOKE` count as DDL. Contributed by @vivedo.
 - **Aurora DSQL — `UpdateCluster` without members** — it answered `ValidationException`. It is now accepted, and every update answers with status `UPDATING`, as on the live service. Contributed by @vivedo.
 - **CloudFormation — metric math alarms** — `AWS::CloudWatch::Alarm` now accepts `Metrics`, and an update can switch an alarm between `Metrics` and `MetricName`. A request with both is refused, in a stack and in `PutMetricAlarm`. Metric math expressions are stored but not evaluated. Contributed by @hiddengearz.
+- **S3 — bucket configurations that are not served** — deleting an inventory, metrics, analytics or metadata configuration deleted the bucket itself when it was empty, and putting one could create a bucket or answer `200` without storing anything. These requests now answer `501 NotImplemented` and leave the bucket alone. Contributed by @yyoungjin.
 
 ### Fixed
 - **Lambda (Docker) — container images** — Image functions now receive `AWS_LAMBDA_RUNTIME_API` and can use a runtime interface client without starting an emulator on port 8080.
