@@ -700,10 +700,7 @@ _CUSTOM_NAME_REPLACEMENT = {
     # name, as the replacement's CreateUserPoolDomain does.
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
-    # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
-    # can change under a kept name: Budget updates in place. Recorded from a real
-    # account (us-east-1, 2026-12-11): the replacement's create fails in the Budgets
-    # handler on the taken name, not with the custom-named-resource sentence.
+    # A replacement under a kept name fails in the Budgets handler (AWS capture).
     "AWS::Budgets::Budget": {
         "name": ["Budget", "BudgetName"],
         "exists": ('Resource handler returned message: "A budget or resource with the same name but a '
@@ -14732,18 +14729,11 @@ def _athena_workgroup_delete(physical_id, props):
 
 
 # --- AWS::Budgets::Budget ---
-# Calls the Budgets handlers CreateBudget (with NotificationsWithSubscribers and
-# ResourceTags), UpdateBudget and DeleteBudget reach. Ref is the budget name, and
-# the type has no Fn::GetAtt attributes. Per the template reference, Budget and
-# ResourceTags update in place, while BudgetName and NotificationsWithSubscribers
-# require replacement; a budget that keeps its BudgetName cannot be replaced, since
-# the new budget is created before the old one is deleted and the name is taken.
 # https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-budgets-budget.html
 
 
 def _budget_timestamp(value):
-    """A TimePeriod Start/End as the API's epoch seconds: the template carries epoch
-    seconds or an ISO 8601 date."""
+    """A TimePeriod Start/End, epoch seconds or ISO 8601, as the API's epoch seconds."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     try:
@@ -14762,8 +14752,7 @@ def _budget_spend(spend):
 
 
 def _budget_api_shape(budget, name):
-    """The BudgetData property as the API's Budget: names, numbers and booleans the
-    template may carry as strings or scalars are coerced to the API types."""
+    """The Budget property in the API's types."""
     data = copy.deepcopy(budget)
     data["BudgetName"] = name
     if isinstance(data.get("BudgetLimit"), dict):
@@ -14792,10 +14781,7 @@ _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 def _budget_name(logical_id, props, stack_name):
-    """The explicit BudgetName, else the name a real account generated (us-east-1,
-    2026-12-11): ``{LogicalId}-{region}-{12 alphanumerics}``, with no stack name. The
-    suffix is derived from the stack and logical id (and the replacement seed) so an
-    update recomputes the same name, as ``_physical_name`` does."""
+    """The BudgetName, else ``{LogicalId}-{region}-{12 alphanumerics}`` derived from the stack (AWS capture)."""
     explicit = (props.get("Budget") or {}).get("BudgetName")
     if explicit:
         return explicit
@@ -16282,14 +16268,12 @@ def _location_tracker_delete(physical_id, props):
 
 # --- Amazon Bedrock AgentCore (AWS::BedrockAgentCore::Runtime) ---
 
-# Properties whose value is a map keyed by user-chosen names: their keys keep
-# their case when the template's PascalCase is turned into the API's camelCase.
+# Maps keyed by user-chosen names keep their keys' case.
 _AGENTCORE_VERBATIM_MAPS = ("EnvironmentVariables", "AdvertisedScopeMapping")
 
 
 def _agentcore_api_value(value, verbatim=False):
-    """A template value in the API's shape: both sides name a structure's
-    members alike, PascalCase in the template and camelCase in the API."""
+    """A template value with the API's camelCase member names."""
     if isinstance(value, dict):
         return {
             (key if verbatim else key[:1].lower() + key[1:]):
@@ -16302,8 +16286,7 @@ def _agentcore_api_value(value, verbatim=False):
 
 
 def _agentcore_runtime_body(props):
-    """The Create/Update request for a runtime's properties. ProtocolConfiguration is the protocol
-    name where the API takes a structure. Tags are left out: the service has no tag operations."""
+    """The Create/Update request for a runtime's properties. MiniStack has no AgentCore tag operations yet."""
     body = _agentcore_api_value({key: value for key, value in props.items() if key != "Tags"})
     if "protocolConfiguration" in body:
         body["protocolConfiguration"] = {"serverProtocol": body["protocolConfiguration"]}
@@ -16315,13 +16298,17 @@ def _agentcore_call(resource_type, action, resp):
     if status >= 400:
         data = json.loads(body) if body else {}
         if data.get("__type") == "ValidationException":
-            # The handler's wording for a request the service refuses (measured on AWS).
             message = _sdk_error(f"Invalid request provided: {data.get('message', '')}",
                                  "BedrockAgentCoreControl", status)
             raise ValueError(f'Resource handler returned message: "{message}" '
                              f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
         raise ValueError(f"{resource_type} {action} failed: {body!r}")
     return json.loads(body) if body else {}
+
+
+def _agentcore_cfn_time(value):
+    """GetAtt timestamps carry nine fractional digits (AWS capture)."""
+    return re.sub(r"\.(\d+)Z$", lambda m: "." + m.group(1)[:9].ljust(9, "0") + "Z", value)
 
 
 def _agentcore_runtime_attrs(rec):
@@ -16331,9 +16318,9 @@ def _agentcore_runtime_attrs(rec):
         "AgentRuntimeId": rec["agentRuntimeId"],
         "AgentRuntimeVersion": rec["agentRuntimeVersion"],
         "Status": rec["status"],
-        "CreatedAt": _agentcore._iso(rec["createdAt"]),
-        "LastUpdatedAt": _agentcore._iso(rec["lastUpdatedAt"]),
-        # An object, as on AWS; the nested WorkloadIdentityArn is not a readable attribute.
+        "CreatedAt": _agentcore_cfn_time(_agentcore._iso(rec["createdAt"])),
+        "LastUpdatedAt": _agentcore_cfn_time(_agentcore._iso(rec["lastUpdatedAt"])),
+        "FailureReason": rec.get("failureReason") or "",
         "WorkloadIdentityDetails": {
             "WorkloadIdentityArn": rec["workloadIdentityDetails"]["workloadIdentityArn"]},
     }
@@ -16344,18 +16331,17 @@ def _agentcore_runtime_create(logical_id, props, stack_name):
     created = _agentcore_call("AWS::BedrockAgentCore::Runtime", "create",
                               _agentcore._create_agent_runtime(json.dumps(_agentcore_runtime_body(props))))
     rec = _agentcore._runtimes[created["agentRuntimeId"]]
-    # Ref is the runtime's id (measured on AWS).
+    # Ref is the runtime's id (AWS capture), not the ARN the docs give.
     return rec["agentRuntimeId"], _agentcore_runtime_attrs(rec)
 
 
 def _agentcore_runtime_update(physical_id, old_props, new_props, stack_name):
-    """UpdateAgentRuntime makes a new version under the same id and ARN (measured on AWS). A changed
-    AgentRuntimeName replaces the runtime, which ``_update_resource`` does before this runs."""
+    """A new version under the same id and ARN (AWS capture)."""
     import ministack.services.bedrock_agentcore as _agentcore
     rec = _agentcore._runtimes[physical_id]
     old_body, new_body = _agentcore_runtime_body(old_props), _agentcore_runtime_body(new_props)
     if old_body != new_body:
-        # UpdateAgentRuntime keeps what a request leaves out; the template dropping a property removes it.
+        # A property dropped from the template is removed from the runtime.
         for key in old_body.keys() - new_body.keys():
             rec.pop(key, None)
         _agentcore_call("AWS::BedrockAgentCore::Runtime", "update",
