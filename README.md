@@ -573,6 +573,8 @@ subnet = ec2.create_subnet(
 | `AWS::EC2::VPC` | VPC ID | VpcId, DefaultSecurityGroup, DefaultNetworkAcl |
 | `AWS::EC2::Subnet` | Subnet ID | SubnetId, AvailabilityZone |
 | `AWS::EC2::SecurityGroup` | SG ID | GroupId, VpcId |
+| `AWS::EC2::SecurityGroupIngress` | Security group rule ID | Id |
+| `AWS::EC2::SecurityGroupEgress` | Security group rule ID | Id |
 | `AWS::EC2::InternetGateway` | IGW ID | InternetGatewayId |
 | `AWS::EC2::VPCGatewayAttachment` | Attachment ID | — |
 | `AWS::EC2::RouteTable` | RTB ID | RouteTableId |
@@ -611,6 +613,7 @@ subnet = ec2.create_subnet(
 | `AWS::Signer::SigningProfile` | Profile ARN | Arn, ProfileName, ProfileVersion, ProfileVersionArn |
 | `AWS::Signer::ProfilePermission` | `<statement id>\|<profile name>` | — |
 | `AWS::WAFv2::WebACL` | WebACL ID | Arn, Id |
+| `AWS::WAFv2::IPSet` | `name\|id\|scope` | Arn, Id |
 | `AWS::CloudFront::Distribution` | Distribution ID | Arn, DomainName, Id |
 | `AWS::CloudWatch::Alarm` | Alarm name | Arn |
 | `AWS::Budgets::Budget` | Budget name | — |
@@ -960,7 +963,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 | `SFN_MOCK_CONFIG` | _(unset)_ | Path to JSON file for Step Functions mock testing; compatible with AWS SFN Local format. Also accepts `LOCALSTACK_SFN_MOCK_CONFIG` |
 | `ATHENA_ENGINE` | `auto` | SQL engine for Athena: `auto`, `duckdb`, `mock` |
 | `SMTP_HOST` | _(unset)_ | SMTP server for SES email relay (e.g. `mailhog:1025`). When set, SES SendEmail/SendRawEmail actually deliver mail, in the background after the `MessageId` is returned, with a 10-second connect timeout. When unset, emails are stored in-memory only |
-| `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` | `30` | API Gateway v1/v2 HTTP `HTTP_PROXY` / `HTTP` integration: upstream request timeout (seconds) |
+| `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` | `30` | Maximum upstream wait in seconds for HTTP API (v2) `HTTP_PROXY` integrations. A shorter `TimeoutInMillis` takes precedence. REST API (v1) `HTTP_PROXY` and `HTTP` integrations use their own `timeoutInMillis` |
 | `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` | `5` | API Gateway v2 JWT authorizer: JWKS document fetch timeout (seconds) |
 | `USE_SSL` | `0` | Enable HTTPS on the gateway listener. Accepts `1`, `true`, `yes`. LocalStack-compatible flag name |
 | `MINISTACK_SSL_CERT` | _(unset)_ | Optional PEM-encoded server certificate path; required together with `MINISTACK_SSL_KEY`. When unset, MiniStack auto-generates a self-signed cert under `${TMPDIR}/ministack-tls/` (cached across restarts) |
@@ -976,7 +979,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 
 ### API Gateway HTTP proxy execution model
 
-API Gateway v1/v2 HTTP proxy forwarding uses non-blocking event-loop semantics by offloading the upstream socket call to a worker thread. This preserves AWS-compatible response behavior while preventing long-running proxy calls from stalling unrelated requests (for example, parallel DynamoDB operations). The same non-blocking path is used for JWT **JWKS** fetches. Tune wall-clock limits with `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` and `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` at the bottom of the [Configuration](#configuration) table above.
+API Gateway v1/v2 HTTP proxy forwarding uses non-blocking event-loop semantics by offloading the upstream socket call to a worker thread. This preserves AWS-compatible response behavior while preventing long-running proxy calls from stalling unrelated requests (for example, parallel DynamoDB operations). The same non-blocking path is used for JWT **JWKS** fetches. A REST API integration is bounded by its own `timeoutInMillis`, as on AWS. Tune the HTTP API and JWKS wall-clock limits with `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` and `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` at the bottom of the [Configuration](#configuration) table above.
 
 ### Cognito OIDC discovery (`USE_SSL=1`)
 
@@ -1310,53 +1313,6 @@ print(json.loads(resp["Payload"].read()))  # {'statusCode': 200, 'body': '{"hell
 Layers that ship npm packages work too — MiniStack resolves the `nodejs/node_modules` subdirectory inside each layer zip and prepends it to the module search path.
 
 MiniStack also sets the standard Lambda runtime environment before the handler module is loaded, including `LAMBDA_TASK_ROOT`, `AWS_LAMBDA_FUNCTION_NAME`, `AWS_LAMBDA_FUNCTION_MEMORY_SIZE`, and `_LAMBDA_FUNCTION_ARN`. That keeps import-time Lambda detection and conditional handler setup aligned with AWS warm runtime behaviour.
-
-### Lambda Proxy (BYO container)
-
-For languages AWS doesn't ship a runtime for (PHP, Deno, Bun, custom builds), point a function at your own running container instead of having MiniStack execute a deployment package. MiniStack forwards the Lambda event to that container as an HTTP POST and returns its JSON response as the function result.
-
-The function is a real Lambda in MiniStack's registry — it has an ARN, shows up in `list-functions`, and works as a target for API Gateway `AWS_PROXY` integrations, EventBridge rules, SQS event sources, Step Functions tasks, and any other Lambda trigger. Only the execute hop is redirected.
-
-Configure it per-function via the standard `CreateFunction` API:
-
-```python
-import boto3
-lam = boto3.client("lambda", endpoint_url="http://localhost:4566", region_name="us-east-1",
-                   aws_access_key_id="test", aws_secret_access_key="test")
-
-lam.create_function(
-    FunctionName="phpapi",
-    Runtime="provided",                                # any value; ignored in proxy mode
-    Role="arn:aws:iam::000000000000:role/r",
-    Handler="index.handler",                           # any value; ignored in proxy mode
-    Code={"ZipFile": b"PK\x05\x06" + b"\x00" * 18},    # empty zip stub
-    Environment={"Variables": {
-        "MINISTACK_LAMBDA_PROXY_URL": "http://host.docker.internal:9000/invoke",
-    }},
-)
-```
-
-Or globally via env var at startup: `MINISTACK_LAMBDA_PROXY_<func-name>=http://...`.
-
-Your container receives the Lambda event JSON as the request body. Reply with the function's response as JSON (or a Lambda Proxy response shape `{"statusCode", "headers", "body"}` if it sits behind API Gateway). MiniStack passes these context headers on every forward:
-
-| Header | Value |
-|---|---|
-| `X-Amzn-Lambda-Function-Name` | `phpapi` |
-| `X-Amzn-Lambda-Function-Version` | `$LATEST` |
-| `X-Amzn-Lambda-Function-Arn` | `arn:aws:lambda:us-east-1:000000000000:function:phpapi` |
-| `X-Amzn-Lambda-Request-Id` | per-invocation UUID |
-| `X-Amzn-Lambda-Deadline-Ms` | epoch-ms when the function timeout expires |
-
-Errors map to Lambda's standard error shape so async-invoke retry, DLQ, destinations, and CloudWatch error metrics behave the same as for any other executor:
-
-| What happened | `errorType` | `errorMessage` |
-|---|---|---|
-| Container unreachable | `Runtime.HandlerError` | `Proxy target … unreachable: …` |
-| Took longer than the function `Timeout` | `Sandbox.Timedout` | `Task timed out after N.00 seconds` |
-| Container returned non-2xx | `Runtime.HandlerError` | `Proxy target returned HTTP <code>: <body…>` |
-
-**What this is not:** AWS Lambda doesn't have a feature called "register an externally-running container as my function." If you want byte-for-byte parity in production, ship the same container as a Lambda container image (`PackageType=Image`) and use the AWS Lambda Runtime Interface inside it. Proxy mode is a local-dev shortcut for the inner-loop case; what your production code sees from MiniStack at the SDK boundary is identical to AWS, but the handler signature inside your container differs from a real Lambda runtime contract.
 
 ---
 

@@ -1102,6 +1102,90 @@ def test_scheduler_scheduled_time_after_a_schedule_starts_over(tick, created_sta
     assert tick(80) == []
 
 
+@pytest.fixture
+def queues(monkeypatch):
+    """Two empty queues, "target" and "dlq", and what a consumer reads from them in the test's own process."""
+    from ministack.services import sqs
+
+    sqs.reset()
+    for name in ("target", "dlq"):
+        sqs._act_create_queue({"QueueName": name}, "")
+
+    def _tick(second):
+        monkeypatch.setattr(scheduler_mod.time, "time", lambda: float(second))
+        scheduler_mod._tick_schedules()
+        read = {}
+        for name in ("target", "dlq"):
+            queue = sqs._queue_by_arn(f"arn:aws:sqs:us-east-1:000000000000:{name}")
+            read[name] = [(m["body"], {k: v["StringValue"] for k, v in m["message_attributes"].items()})
+                          for m in queue["messages"]]
+            queue["messages"].clear()
+        return read
+
+    yield _tick
+    sqs.reset()
+
+
+@pytest.mark.parametrize("created_by", ["CreateSchedule", "stack"])
+@pytest.mark.parametrize("retry_policy, exhausted", [
+    ({"MaximumRetryAttempts": 0}, {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts"}),
+    (None, {}),
+])
+def test_scheduler_missing_queue_goes_to_the_dead_letter_queue(queues, created_by, retry_policy, exhausted):
+    """Observed on AWS (us-east-1, 2026-12-23): with either retry policy, one message arrived, without retries.
+    Its body was the SendMessage call and its attributes were these."""
+    from ministack.services.cloudformation import provisioners
+    from ministack.services.sqs import _queue_url
+
+    props = _schedule_props("rate(1 hour)", "<aws.scheduler.scheduled-time> <aws.scheduler.execution-id>")
+    props["Target"].update(Arn="arn:aws:sqs:us-east-1:000000000000:missing",
+                           DeadLetterConfig={"Arn": "arn:aws:sqs:us-east-1:000000000000:dlq"})
+    if retry_policy:
+        props["Target"]["RetryPolicy"] = retry_policy
+    queues(0)
+    if created_by == "stack":
+        provisioners._scheduler_schedule_create("Job", {"Name": "job", **props}, "stack")
+    else:
+        assert _request("POST", "/schedules/job", props)[0] == 200
+
+    read = queues(10)
+    assert read["target"] == []
+    [(body, attributes)] = read["dlq"]
+    execution_id = attributes.pop("EXECUTION_ID")
+    assert str(uuid.UUID(execution_id)) == execution_id
+    assert body == (f'{{"MessageBody":"1970-01-01T00:00:00Z {execution_id}",'
+                    f'"QueueUrl":"{_queue_url("missing")}"}}')
+    assert attributes == {
+        "CONTAINS_INVALID_PAYLOAD": "false",
+        "ERROR_CODE": "AWS.SimpleQueueService.NonExistentQueue",
+        "ERROR_MESSAGE": "The specified queue does not exist.",
+        "IS_PAYLOAD_TRUNCATED": "false",
+        "RETRY_ATTEMPTS": "0",
+        "SCHEDULED_TIME": "1970-01-01T00:00:00Z",
+        "SCHEDULE_ARN": "arn:aws:scheduler:us-east-1:000000000000:schedule/default/job",
+        "TARGET_ARN": "arn:aws:sqs:us-east-1:000000000000:missing",
+        **exhausted,
+    }
+    assert queues(20) == {"target": [], "dlq": []}
+
+
+@pytest.mark.parametrize("dead_letter_config", [
+    None, {"Arn": "arn:aws:sqs:us-east-1:000000000000:missing-too"}, {"Arn": "not-an-arn"}, "not an object",
+])
+def test_scheduler_failed_delivery_does_not_stop_the_other_schedules(queues, dead_letter_config):
+    lost = _schedule_props("rate(1 hour)", "lost")
+    lost["Target"].update(Arn="arn:aws:sqs:us-east-1:000000000000:missing", DeadLetterConfig=dead_letter_config)
+    delivered = _schedule_props("rate(1 hour)", "delivered")
+    delivered["Target"]["DeadLetterConfig"] = {"Arn": "arn:aws:sqs:us-east-1:000000000000:dlq"}
+    queues(0)
+    for name, props in (("lost", lost), ("delivered", delivered)):
+        # An older version could store an ARN that is refused now.
+        accepted = {**props, "Target": {**props["Target"], "DeadLetterConfig": None}}
+        assert _request("POST", f"/schedules/{name}", accepted)[0] == 200
+        scheduler_mod._schedules[f"default/{name}"]["Target"] = props["Target"]
+    assert queues(10) == {"target": [("delivered", {})], "dlq": []}
+
+
 def _epoch(utc):
     return _dt.datetime.fromisoformat(utc).replace(tzinfo=_dt.timezone.utc).timestamp()
 
@@ -1192,6 +1276,91 @@ def test_scheduler_refuses_an_unknown_time_zone(zone, message):
         provisioners._scheduler_schedule_update("job", {}, refused, "stack")
     assert _request("GET", "/schedules/new")[0] == 404
     assert _body(_request("GET", "/schedules/job"))["ScheduleExpressionTimezone"] == "UTC"
+
+
+_ENUM_ERROR = ("1 validation error detected: Value 'MAYBE' at '{}' failed to satisfy constraint: "
+               "Member must satisfy enum value set: [{}]")
+
+
+@pytest.mark.parametrize("change, message", [
+    *(({"ScheduleExpression": expression}, f"Invalid Schedule Expression {expression}.") for expression in (
+        "rate(banana)", "rate(0 minutes)", "rate(-1 minutes)", "rate(30 seconds)", "rate(1.5 hours)", "cron(nope)",
+        "cron(0 25 * * ? *)", "cron(0 12 * * * *)", "every day", "at(2030-13-01T00:00:00)")),
+    ({"ScheduleExpression": "cron(0 12 1 1 ? 2020)"},
+     "The schedule expression cron(0 12 1 1 ? 2020), with StartDate null and EndDate null, is invalid because it "
+     "will never schedule an invocation."),
+    ({"State": "MAYBE"}, _ENUM_ERROR.format("state", "ENABLED, DISABLED")),
+    ({"ActionAfterCompletion": "MAYBE"}, _ENUM_ERROR.format("actionAfterCompletion", "DELETE, NONE")),
+    ({"FlexibleTimeWindow": {"Mode": "MAYBE"}}, _ENUM_ERROR.format("flexibleTimeWindow.mode", "FLEXIBLE, OFF")),
+    ({"Target": {"Arn": "arn:aws:sqs:us-east-1:000000000000:target", "RoleArn": "arn:aws:iam::000000000000:role/test",
+                 "DeadLetterConfig": {"Arn": "arn:aws:sns:us-east-1:123456789012:x"}}},
+     "1 validation error detected: Value 'arn:aws:sns:us-east-1:123456789012:x' at 'target.deadLetterConfig.arn' "
+     "failed to satisfy constraint: Member must satisfy regular expression pattern: "
+     r"arn:aws[a-z-]*:sqs:[a-z0-9\-]+:\d{12}:[a-zA-Z0-9\-_]+"),
+])
+def test_scheduler_refuses_invalid_values(change, message):
+    """Observed on AWS (us-east-1, 2026-12-23): from CreateSchedule, for rate(banana) and the State also from
+    UpdateSchedule, and for the dead-letter queue only from UpdateSchedule."""
+    from ministack.services.cloudformation import provisioners
+
+    valid = _schedule_props("rate(1 hour)", "job")
+    refused = {**valid, **change}
+    assert _request("POST", "/schedules/job", valid)[0] == 200
+    before = _body(_request("GET", "/schedules/job"))
+    for method, name in (("POST", "new"), ("PUT", "job")):
+        resp = _request(method, f"/schedules/{name}", refused)
+        assert (resp[0], _body(resp)["__type"], _body(resp)["Message"]) == (400, "ValidationException", message)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        provisioners._scheduler_schedule_create("Job", {"Name": "new", **refused}, "stack")
+    with pytest.raises(ValueError, match=re.escape(message)):
+        provisioners._scheduler_schedule_update("job", valid, refused, "stack")
+    assert _request("GET", "/schedules/new")[0] == 404
+    assert _body(_request("GET", "/schedules/job")) == before
+
+
+@pytest.mark.parametrize("expression", [
+    "cron(60 0 * * ? *)", "cron(70/5 * * * ? *)", "cron(0-99999999999 * * * ? *)", "cron(0 0 0 * ? *)",
+    "cron(0 0 1 13/1 ? *)", "cron(0 0 ? * 8 *)", "cron(0 0 1 1 ? 2200)", "cron(0 0 * * ? *",
+])
+def test_scheduler_refuses_cron_values_out_of_range(expression):
+    """AWS was only observed to refuse the hour 25."""
+    resp = _request("POST", "/schedules/job", _schedule_props(expression, "job"))
+    assert (resp[0], _body(resp)["Message"]) == (400, f"Invalid Schedule Expression {expression}.")
+
+
+@pytest.mark.parametrize("expression", [
+    "rate(1 minutes)", "rate(5 minute)",  # observed on AWS (us-east-1, 2026-12-23), the others were not
+    "cron(0 12 L * ? *)", "cron(0 12 15W * ? *)", "cron(0/5 8-17 ? JAN,FEB MON-FRI *)", "cron(0 12 ? * 2#1 *)",
+    "cron(0 12 ? * 6L *)", "cron(0 12 1 1 ? 2199)",
+])
+def test_scheduler_accepts_valid_expressions(expression):
+    assert _request("POST", "/schedules/job", _schedule_props(expression, "job"))[0] == 200
+
+
+def test_scheduler_cron_without_a_year_runs_every_year(tick):
+    """Observed on AWS (us-east-1, 2026-12-23): cron(0 12 * * ?) was accepted. When it runs was not observed."""
+    tick(_epoch("2026-12-31T11:59:50"))
+    assert _request("POST", "/schedules/job", _schedule_props("cron(0 12 * * ?)", "job"))[0] == 200
+    assert tick(_epoch("2026-12-31T11:59:55")) == []
+    assert tick(_epoch("2026-12-31T12:00:05")) == ["job"]
+    assert tick(_epoch("2027-01-01T12:00:05")) == ["job"]
+
+
+@pytest.mark.parametrize("last_year, refused", [("2026", True), ("2027", False), ("2040", False)])
+def test_scheduler_cron_that_never_runs_again(tick, last_year, refused):
+    tick(_epoch("2026-12-23T12:00:00"))
+    resp = _request("POST", "/schedules/job", _schedule_props(f"cron(0 0 1 1 ? 2020-{last_year})", "job"))
+    assert resp[0] == (400 if refused else 200)
+
+
+@pytest.mark.parametrize("expression", ["cron(0 0 1 NOV-FEB ? *)", "rate(0 minutes)", "cron(99 99 * * ? *)"])
+def test_scheduler_saved_expression_that_never_runs_does_not_stop_the_others(tick, expression):
+    """An older version could save the last two."""
+    tick(0)
+    for name in ("never", "other"):
+        assert _request("POST", f"/schedules/{name}", _schedule_props("rate(1 minute)", name))[0] == 200
+    scheduler_mod._schedules["default/never"]["ScheduleExpression"] = expression
+    assert [tick(second) for second in (10, 70)] == [["other"], ["other"]]
 
 
 @pytest.mark.parametrize("zone, due", [

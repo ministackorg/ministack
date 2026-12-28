@@ -833,6 +833,12 @@ _CUSTOM_NAME_REPLACEMENT = {
             old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
         ),
     },
+    "AWS::WAFv2::IPSet": {
+        "name": "Name",
+        "requires_replacement": lambda old, new: (
+            old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
+        ),
+    },
     "AWS::EKS::Cluster": {
         "name": "Name",
         "requires_replacement": lambda old, new: (
@@ -4392,14 +4398,12 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
-def _scheduler_time_zone(props):
-    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+def _scheduler_check(props):
+    """Fail the resource for a time zone, expression, enum value or dead-letter queue ARN that AWS refuses."""
     import ministack.services.scheduler as _sched
-    zone = props.get("ScheduleExpressionTimezone")
-    invalid = _sched._time_zone_error(zone)
+    invalid = _sched._constraint_error(props) or _sched._expression_error(props)
     if invalid:
         raise ValueError(json.loads(invalid[2])["Message"])
-    return zone
 
 
 def _scheduler_dates(props):
@@ -4423,10 +4427,11 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     group = props.get("GroupName", "default")
+    _scheduler_check(props)
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
-        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
+        "ScheduleExpressionTimezone": props.get("ScheduleExpressionTimezone"),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -9162,6 +9167,107 @@ def _ec2_sg_delete(physical_id, props):
     _ec2._tags.pop(physical_id, None)
 
 
+def _ec2_sg_id_by_name(name):
+    """A default-VPC group named in GroupName or SourceSecurityGroupName (aws-resource-ec2-securitygroupingress)."""
+    vpc_id = _ec2._DEFAULT_VPC_ID
+    group_id = next((g["GroupId"] for g in _ec2._security_groups.values()
+                     if g.get("GroupName") == name and g.get("VpcId") == vpc_id), None)
+    if group_id is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{name}' does not exist in default VPC '{vpc_id}'")
+    return group_id
+
+
+def _ec2_sg_rule_group(props):
+    """The security group a standalone rule belongs to."""
+    _ec2._ensure_defaults_initialized()
+    group_id = props.get("GroupId") or (_ec2_sg_id_by_name(props["GroupName"]) if props.get("GroupName") else None)
+    group = _ec2._security_groups.get(group_id)
+    if group is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{props.get('GroupId')}' does not exist")
+    return group
+
+
+def _ec2_sg_is_default_egress(perm):
+    return (perm["IpProtocol"] == "-1" and [r["CidrIp"] for r in perm["IpRanges"]] == ["0.0.0.0/0"]
+            and not (perm["Ipv6Ranges"] or perm["PrefixListIds"] or perm["UserIdGroupPairs"]))
+
+
+def _ec2_sg_rule_create(is_egress, logical_id, props):
+    # AWS::EC2::SecurityGroupIngress/Egress fail at create without IpProtocol; the EC2 error is the reason.
+    if not props.get("IpProtocol"):
+        raise ValueError('Resource handler returned message: "' + _sdk_error(
+            "Invalid value 'null' for protocol. VPC security group rules must specify protocols explicitly.",
+            "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
+    group = _ec2_sg_rule_group(props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    if props.get("SourceSecurityGroupName") and not props.get("SourceSecurityGroupId"):
+        props = {**props, "SourceSecurityGroupId": _ec2_sg_id_by_name(props["SourceSecurityGroupName"])}
+        props.pop("SourceSecurityGroupName")
+    perm = _ec2_sg_permissions([props])[0]
+    # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
+    # (inline or standalone) and answers the same sgr- id.
+    existing = next((e for e in group[key] if _ec2._rules_match(perm, e)), None)
+    if existing is not None:
+        rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, existing)
+        return rule_id, {"Id": rule_id}
+    rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, perm)
+    perm["SecurityGroupRuleId"] = rule_id
+    if is_egress:
+        # A group with an explicit egress rule no longer has the default allow-all one.
+        group[key] = [e for e in group[key] if not _ec2_sg_is_default_egress(e)]
+    group[key].append(perm)
+    return rule_id, {"Id": rule_id}
+
+
+def _ec2_sg_ingress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(False, logical_id, props)
+
+
+def _ec2_sg_egress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(True, logical_id, props)
+
+
+def _ec2_sg_rule_update(is_egress, physical_id, old_props, new_props):
+    """Description is the only in-place property; the engine replaces the rule for any other change."""
+    group = _ec2_sg_rule_group(new_props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    description = new_props.get("Description")
+    for perm in group[key]:
+        if perm.get("SecurityGroupRuleId") != physical_id:
+            continue
+        for ranges in ("IpRanges", "Ipv6Ranges", "PrefixListIds", "UserIdGroupPairs"):
+            for entry in perm[ranges]:
+                if description:
+                    entry["Description"] = description
+                else:
+                    entry.pop("Description", None)
+    return physical_id, {"Id": physical_id}
+
+
+def _ec2_sg_ingress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(False, physical_id, old_props, new_props)
+
+
+def _ec2_sg_egress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(True, physical_id, old_props, new_props)
+
+
+def _ec2_sg_rule_delete(is_egress, physical_id, props):
+    """Revoke the rule; a group already deleted took the rule with it."""
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    for group in _ec2._security_groups.values():
+        group[key] = [perm for perm in group[key] if perm.get("SecurityGroupRuleId") != physical_id]
+    _ec2._tags.pop(physical_id, None)
+
+
+def _ec2_sg_ingress_delete(physical_id, props):
+    _ec2_sg_rule_delete(False, physical_id, props)
+
+
+def _ec2_sg_egress_delete(physical_id, props):
+    _ec2_sg_rule_delete(True, physical_id, props)
+
+
 def _ec2_igw_create(logical_id, props, stack_name):
     igw_id = _ec2._new_igw_id()
     _ec2._internet_gateways[igw_id] = {
@@ -12546,6 +12652,75 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 
     _waf.update_web_acl_record(acl, {**new_props, "Rules": _waf.api_rules_from_cfn(new_props.get("Rules", []))})
     return physical_id, {"Arn": acl["ARN"], "Id": acl_id}
+
+
+# ---------------------------------------------------------------------------
+# WAFv2 IPSet
+# ---------------------------------------------------------------------------
+
+# Description pattern of the resource schema (aws-resource-wafv2-ipset), narrower than the API's.
+_WAF_IP_SET_DESCRIPTION_RE = re.compile(
+    r"^[a-zA-Z0-9=:#@/\-,.][a-zA-Z0-9+=:#@/\-,.\s]+[a-zA-Z0-9+=:#@/\-,.]{1,256}$")
+
+
+def _waf_ip_set_check_description(logical_id, props):
+    if "Description" in props and not _WAF_IP_SET_DESCRIPTION_RE.search(str(props["Description"])):
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError("ValidationException", ""))
+
+
+def _waf_ip_set_error(logical_id, exc):
+    """The stack failure for a refused IP set (captured 2026-12-11)."""
+    if exc.code == "ValidationException":
+        return ValueError(f"Properties validation failed for resource {logical_id} with message: "
+                          "#/Description: failed validation constraint for keyword [pattern]")
+    handler_code = "AlreadyExists" if exc.code == "WAFDuplicateItemException" else "InvalidRequest"
+    return ValueError(f'Resource handler returned message: "{exc.message} (Service: Wafv2, Status Code: 400, '
+                      f'Request ID: {new_uuid()}) (SDK Attempt Count: 1)" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: {handler_code})")
+
+
+def _waf_ip_set_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
+    _waf_ip_set_check_description(logical_id, props)
+    try:
+        uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
+    except _waf.DuplicateItemError as exc:
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError(
+            "WAFDuplicateItemException", _waf._DUPLICATE_ITEM_MESSAGE)) from exc
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id, exc) from exc
+    # Ref is "name|id|scope" (aws-resource-wafv2-ipset).
+    return f"{name}|{uid}|{record['Scope']}", {"Arn": arn, "Id": uid}
+
+
+def _waf_ip_set_delete(physical_id, props):
+    _name, uid, scope = _waf_web_acl_parts(physical_id, props)
+    _waf.delete_ip_set_record(uid, scope)
+
+
+def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
+                       logical_id=None):
+    """In place, keeping id and ARN; a lone IPAddressVersion change is a no-op (captured 2026-12-11)."""
+    name = new_props.get("Name") or _physical_name(
+        stack_name, logical_id or physical_id, max_len=128)
+    _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
+    ipset = _waf.ip_set_record(uid, scope)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id,
+        name, ipset.get("Name") if ipset else None,
+        _waf_ip_set_create, _waf_ip_set_delete,
+    )
+    if replaced is not None:
+        return replaced
+
+    _waf_ip_set_check_description(logical_id or physical_id, new_props)
+    try:
+        _waf.update_ip_set_record(ipset, new_props)
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id or physical_id, exc) from exc
+    if new_props.get("Tags") != old_props.get("Tags"):
+        _waf.replace_tags(ipset["ARN"], new_props.get("Tags", []))
+    return physical_id, {"Arn": ipset["ARN"], "Id": uid}
 
 
 # ---------------------------------------------------------------------------
@@ -16005,9 +16180,10 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
+    _scheduler_check(new_props)
     changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                                                   "State", "Description") if prop in new_props}
-    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    changes["ScheduleExpressionTimezone"] = new_props.get("ScheduleExpressionTimezone") or "UTC"
     changes.update(_scheduler_dates(new_props))
     _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
     schedule.update(changes)
@@ -16109,6 +16285,13 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
     "AWS::ApplicationAutoScaling::ScalingPolicy": ("PolicyName", "ResourceId", "ScalableDimension",
                                                    "ScalingTargetId", "ServiceNamespace"),
+    # Every property but Description is "Update requires: Replacement".
+    "AWS::EC2::SecurityGroupIngress": (
+        "CidrIp", "CidrIpv6", "FromPort", "GroupId", "GroupName", "IpProtocol", "SourcePrefixListId",
+        "SourceSecurityGroupId", "SourceSecurityGroupName", "SourceSecurityGroupOwnerId", "ToPort"),
+    "AWS::EC2::SecurityGroupEgress": (
+        "CidrIp", "CidrIpv6", "DestinationPrefixListId", "DestinationSecurityGroupId", "FromPort",
+        "GroupId", "IpProtocol", "ToPort"),
     "AWS::Events::Archive": ("ArchiveName", "SourceArn"),
     "AWS::CloudFormation::StackSet": ("PermissionModel", "StackSetName"),
     "AWS::DocDB::DBCluster": ("AvailabilityZones", "DBClusterIdentifier", "DBSubnetGroupName", "KmsKeyId",
@@ -16175,6 +16358,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "IpAddressType",
     ),
     "AWS::WAFv2::WebACL": ("Name", "Scope"),
+    "AWS::WAFv2::IPSet": ("Name", "Scope"),
     "AWS::CertificateManager::Certificate": _ACM_REPLACEMENT_PROPERTIES,
     "AWS::CloudFront::Function": ("Name",),
     "AWS::CodeDeploy::Application": ("ApplicationName", "ComputePlatform"),
@@ -16962,6 +17146,16 @@ _RESOURCE_HANDLERS = {
         "update_with_logical_id": True,
         "delete": _ec2_sg_delete,
     },
+    "AWS::EC2::SecurityGroupIngress": {
+        "create": _ec2_sg_ingress_create,
+        "update": _ec2_sg_ingress_update,
+        "delete": _ec2_sg_ingress_delete,
+    },
+    "AWS::EC2::SecurityGroupEgress": {
+        "create": _ec2_sg_egress_create,
+        "update": _ec2_sg_egress_update,
+        "delete": _ec2_sg_egress_delete,
+    },
     "AWS::EC2::InternetGateway": {
         "create": _ec2_igw_create,
         "update": _ec2_igw_update,
@@ -17155,6 +17349,12 @@ _RESOURCE_HANDLERS = {
         "update": _waf_web_acl_update,
         "update_with_logical_id": True,
         "delete": _waf_web_acl_delete,
+    },
+    "AWS::WAFv2::IPSet": {
+        "create": _waf_ip_set_create,
+        "update": _waf_ip_set_update,
+        "update_with_logical_id": True,
+        "delete": _waf_ip_set_delete,
     },
     "AWS::CloudFront::CloudFrontOriginAccessIdentity": {
         "create": _cf_oai_create,
