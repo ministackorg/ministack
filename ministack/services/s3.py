@@ -8923,14 +8923,21 @@ _INVENTORY_OPTIONAL_FIELDS = {
     "Size", "LastModifiedDate", "StorageClass", "ETag", "IsMultipartUploaded", "ReplicationStatus", "EncryptionStatus",
     "ObjectLockRetainUntilDate", "ObjectLockMode", "ObjectLockLegalHoldStatus", "ObjectLockEventHoldStatus",
     "ObjectLockEventHoldDuration", "IntelligentTieringAccessTier", "BucketKeyStatus", "ChecksumAlgorithm",
-    "ObjectAccessControlList", "ObjectOwner", "LifecycleExpirationDate", "IntelligentTieringReferenceDate"}
+    "ObjectAccessControlList", "ObjectOwner", "LifecycleExpirationDate", "IntelligentTieringReferenceDate",
+}
 # The children of each element, None for text.
 _INVENTORY_SCHEMA = {
-    "Id": None, "IsEnabled": None, "Filter": {"Prefix": None},
+    "Id": None,
+    "IsEnabled": None,
+    "Filter": {"Prefix": None},
     "Destination": {"S3BucketDestination": {
         "AccountId": None, "Bucket": None, "Format": None, "Prefix": None,
-        "Encryption": {"SSE-S3": {}, "SSE-KMS": {"KeyId": None}}}},
-    "Schedule": {"Frequency": None}, "IncludedObjectVersions": None, "OptionalFields": {"Field": None}}
+        "Encryption": {"SSE-S3": {}, "SSE-KMS": {"KeyId": None}},
+    }},
+    "Schedule": {"Frequency": None},
+    "IncludedObjectVersions": None,
+    "OptionalFields": {"Field": None},
+}
 # Not the rule for a new bucket: AWS also accepts the names that us-east-1 once allowed.
 _INVENTORY_DESTINATION_NAME_RE = re.compile(r"[a-zA-Z0-9.\-_]{3,255}")
 
@@ -8980,9 +8987,8 @@ def _parse_inventory_configuration(root) -> dict | None:
             return None
     encryption = _child(destination, "Encryption")
     if encryption is not None:
-        kms = _child(encryption, "SSE-KMS")
-        config["KmsKeyId"] = _child_text(kms, "KeyId")
-        if (kms is None) == (_child(encryption, "SSE-S3") is None) or (kms is not None and not config["KmsKeyId"]):
+        config["Encryption"] = {_local_tag(el): _child_text(el, "KeyId") for el in encryption}
+        if len(encryption) != 1 or config["Encryption"].get("SSE-KMS") == "":
             return None
     return config
 
@@ -9012,8 +9018,8 @@ def _inventory_value_error(config: dict) -> tuple | None:
     if len(config["Destination"].get("Prefix", "").encode()) > 512:
         return _error("InvalidS3DestinationBucketPrefix",
                       "S3BucketDestination Prefix cannot be longer than 512 bytes.", 400)
-    if config.get("KmsKeyId"):
-        key = _parse_inventory_arn(config["KmsKeyId"])
+    if "SSE-KMS" in config.get("Encryption", {}):
+        key = _parse_inventory_arn(config["Encryption"]["SSE-KMS"])
         if key is None:
             return _error("InvalidKmskeyId", "Invalid kms key id ARN.", 400)
         if key.service != "kms":
@@ -9056,12 +9062,10 @@ def _inventory_xml(parent, config: dict) -> None:
     destination = SubElement(SubElement(parent, "Destination"), "S3BucketDestination")
     for name, value in config["Destination"].items():
         SubElement(destination, name).text = value
-    if "KmsKeyId" in config:
-        encryption = SubElement(destination, "Encryption")
-        if config["KmsKeyId"]:
-            SubElement(SubElement(encryption, "SSE-KMS"), "KeyId").text = config["KmsKeyId"]
-        else:
-            SubElement(encryption, "SSE-S3")
+    for name, key_id in config.get("Encryption", {}).items():
+        encryption = SubElement(SubElement(destination, "Encryption"), name)
+        if key_id:
+            SubElement(encryption, "KeyId").text = key_id
     SubElement(SubElement(parent, "Schedule"), "Frequency").text = config["Frequency"]
     SubElement(parent, "IncludedObjectVersions").text = config["IncludedObjectVersions"]
     if "OptionalFields" in config:
@@ -9084,14 +9088,14 @@ def _get_bucket_inventory(bucket_name: str, query_params: dict):
 def _list_bucket_inventory(bucket_name: str, query_params: dict):
     if _ensure_bucket(bucket_name) is None:
         return _no_such_bucket(bucket_name)
-    # The token holds the last Id returned.
+    # The token is "after:" and the last Id returned.
     token = _qp(query_params, "continuation-token")
-    try:
-        marker, _, after = base64.urlsafe_b64decode(token.encode()).decode("utf-8").partition(":")
-    except ValueError:
-        marker = after = ""
-    if token and marker != "after":
-        return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
+    after = ""
+    if token:
+        try:
+            _, after = base64.urlsafe_b64decode(token.encode()).decode("utf-8").split("after:")
+        except ValueError:
+            return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
     configs = _bucket_inventory.get(bucket_name, {})
     ids = sorted(config_id for config_id in configs if config_id > after)
     page = ids[:_INVENTORY_PAGE_SIZE]
