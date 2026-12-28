@@ -7,6 +7,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Cognito — `USER_AUTH`** — `InitiateAuth` and `AdminInitiateAuth` refused the flow. They now offer `PASSWORD` and `PASSWORD_SRP` in a `SELECT_CHALLENGE` or start the `PREFERRED_CHALLENGE`, with the errors and one-time sessions of AWS (us-east-1, 2026-12-28). `EMAIL_OTP` and `SMS_OTP` are not offered. Contributed by @davidarnarsson.
+
+### Fixed
+- **Cognito — password sign-in of a user without a password** — any password signed in a federated user or another one with no password. `USER_PASSWORD_AUTH`, `ADMIN_USER_PASSWORD_AUTH` and `USER_SRP_AUTH` now answer `InvalidParameterException` "Invalid input given", as on AWS (us-east-1, 2026-12-28). Contributed by @davidarnarsson.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added

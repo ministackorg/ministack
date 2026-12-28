@@ -1628,8 +1628,8 @@ def _hides_user_existence(pool: dict, client_id: str) -> bool:
 
     Two flows are deliberately untouched, as AWS handles them by other means:
     CUSTOM_AUTH, where Cognito instead invokes the challenge Lambda with
-    UserNotFound=true, and the USER_AUTH choice-based flow, which the setting
-    does not affect.
+    UserNotFound=true, and USER_AUTH, where an unknown user is offered challenges
+    that nobody can answer.
     """
     client = (pool.get("_clients") or {}).get(client_id) or {}
     return client.get("PreventUserExistenceErrors", "LEGACY") == "ENABLED"
@@ -2140,8 +2140,8 @@ def _srp_proof_valid(pool_id: str, user: dict, state: dict, responses: dict) -> 
 
 
 def _awaits_password_proof(session: dict) -> bool:
-    """A USER_SRP_AUTH challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
-    return session.get("auth_flow") == "USER_SRP_AUTH" or bool(session.get("pending_builtin_challenge"))
+    """A USER_SRP_AUTH or USER_AUTH challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
+    return session.get("auth_flow") in ("USER_SRP_AUTH", "USER_AUTH") or bool(session.get("pending_builtin_challenge"))
 
 
 def _return_custom_auth_password_verifier(token: str, session: dict, user: dict):
@@ -5639,6 +5639,54 @@ def _password_auth_result(pool: dict, pid: str, cid: str, user: dict, username: 
         pid, cid, user, client_metadata=client_metadata)})
 
 
+def _no_password_error(user: dict):
+    """The refusal of a password sign-in for a user who has none, or None."""
+    if user.get("_password"):
+        return None
+    return error_response_json("InvalidParameterException", "Invalid input given", 400)
+
+
+def _sign_in_user(pool: dict, username: str | None) -> tuple:
+    """_resolve_user for a sign-in: usernames and aliases, but unlike in the directory operations not the sub."""
+    user, err = _resolve_user(pool, username)
+    if user is not None and user["Username"] != username \
+            and _attr_list_to_dict(user.get("Attributes", [])).get("sub") == username:
+        return None, error_response_json("UserNotFoundException", "User does not exist.", 400)
+    return user, err
+
+
+def _password_sign_in(pool: dict, pid: str, cid: str, user: dict, username: str, password: str | None, data: dict,
+                      client_metadata: dict | None = None):
+    """Check a plaintext password and answer as a sign-in with it does."""
+    if not user.get("Enabled", True):
+        return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+    # Answered before the password is looked at, right or wrong; a disabled
+    # user is refused as disabled first (measured).
+    if user.get("UserStatus") == "UNCONFIRMED":
+        return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
+    refused = _password_signin_refused(user) or _no_password_error(user)
+    if refused:
+        return refused
+    if user["_password"] != password:
+        _record_auth_event(pool, user, data, "SignIn", "Fail", (("Password", "Failure"),))
+        return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
+    # Only a correct password learns that a reset is required.
+    if user.get("UserStatus") == "RESET_REQUIRED":
+        return _password_reset_required()
+    return _password_auth_result(pool, pid, cid, user, username, client_metadata, data)
+
+
+def _srp_a_error(srp_a):
+    if not srp_a:
+        return error_response_json("InvalidParameterException", "Missing required parameter SRP_A", 400)
+    if not _SRP_A_RE.match(srp_a):
+        return error_response_json(
+            "InvalidParameterException",
+            f"1 validation error detected: Value '{srp_a}' at 'sRPA' failed to satisfy constraint: "
+            "Member must satisfy regular expression pattern: ^[0-9a-fA-F]+$", 400)
+    return None
+
+
 def _initiate_user_srp_auth(pool: dict, pid: str, cid: str, auth_params: dict):
     """USER_SRP_AUTH for InitiateAuth and AdminInitiateAuth: a real PASSWORD_VERIFIER.
 
@@ -5651,19 +5699,11 @@ def _initiate_user_srp_auth(pool: dict, pid: str, cid: str, auth_params: dict):
         return error_response_json("InvalidParameterException",
                                    "USER_SRP_AUTH is not enabled for the client.", 400)
     srp_a = auth_params.get("SRP_A")
-    if not srp_a:
-        return error_response_json("InvalidParameterException", "Missing required parameter SRP_A", 400)
-    if not _SRP_A_RE.match(srp_a):
-        return error_response_json(
-            "InvalidParameterException",
-            f"1 validation error detected: Value '{srp_a}' at 'sRPA' failed to satisfy constraint: "
-            "Member must satisfy regular expression pattern: ^[0-9a-fA-F]+$", 400)
+    err = _srp_a_error(srp_a)
+    if err:
+        return err
     username = auth_params.get("USERNAME")
-    user, _err = _resolve_user(pool, username)
-    # Username and aliases sign in; unlike the directory operations, the sub does not.
-    if user is not None and user["Username"] != username \
-            and _attr_list_to_dict(user.get("Attributes", [])).get("sub") == username:
-        user = None
+    user = _sign_in_user(pool, username)[0]
     if user is None:
         if not username or not _hides_user_existence(pool, cid):
             return error_response_json("UserNotFoundException", "User does not exist.", 400)
@@ -5673,11 +5713,20 @@ def _initiate_user_srp_auth(pool: dict, pid: str, cid: str, auth_params: dict):
             return error_response_json("NotAuthorizedException", "User is disabled.", 400)
         if user.get("UserStatus") == "UNCONFIRMED":
             return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
+        err = _no_password_error(user)
+        if err:
+            return err
         user_id = user["Username"]
+    _token, params = _start_srp_session(pid, cid, user, user_id, srp_a)
+    return json_response({"ChallengeName": "PASSWORD_VERIFIER", "ChallengeParameters": params})
+
+
+def _start_srp_session(pid: str, cid: str, user: dict | None, user_id: str, srp_a: str) -> tuple:
+    """A pending PASSWORD_VERIFIER as (session token, ChallengeParameters); the token is also its SECRET_BLOCK."""
     token, session = _create_challenge_session(pid, cid, user_id)
     session["auth_flow"] = "USER_SRP_AUTH"
     params, session["srp"] = _srp_challenge(pid, user, user_id, srp_a, token)
-    return json_response({"ChallengeName": "PASSWORD_VERIFIER", "ChallengeParameters": params})
+    return token, params
 
 
 def _respond_to_password_verifier(data: dict, cid: str):
@@ -5734,6 +5783,157 @@ def _respond_to_password_verifier(data: dict, cid: str):
     )
 
 
+# ---------------------------------------------------------------------------
+# USER_AUTH (choice-based sign-in)
+# ---------------------------------------------------------------------------
+
+_PREFERRED_CHALLENGES = ("PASSWORD", "PASSWORD_SRP", "SMS_OTP", "EMAIL_OTP", "WEB_AUTHN")
+
+
+def _missing_parameter(name: str):
+    return error_response_json("InvalidParameterException", f"Missing required parameter {name}", 400)
+
+
+def _user_owes_mfa(pool: dict, user: dict) -> bool:
+    """Whether the pool requires MFA or the user turned it on, by TOTP or SMS."""
+    mfa = pool.get("MfaConfiguration", "OFF")
+    return mfa == "ON" or (mfa == "OPTIONAL" and (
+        bool(user.get("_mfa_enabled"))
+        or bool(user.get("_totp_secret") and user.get("_totp_hosted"))))
+
+
+def _available_challenges(pool: dict, user: dict | None) -> list:
+    """The first factors USER_AUTH offers this user; None is an unknown user of a client that hides them.
+
+    EMAIL_OTP and SMS_OTP are left out: this flow cannot answer them yet. AWS varies the list between unknown
+    users, and lists the passwords in this order for them even where MFA is required (measured).
+    """
+    if user is not None and not user.get("_password"):
+        return []
+    if user is not None and _user_owes_mfa(pool, user):
+        return ["PASSWORD", "PASSWORD_SRP"]  # AWS turns the order around here (measured)
+    return ["PASSWORD_SRP", "PASSWORD"]
+
+
+def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
+    """USER_AUTH for InitiateAuth and AdminInitiateAuth."""
+    if "ALLOW_USER_AUTH" not in (pool["_clients"][cid].get("ExplicitAuthFlows") or []):
+        return error_response_json("InvalidParameterException", "USER_AUTH flow not enabled for this client", 400)
+    params = data.get("AuthParameters") or {}
+    if not params:
+        return _missing_parameter("auth parameters.")
+    username = params.get("USERNAME")
+    if not username:
+        return _missing_parameter("USERNAME")
+    preferred = params.get("PREFERRED_CHALLENGE")
+    if preferred and preferred not in _PREFERRED_CHALLENGES:
+        return error_response_json(
+            "InvalidParameterException", "The preferred challenge must be one of the supported challenges. "
+            f"[{', '.join(_PREFERRED_CHALLENGES)}]", 400)
+    user, err = _sign_in_user(pool, username)
+    hides = _hides_user_existence(pool, cid)
+    if err and not hides:
+        return err
+    disabled = user is not None and not user.get("Enabled", True)
+    if disabled and not hides:
+        return _user_disabled()
+    if user and not disabled and user.get("UserStatus") == "UNCONFIRMED":
+        return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
+
+    # A client that hides users sees a disabled one as unknown until a first factor is tried (measured).
+    available = _available_challenges(pool, None if disabled else user)
+    if not available:
+        return error_response_json("InvalidParameterException",
+                                   "MiniStack supports none of the user's first factors in USER_AUTH.", 400)
+    if preferred in available:
+        if disabled:
+            return _user_disabled()
+        return _continue_user_auth(pool, pid, cid, user, username, preferred, params, data)
+    token, _session = _user_auth_session(pid, cid, user, username)
+    return json_response({"ChallengeName": "SELECT_CHALLENGE", "Session": token, "ChallengeParameters": {},
+                          "AvailableChallenges": available})
+
+
+def _user_disabled():
+    return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+
+
+def _user_auth_session(pid: str, cid: str, user: dict | None, username: str) -> tuple:
+    token, session = _create_challenge_session(pid, cid, user["Username"] if user else username)
+    session["auth_flow"] = "USER_AUTH"
+    session["simulated"] = user is None
+    return token, session
+
+
+def _continue_user_auth(pool: dict, pid: str, cid: str, user: dict | None, username: str, challenge: str,
+                        params: dict, data: dict, client_metadata: dict | None = None):
+    """Go on with the chosen first factor, whose parameters came along with the choice."""
+    if challenge == "PASSWORD_SRP":
+        err = _srp_a_error(params.get("SRP_A"))
+        if err:
+            return err
+        token, srp_params = _start_srp_session(pid, cid, user, user["Username"] if user else username, params["SRP_A"])
+        return json_response({"ChallengeName": "PASSWORD_VERIFIER", "Session": token,
+                              "ChallengeParameters": srp_params})
+    if not params.get("PASSWORD"):
+        return _missing_parameter("PASSWORD")
+    if user is None:
+        return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
+    return _password_sign_in(pool, pid, cid, user, user["Username"], params["PASSWORD"], data, client_metadata)
+
+
+def _open_user_auth_session(pool: dict, cid: str, data: dict) -> tuple:
+    """The USER_AUTH session a challenge response names, as (session, user, error).
+
+    The user is None in a session simulated for an unknown user.
+    """
+    responses = data.get("ChallengeResponses") or {}
+    if not responses.get("USERNAME"):
+        return None, None, _missing_parameter("USERNAME")
+    token = data.get("Session")
+    if not token:
+        return None, None, _missing_parameter("Session")
+    session, session_error = _get_challenge_session(token)
+    if session_error and "expired" in session_error:
+        return None, None, error_response_json(
+            "NotAuthorizedException", "Invalid session for the user, session is expired.", 400)
+    if session is None or session.get("auth_flow") != "USER_AUTH":
+        return None, None, error_response_json("CodeMismatchException", "Invalid code/session provided", 400)
+    if session.get("used"):
+        return None, None, error_response_json(
+            "NotAuthorizedException", "Invalid session for the user, session can only be used once.", 400)
+    mismatch = error_response_json("CodeMismatchException", "Invalid code or auth state for the user.", 400)
+    if session["client_id"] != cid:
+        return None, None, mismatch
+    if session["simulated"]:
+        return (session, None, None) if responses["USERNAME"] == session["username"] else (None, None, mismatch)
+    named, err = _sign_in_user(pool, responses["USERNAME"])
+    if named is None:
+        return None, None, mismatch if _hides_user_existence(pool, cid) else err
+    if named["Username"] != session["username"]:
+        return None, None, mismatch
+    if not named.get("Enabled", True):
+        return None, None, _user_disabled()
+    return session, named, None
+
+
+def _respond_to_select_challenge(pool: dict, pid: str, cid: str, data: dict):
+    """SELECT_CHALLENGE for RespondToAuthChallenge and its admin variant."""
+    session, user, err = _open_user_auth_session(pool, cid, data)
+    if err:
+        return err
+    responses = data["ChallengeResponses"]
+    answer = responses.get("ANSWER")
+    if not answer:
+        return _missing_parameter("ANSWER")
+    if answer not in _available_challenges(pool, user):
+        return error_response_json("InvalidParameterException", "The selected challenge is not available.", 400)
+    # An accepted choice uses the session up, even when the password that came with it is wrong or missing (measured).
+    session["used"] = True
+    return _continue_user_auth(pool, pid, cid, user, session["username"], answer, responses, data,
+                               data.get("ClientMetadata"))
+
+
 def _admin_initiate_auth(data):
     pid = data.get("UserPoolId")
     cid = data.get("ClientId")
@@ -5752,25 +5952,13 @@ def _admin_initiate_auth(data):
         user, _err = _resolve_user(pool, username)
         if _err:
             return _hidden_user_error(pool, cid, _err)
-        if not user.get("Enabled", True):
-            return error_response_json("NotAuthorizedException", "User is disabled.", 400)
-        # Answered before the password is looked at, right or wrong; a disabled
-        # user is refused as disabled first (measured).
-        if user.get("UserStatus") == "UNCONFIRMED":
-            return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
-        refused = _password_signin_refused(user)
-        if refused:
-            return refused
-        if user.get("_password") and user["_password"] != password:
-            _record_auth_event(pool, user, data, "SignIn", "Fail", (("Password", "Failure"),))
-            return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
-        # Only a correct password learns that a reset is required.
-        if user.get("UserStatus") == "RESET_REQUIRED":
-            return _password_reset_required()
-        return _password_auth_result(pool, pid, cid, user, username, data=data)
+        return _password_sign_in(pool, pid, cid, user, username, password, data)
 
     if auth_flow == "USER_SRP_AUTH":
         return _initiate_user_srp_auth(pool, pid, cid, auth_params)
+
+    if auth_flow == "USER_AUTH":
+        return _initiate_user_auth(pool, pid, cid, data)
 
     if auth_flow in ("REFRESH_TOKEN_AUTH", "REFRESH_TOKEN"):
         if _rotation_grace(pool, cid) is not None:
@@ -5934,6 +6122,9 @@ def _admin_respond_to_auth_challenge(data):
 
     if challenge_name == "PASSWORD_VERIFIER":
         return _respond_to_password_verifier(data, cid)
+
+    if challenge_name == "SELECT_CHALLENGE":
+        return _respond_to_select_challenge(pool, pid, cid, data)
 
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
@@ -6165,22 +6356,7 @@ def _initiate_auth(data):
         user, _err = _resolve_user(pool, username)
         if _err:
             return _hidden_user_error(pool, cid, _err)
-        if not user.get("Enabled", True):
-            return error_response_json("NotAuthorizedException", "User is disabled.", 400)
-        # Answered before the password is looked at, right or wrong; a disabled
-        # user is refused as disabled first (measured).
-        if user.get("UserStatus") == "UNCONFIRMED":
-            return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
-        refused = _password_signin_refused(user)
-        if refused:
-            return refused
-        if user.get("_password") and user["_password"] != password:
-            _record_auth_event(pool, user, data, "SignIn", "Fail", (("Password", "Failure"),))
-            return error_response_json("NotAuthorizedException", "Incorrect username or password.", 400)
-        # Only a correct password learns that a reset is required.
-        if user.get("UserStatus") == "RESET_REQUIRED":
-            return _password_reset_required()
-        return _password_auth_result(pool, pid, cid, user, username, data=data)
+        return _password_sign_in(pool, pid, cid, user, username, password, data)
 
     if auth_flow in ("REFRESH_TOKEN_AUTH", "REFRESH_TOKEN"):
         if _rotation_grace(pool, cid) is not None:
@@ -6192,6 +6368,9 @@ def _initiate_auth(data):
 
     if auth_flow == "USER_SRP_AUTH":
         return _initiate_user_srp_auth(pool, pid, cid, auth_params)
+
+    if auth_flow == "USER_AUTH":
+        return _initiate_user_auth(pool, pid, cid, data)
 
     if auth_flow == "CUSTOM_AUTH":
         # Validate ExplicitAuthFlows
@@ -6327,6 +6506,9 @@ def _respond_to_auth_challenge(data):
 
     if challenge_name == "PASSWORD_VERIFIER":
         return _respond_to_password_verifier(data, cid)
+
+    if challenge_name == "SELECT_CHALLENGE":
+        return _respond_to_select_challenge(pool, pid, cid, data)
 
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
