@@ -5447,6 +5447,75 @@ def test_opensearch_is_registered_for_persistence_save():
         opensearch.reset()
 
 
+def test_opensearch_upgrade_state_survives_persistence_round_trip(monkeypatch, tmp_path):
+    import json
+
+    from ministack.core import persistence
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    opensearch.reset()
+    try:
+        opensearch._create_domain({"DomainName": "persisted-upg", "EngineVersion": "OpenSearch_2.13"})
+        status, _, _ = opensearch._upgrade_domain({
+            "DomainName": "persisted-upg",
+            "TargetVersion": "OpenSearch_2.15",
+        })
+        assert status == 200
+        persistence.save_state("opensearch", opensearch.get_state())
+
+        opensearch.reset()
+        loaded = persistence.load_state("opensearch")
+        assert loaded is not None
+        opensearch.load_persisted_state(loaded)
+
+        st, _, st_body = opensearch._get_upgrade_status("persisted-upg")
+        assert st == 200
+        assert json.loads(st_body)["StepStatus"] == "SUCCEEDED"
+
+        hst, _, hst_body = opensearch._get_upgrade_history("persisted-upg", {})
+        assert hst == 200
+        entries = json.loads(hst_body)["UpgradeHistories"]
+        assert len(entries) == 1
+        assert entries[0]["UpgradeStatus"] == "SUCCEEDED"
+
+        # Interrupted in-progress upgrades are recovered as FAILED on restart so the
+        # domain is never stranded in Processing=True.
+        rec = opensearch._domains["persisted-upg"]
+        job = opensearch._UpgradeJob(
+            "upg-inflight", "persisted-upg", "OpenSearch_2.15", "OpenSearch_2.17",
+            "Upgrade_OpenSearch_2.15_to_OpenSearch_2.17",
+        )
+        opensearch._begin_dataplane_upgrade(rec, job, opensearch._now())
+        pending_cid = job.change_id
+        persistence.save_state("opensearch", opensearch.get_state())
+
+        opensearch.reset()
+        opensearch.load_persisted_state(persistence.load_state("opensearch"))
+
+        recovered = opensearch._domains["persisted-upg"]
+        assert recovered["Processing"] is False
+        assert recovered["UpgradeProcessing"] is False
+        assert recovered["DomainProcessingStatus"] == "Active"
+        assert recovered["_UpgradeStatus"]["StepStatus"] == "FAILED"
+        assert recovered["_UpgradeHistory"][-1]["UpgradeStatus"] == "FAILED"
+        assert recovered["_Changes"][pending_cid]["Status"] == "FAILED"
+
+        # Subsequent upgrade is accepted cleanly after recovery.
+        st_next, _, _ = opensearch._upgrade_domain({
+            "DomainName": "persisted-upg",
+            "TargetVersion": "OpenSearch_2.17",
+        })
+        assert st_next == 200
+    finally:
+        opensearch.reset()
+
+
 def test_opensearch_legacy_state_migrates_domain_children_to_parent_region():
     from ministack.core.responses import (
         AccountScopedDict,

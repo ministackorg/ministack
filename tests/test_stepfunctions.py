@@ -13127,6 +13127,65 @@ def test_sfn_opensearch_config_progress_and_versions_tasks(opensearch_run_task, 
             pass
 
 
+def test_sfn_opensearch_upgrade_and_dry_run_progress_tasks(opensearch_run_task, opensearch):
+    """Step Functions aws-sdk:opensearch upgradeDomain, getUpgradeStatus, getUpgradeHistory,
+    and describeDryRunProgress routes + StartTimestamp ISO-8601 normalization."""
+    name = f"sfn-os-upg-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        opensearch.create_domain(DomainName=name, EngineVersion="OpenSearch_2.13")
+
+        dry = _os_output(
+            opensearch_run_task(
+                "updateDomainConfig",
+                {
+                    "DomainName": name,
+                    "ClusterConfig": {"InstanceCount": 2},
+                    "DryRun": True,
+                    "DryRunMode": "Verbose",
+                },
+            )
+        )
+        assert dry["DryRunProgressStatus"]["DryRunId"]
+        dry_prog = _os_output(
+            opensearch_run_task("describeDryRunProgress", {"DomainName": name})
+        )
+        assert dry_prog["DryRunProgressStatus"]["DryRunStatus"] == "succeeded"
+        assert _OS_ISO_MILLIS.match(dry_prog["DryRunProgressStatus"]["CreationDate"])
+
+        check = _os_output(
+            opensearch_run_task(
+                "upgradeDomain",
+                {"DomainName": name, "TargetVersion": "OpenSearch_2.15", "PerformCheckOnly": True},
+            )
+        )
+        assert check["PerformCheckOnly"] is True
+
+        upgraded = _os_output(
+            opensearch_run_task(
+                "upgradeDomain",
+                {"DomainName": name, "TargetVersion": "OpenSearch_2.15"},
+            )
+        )
+        assert upgraded["TargetVersion"] == "OpenSearch_2.15"
+        assert _OS_ISO_MILLIS.match(upgraded["ChangeProgressDetails"]["StartTime"])
+
+        status = _os_output(opensearch_run_task("getUpgradeStatus", {"DomainName": name}))
+        assert status["UpgradeStep"] == "UPGRADE"
+        assert status["StepStatus"] == "SUCCEEDED"
+
+        history = _os_output(
+            opensearch_run_task("getUpgradeHistory", {"DomainName": name, "MaxResults": 5})
+        )
+        assert len(history["UpgradeHistories"]) == 2
+        for entry in history["UpgradeHistories"]:
+            assert _OS_ISO_MILLIS.match(entry["StartTimestamp"])
+    finally:
+        try:
+            opensearch.delete_domain(DomainName=name)
+        except Exception:
+            pass
+
+
 def test_sfn_opensearch_tags_tasks(opensearch_run_task, opensearch):
     """Real AWS (us-east-1, r2_10..r2_13): addTags, listTags, removeTags use Arn parameter."""
     name = f"sfn-os-tag-{_uuid_mod.uuid4().hex[:8]}"
