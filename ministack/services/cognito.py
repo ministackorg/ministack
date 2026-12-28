@@ -32,6 +32,8 @@ User Pools operations:
   AdminLinkProviderForUser, AdminDisableProviderForUser,
   GetUserPoolMfaConfig, SetUserPoolMfaConfig,
   AssociateSoftwareToken, VerifySoftwareToken,
+  CreateCIMDPolicy, DescribeCIMDPolicy, UpdateCIMDPolicy, DeleteCIMDPolicy,
+  ListCIMDPolicies, ListClientMetadataURLs, UpdateClientMetadataURLState,
   TagResource, UntagResource, ListTagsForResource.
 
 Identity Pools operations:
@@ -62,10 +64,13 @@ Wire protocol:
 """
 
 import base64
+import contextvars
 import copy
 import hashlib
 import hmac
 import html as html_mod
+import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -76,6 +81,8 @@ import string
 import struct
 import threading
 import time
+import unicodedata
+import urllib.request
 import zlib
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
@@ -341,13 +348,15 @@ def well_known_openid_configuration(pool_id: str, region: str | None = None,
         "subject_types_supported": ["public"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "scopes_supported": ["openid", "email", "phone", "profile"],
-        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
         "claims_supported": [
             "sub", "iss", "aud", "exp", "iat", "auth_time",
             "email", "email_verified", "name", "phone_number",
             "phone_number_verified", "cognito:username", "cognito:groups",
         ],
     }
+    if (_get_pool_unscoped(pool_id) or {}).get("_cimd_policies"):
+        doc["client_id_metadata_document_supported"] = True
     return 200, {"Content-Type": "application/json"}, json.dumps(doc).encode()
 
 _MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
@@ -527,6 +536,7 @@ _user_pools = AccountRegionScopedDict()
 #   _resource_servers: {identifier -> resource_server_dict},
 #   _ui_customizations: {client_id or ALL -> UICustomizationType},
 #   _managed_login_brandings: {branding_id -> branding_dict},
+#   _cimd_policies: {policy_id -> policy_dict, with the fetched documents under _documents},
 # }
 
 _pool_domain_map = AccountRegionScopedDict()   # domain -> pool_id
@@ -847,7 +857,7 @@ _VALIDITY_UNIT_SECONDS = {"seconds": 1, "minutes": 60, "hours": 3600, "days": 86
 
 def _token_validity(pool_id: str, client_id: str, token_type: str) -> int:
     """Seconds a token of this app client is valid, by its settings or the AWS default."""
-    client = ((_user_pools.get(pool_id) or {}).get("_clients") or {}).get(client_id) or {}
+    client = _app_client(_user_pools.get(pool_id), client_id)
     kind, value, unit = {"id": ("IdToken", 1, "hours"), "refresh": ("RefreshToken", 30, "days")}.get(
         token_type, ("AccessToken", 1, "hours"))
     value = client.get(f"{kind}Validity") or value
@@ -1004,6 +1014,8 @@ def _fake_token(sub: str, pool_id: str, client_id: str, token_type: str = "acces
         # RefreshToken — opaque in real AWS, but we use a JWT stub for simplicity
         claims["client_id"] = client_id
         claims["origin_jti"] = origin_jti
+        if _is_metadata_url(client_id):
+            claims["app_client_id"] = _app_client(_user_pools.get(pool_id), client_id).get("ClientId")
         if scope is not None:
             claims["scope"] = scope
         if audience:
@@ -1631,7 +1643,7 @@ def _hides_user_existence(pool: dict, client_id: str) -> bool:
     UserNotFound=true, and the USER_AUTH choice-based flow, which the setting
     does not affect.
     """
-    client = (pool.get("_clients") or {}).get(client_id) or {}
+    client = _app_client(pool, client_id)
     return client.get("PreventUserExistenceErrors", "LEGACY") == "ENABLED"
 
 
@@ -2548,6 +2560,8 @@ def _find_pool_by_client_id(client_id: str):
     browsers without AWS credentials, so the normal account-scoped lookup
     would miss pools created under a specific account.
     """
+    if _is_metadata_url(client_id):
+        return _find_metadata_client(client_id)
     for (account_id, region, pid), pool in _user_pools.all_items():
         client = pool["_clients"].get(client_id)
         if client is not None:
@@ -2585,6 +2599,14 @@ def _oauth2_revoke(method, headers, body):
     if not token:
         return _oauth2_error("invalid_request", "Invalid parameter in request")
     cid, csec = _authenticate_client(headers, form)
+    _hosted_ui_host.set((headers or {}).get("host", ""))
+    claims = _token_claims(token)
+    if _is_metadata_url(cid) or _is_metadata_url(claims.get("client_id")):
+        client = _cimd_token_client(claims, cid, headers, form)
+        if not client or not _cimd_token_bound(claims, cid, client):
+            return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
+        _revoke_token({"Token": token})
+        return 200, {}, b""
     _pid, _pool, client = _find_pool_by_client_id(cid)
     if not client or (client.get("ClientSecret") and csec not in _client_secret_values(client)):
         return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
@@ -2670,7 +2692,8 @@ async def handle_request(method, path, headers, body, query_params):
 
     # Path-based endpoints (form-encoded or no body — must run before JSON parse)
     if path.startswith("/oauth2/authorize"):
-        return handle_oauth2_authorize(method, path, headers, query_params)
+        return await run_reentrant(handle_oauth2_authorize, method, path, headers, query_params,
+                                   thread_name="ministack-cognito-authorize")
     # These three routes can invoke PreSignUp/PreTokenGeneration Lambda triggers,
     # which may call back into ministack over HTTP — run_reentrant gives that
     # callback its own thread instead of queuing behind this request's thread.
@@ -2684,7 +2707,7 @@ async def handle_request(method, path, headers, body, query_params):
         return await run_reentrant(_run_oauth2_token, {}, query_params, body, headers,
                                    thread_name="ministack-cognito-trigger")
     if path.startswith("/oauth2/revoke"):
-        return _oauth2_revoke(method, headers, body)
+        return await run_reentrant(_oauth2_revoke, method, headers, body, thread_name="ministack-cognito-revoke")
 
     try:
         data = json.loads(body) if body else {}
@@ -2963,6 +2986,14 @@ async def _dispatch_idp(action: str, data: dict):
         "DescribeManagedLoginBrandingByClient": _describe_managed_login_branding_by_client,
         "UpdateManagedLoginBranding": _update_managed_login_branding,
         "DeleteManagedLoginBranding": _delete_managed_login_branding,
+        # Client ID metadata documents
+        "CreateCIMDPolicy": _create_cimd_policy,
+        "DescribeCIMDPolicy": _describe_cimd_policy,
+        "UpdateCIMDPolicy": _update_cimd_policy,
+        "DeleteCIMDPolicy": _delete_cimd_policy,
+        "ListCIMDPolicies": _list_cimd_policies,
+        "ListClientMetadataURLs": _list_client_metadata_urls,
+        "UpdateClientMetadataURLState": _update_client_metadata_url_state,
         # Resource Servers
         "CreateResourceServer": _create_resource_server,
         "UpdateResourceServer": _update_resource_server,
@@ -2995,7 +3026,7 @@ async def _dispatch_idp(action: str, data: dict):
         "GetTokensFromRefreshToken": _get_tokens_from_refresh_token,
         "RespondToAuthChallenge": _respond_to_auth_challenge,
         "GlobalSignOut": _global_sign_out,
-        "RevokeToken": _revoke_token,
+        "RevokeToken": _revoke_token_api,
         # Self-service
         "SignUp": _sign_up,
         "ConfirmSignUp": _confirm_sign_up,
@@ -3106,7 +3137,7 @@ def _user_pool_tier(pool: dict) -> str:
     return tier
 
 
-def _user_pool_tier_error(tier, add_ons, policies, current=None):
+def _user_pool_tier_error(tier, add_ons, policies, current=None, cimd=False):
     """Refuse an unknown tier or a feature it lacks (threat protection on ESSENTIALS, password history on LITE)."""
     if tier not in _USER_POOL_TIERS:
         return error_response_json(
@@ -3115,6 +3146,8 @@ def _user_pool_tier_error(tier, add_ons, policies, current=None):
             f"Member must satisfy enum value set: [{', '.join(_USER_POOL_TIERS)}]", 400)
     if tier == "ESSENTIALS" and _threat_protection_on(add_ons):
         feature = "Threat Protection"
+    elif tier == "LITE" and cimd:
+        feature = _CIMD_FEATURE
     elif tier == "LITE" and ((policies or {}).get("PasswordPolicy") or {}).get("PasswordHistorySize"):
         feature = "Password History"
     else:
@@ -3317,7 +3350,8 @@ def _update_user_pool(data):
     # An omitted tier keeps the pool's plan; omitted add-ons stay out of the check, AWS resets them.
     current = _user_pool_tier(pool)
     err = _user_pool_tier_error(data.get("UserPoolTier", current), data.get("UserPoolAddOns"),
-                                data.get("Policies", pool.get("Policies")), current)
+                                data.get("Policies", pool.get("Policies")), current,
+                                cimd=bool(pool.get("_cimd_policies")))
     if err:
         return err
     updatable = {
@@ -4235,6 +4269,591 @@ def _delete_managed_login_branding(data):
     if err:
         return err
     del pool["_managed_login_brandings"][branding["ManagedLoginBrandingId"]]
+    return json_response({})
+
+
+# ---------------------------------------------------------------------------
+# Client ID metadata documents (CIMD)
+# ---------------------------------------------------------------------------
+# A client whose client_id is the https address of a JSON document describing it. A policy names the
+# addresses a pool accepts and the app client they sign in as: the document gives the redirect URIs and
+# grants, the app client everything else. Checks, their order and their messages were recorded on AWS in
+# eu-west-2 on 2026-12-28.
+
+_CIMD_MAX_POLICIES = 10
+_CIMD_CACHE_SECONDS = (86400, 31556952)
+_CIMD_MAX_AGE = 31536000  # The longest Cache-Control max-age AWS follows, shorter than its CacheDuration limit.
+_CIMD_DOCUMENT_BYTES = 5120
+_CIMD_FETCH_SECONDS = 1
+_CIMD_FEATURE = "Client ID Metadata Document"
+_CIMD_PATTERN_RE = re.compile(r"^https://[!$-;=@-\[\]_a-z~]+$")
+_CIMD_URL_RE = re.compile(r"^https://[^\s]+$")
+_CIMD_ID_RE = re.compile(r"^[a-z0-9]+$")
+_CIMD_CLIENT_ID_RE = re.compile(r"[\w+-]+")
+_CIMD_REFUSED_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "192.88.99.0/24", "::ffff:0:0/96", "64:ff9b::/96"))
+_cimd_cache_lock = threading.Lock()
+# The Host header of the hosted UI request being served, which names the pool on AWS.
+_hosted_ui_host: contextvars.ContextVar[str] = contextvars.ContextVar("cognito_hosted_ui_host", default="")
+
+
+def _is_metadata_url(client_id) -> bool:
+    """Whether a client_id is an address rather than an app client's id, which has no colon."""
+    return isinstance(client_id, str) and "://" in client_id
+
+
+def _cimd_invalid(message):
+    return error_response_json("InvalidParameterException", message, 400)
+
+
+def _cimd_tier_error(pool):
+    if _user_pool_tier(pool) != "LITE":
+        return None
+    return error_response_json("FeatureUnavailableInTierException", (
+        f"The following feature is not available for the LITE pricing tier configured: {_CIMD_FEATURE}"), 400)
+
+
+def _cimd_type_error(data):
+    """The deserialization error AWS's JSON protocol answers for a member of the wrong JSON type."""
+    for key in ("UserPoolId", "ClientId", "PolicyName", "CIMDPolicyId", "URL", "Action", "NextToken"):
+        if data.get(key) is not None and not isinstance(data[key], str):
+            return _branding_serialization_error(data[key])
+    patterns = data.get("URLPatterns")
+    if patterns is not None and not isinstance(patterns, list):
+        return error_response_json("SerializationException", "Expected list or null", 400, message_key="Message")
+    for value in patterns or []:
+        if value is not None and not isinstance(value, str):
+            return _branding_serialization_error(value)
+    for value in (data.get("CacheDuration"), data.get("MaxResults")):
+        if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)):
+            continue
+        kind = f"{'TRUE' if value else 'FALSE'}_VALUE" if isinstance(value, bool) else "STRING_VALUE"
+        return error_response_json("SerializationException", f"{kind} can not be converted to an Integer", 400,
+                                   message_key="Message")
+    return None
+
+
+def _cimd_request_error(data, *required):
+    """AWS's request validation, which answers ahead of every lookup: the pool id alone, then the rest together."""
+    err = _cimd_type_error(data)
+    if err:
+        return err
+    if not data.get("UserPoolId"):
+        return _cimd_invalid("UserPoolId must not be null")
+    problems = []
+
+    def fail(member, value, rule):
+        shown = f"Value {value}" if value == "null" else f"Value '{value}'"
+        problems.append(f"{shown} at '{member}' failed to satisfy constraint: Member must {rule}")
+
+    def text(key, member, shortest, longest, matches, pattern):
+        value = data.get(key)
+        if value is None:
+            if key in required:
+                fail(member, "null", "not be null")
+            return
+        if len(value) < shortest:
+            fail(member, value, f"have length greater than or equal to {shortest}")
+        if len(value) > longest:
+            fail(member, value, f"have length less than or equal to {longest}")
+        if not matches(value):
+            fail(member, value, f"satisfy regular expression pattern: {pattern}")
+
+    def number(key, member, lowest, highest):
+        value = data.get(key)
+        if value is not None and int(value) < lowest:
+            fail(member, int(value), f"have value greater than or equal to {lowest}")
+        if value is not None and int(value) > highest:
+            fail(member, int(value), f"have value less than or equal to {highest}")
+
+    text("ClientId", "clientId", 1, 128, _CIMD_CLIENT_ID_RE.fullmatch, _CIMD_CLIENT_ID_RE.pattern)
+    text("PolicyName", "policyName", 1, 32,
+         lambda v: v and all(unicodedata.category(c)[0] in "LMSNPZ" for c in v),
+         r"[\p{L}\p{M}\p{S}\p{N}\p{P}\p{Z}]+")
+    number("CacheDuration", "cacheDuration", *_CIMD_CACHE_SECONDS)
+    patterns = data.get("URLPatterns")
+    shown = f"[{', '.join('null' if p is None else p for p in patterns or [])}]"
+    if patterns is None and "URLPatterns" in required:
+        fail("uRLPatterns", "null", "not be null")
+    elif patterns is not None and not patterns:
+        fail("uRLPatterns", shown, "have length greater than or equal to 1")
+    elif patterns and len(patterns) > 5:
+        fail("uRLPatterns", shown, "have length less than or equal to 5")
+    if any(p is not None and not (12 <= len(p) <= 256 and _CIMD_PATTERN_RE.fullmatch(p)) for p in patterns or []):
+        fail("uRLPatterns", shown, (
+            "satisfy constraint: [Member must have length less than or equal to 256, Member must have length greater "
+            f"than or equal to 12, Member must satisfy regular expression pattern: {_CIMD_PATTERN_RE.pattern}]"))
+    text("CIMDPolicyId", "cIMDPolicyId", 1, 64, _CIMD_ID_RE.fullmatch, _CIMD_ID_RE.pattern)
+    text("URL", "uRL", 12, 256, _CIMD_URL_RE.fullmatch, _CIMD_URL_RE.pattern)
+    number("MaxResults", "maxResults", 1, 60)
+    if "Action" in required and data.get("Action") is None:
+        fail("action", "null", "not be null")
+    elif data.get("Action") not in (None, "INVALIDATE", "REFRESH"):
+        fail("action", data["Action"], "satisfy enum value set: [INVALIDATE, REFRESH]")
+    if problems:
+        count = f"{len(problems)} validation error{'s' if len(problems) > 1 else ''} detected"
+        return _cimd_invalid(f"{count}: {'; '.join(problems)}")
+    return None
+
+
+def _cimd_split(address: str, wildcard: bool = False):
+    """(host and port in lower case, path) of a metadata address or a policy's pattern, or None for one AWS refuses:
+    a loopback, private or reserved host, a user name, an empty or dot path segment, an escape that is not needed
+    or not in upper case, and in a pattern a `*` that is not one whole domain label or path segment."""
+    if not (isinstance(address, str) and 12 <= len(address) <= 256 and _CIMD_PATTERN_RE.fullmatch(address)):
+        return None
+    authority, slash, path = address[len("https://"):].partition("/")
+    path = slash + path
+    if address.count("*") > (1 if wildcard else 0) or any("*" in s and s != "*" for s in path.split("/")):
+        return None
+    if "//" in path or {".", ".."} & set(path.split("/")):
+        return None
+    try:
+        plain = unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if "%" in plain or re.search(r"[\x00-\x1f\x7f]", plain) or quote(plain, safe="/!$&'()*+,;=:@") != path:
+        return None
+    host, port = authority.lower(), None
+    if not host.startswith("[") or not host.endswith("]"):
+        host, colon, port = authority.lower().rpartition(":")
+        if not colon:
+            host, port = port, None
+    if port is not None and not (re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536):
+        return None
+    if host.startswith("["):
+        labels = None
+        literal = host[1:-1] if host.endswith("]") else ""
+    else:
+        labels = host.split(".")
+        if any(not label or re.search(r"[@%:\[\]]", label) or ("*" in label and label != "*") for label in labels):
+            return None
+        literal = host if labels[-1].isdigit() else None
+    if literal is not None:
+        try:
+            ip = ipaddress.ip_address(literal)
+        except ValueError:
+            return None
+        if not ip.is_global or ip.is_multicast or any(ip in net for net in _CIMD_REFUSED_NETWORKS if net.version == ip.version):
+            return None
+    elif labels[-1] == "localhost":
+        return None
+    return authority.lower(), path
+
+
+def _cimd_match(pattern: str, address: str):
+    """How closely a pattern matches a metadata address, to compare with another's, or None.
+
+    The host outranks the path, and a wildcard further from the domain's root, or later in the path, is closer.
+    A `*` stands for one or more whole labels or segments. Hosts match in any case, paths exactly but for a
+    slash at the end.
+    """
+    wanted, given = _cimd_split(pattern, wildcard=True), _cimd_split(address)
+    if not wanted or not given:
+        return None
+    rank = []
+    for want, have, stand_in in ((wanted[0], given[0], r"[^:]+"), (wanted[1].rstrip("/"), given[1].rstrip("/"), ".+")):
+        before, star, after = want.partition("*")
+        if not re.fullmatch(re.escape(before) + (stand_in if star else "") + re.escape(after), have):
+            return None
+        rank.append((not star, before, after))
+    (exact_host, sub, domain), (exact_path, start, end) = rank
+    return exact_host, len(domain), len(sub), exact_path, len(start), len(end)
+
+
+def _cimd_best_match(pool, address):
+    """(closeness, policy) of the pool's policy that matches a metadata address most closely, or None."""
+    matches = [(rank, policy) for policy in list((pool or {}).get("_cimd_policies", {}).values())
+               for rank in (_cimd_match(p, address) for p in policy["URLPatterns"]) if rank]
+    return max(matches, key=lambda m: m[0]) if matches else None
+
+
+def _cimd_policy_for(pool, address):
+    best = _cimd_best_match(pool, address)
+    return best[1] if best else None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _cimd_redirect_uri_valid(uri) -> bool:
+    """Whether AWS takes a document with this redirect URI: plain http only to loopback, an app's own scheme, no
+    fragment or user name, and at least 12 characters."""
+    if not isinstance(uri, str) or len(uri) < 12 or re.search(r"[#\s]", uri):
+        return False
+    scheme = re.match(r"([A-Za-z][A-Za-z0-9+.-]*):", uri)
+    if not scheme or scheme.group(1).lower() in ("javascript", "data", "vbscript", "file", "blob"):
+        return False
+    if scheme.group(1).lower() not in ("http", "https"):
+        return True
+    try:
+        parsed = urlparse(uri)
+        host = parsed.hostname
+    except ValueError:
+        return False
+    return bool(host) and "@" not in parsed.netloc and (parsed.scheme == "https" or host in _LOOPBACK_HOSTS)
+
+
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _cimd_document_problem(document, address):
+    """Why AWS refuses a document fetched from an address, or None."""
+    if not isinstance(document, dict):
+        return "it is not a JSON object"
+    if document.get("client_id") != address:
+        return "its client_id is not its own address"
+    uris = document.get("redirect_uris")
+    if not isinstance(uris, list) or not uris or not all(_cimd_redirect_uri_valid(u) for u in uris):
+        return "its redirect_uris are missing or not allowed"
+    if document.get("token_endpoint_auth_method") != "none":
+        return "its token_endpoint_auth_method is not none"
+    if document.get("client_secret") is not None or document.get("client_secret_expires_at") is not None:
+        return "it carries a client secret"
+    for key in ("grant_types", "response_types"):
+        if not isinstance(document.get(key) or [], list):
+            return f"its {key} is not a list"
+    return None
+
+
+def _fetch_client_metadata(address: str):
+    """(document, Cache-Control max-age or None) from a metadata address, or a ValueError or OSError.
+
+    As AWS fetches it: one GET that has a second to finish, follows no redirect and takes only a 200 of at
+    most 5 KiB with a JSON content type. The caller has already matched the address to a policy.
+    """
+    deadline = time.monotonic() + _CIMD_FETCH_SECONDS
+    request = urllib.request.Request(address, headers={"User-Agent": "MiniStack", "Accept": "application/json"})
+    with urllib.request.build_opener(_NoRedirect).open(request, timeout=_CIMD_FETCH_SECONDS) as response:
+        if response.status != 200:
+            raise ValueError(f"it answered {response.status}")
+        content_type = response.headers.get_content_type()
+        if content_type != "application/json" and not content_type.endswith("+json"):
+            raise ValueError(f"its content type is {content_type}")
+        body = b""
+        while chunk := response.read1(_CIMD_DOCUMENT_BYTES + 1 - len(body)):
+            body += chunk
+            if len(body) > _CIMD_DOCUMENT_BYTES:
+                raise ValueError("it is larger than 5 KiB")
+            if time.monotonic() > deadline:
+                raise ValueError("it took longer than a second")
+        max_age = re.search(r"(?:^|[\s,])max-age=(\d+)", response.headers.get("Cache-Control") or "", re.IGNORECASE)
+    try:
+        document = json.loads(body.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("it is nested too deeply") from None
+    problem = _cimd_document_problem(document, address)
+    if problem:
+        raise ValueError(problem)
+    return document, int(max_age.group(1)) if max_age else None
+
+
+def _cimd_document(policy, address, refresh=False):
+    """The document at an address a policy matches, from the policy's cache while it lasts, or None."""
+    cached = policy["_documents"].get(address)
+    if cached and not refresh and time.time() < cached["expires"]:
+        return cached["document"]
+    try:
+        document, max_age = _fetch_client_metadata(address)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        logger.warning("Cognito: client metadata document %s refused: %s", address, exc)
+        return None
+    if max_age is None or not _CIMD_CACHE_SECONDS[0] <= max_age <= _CIMD_MAX_AGE:
+        max_age = policy["CacheDuration"]
+    # Only the members a sign-in reads are kept, so a document adds nothing else to the saved state.
+    document = {k: document[k] for k in ("redirect_uris", "grant_types") if document.get(k) is not None}
+    with _cimd_cache_lock:
+        # A new dict each time, so a state snapshot never sees one change size.
+        policy["_documents"] = {**policy["_documents"], address: {
+            "document": document, "expires": int(time.time()) + max_age}}
+    return document
+
+
+def _cimd_prefetch(policy):
+    """Fetch the documents a policy names without a wildcard, off the request: an unreachable one fails nothing."""
+    addresses = [p for p in policy["URLPatterns"] if "*" not in p and p not in policy["_documents"]]
+
+    def fetch():
+        for address in addresses:
+            _cimd_document(policy, address)
+
+    if addresses:
+        threading.Thread(target=fetch, name="cognito-cimd-prefetch", daemon=True).start()
+
+
+def _cimd_grants(document) -> list:
+    """The grants a document asks for: client_credentials is left out, and none at all means the code grant alone."""
+    return [g for g in document.get("grant_types") or [] if g != "client_credentials"] or ["authorization_code"]
+
+
+def _app_client(pool, client_id):
+    """The app client behind a client_id: the policy's for a metadata address, whose document is not read. {} if none."""
+    clients = (pool or {}).get("_clients") or {}
+    if _is_metadata_url(client_id):
+        client_id = (_cimd_policy_for(pool, client_id) or {}).get("ClientId")
+    return clients.get(client_id) or {}
+
+
+def _pool_client(pool, client_id):
+    """The client a hosted UI request names, or None. A metadata address answers its policy's app client with the
+    document's redirect URIs in place of the app client's own."""
+    client = _app_client(pool, client_id)
+    if not client or not _is_metadata_url(client_id):
+        return client or None
+    document = _cimd_document(_cimd_policy_for(pool, client_id), client_id)
+    if document is None:
+        return None
+    return {**client, "CallbackURLs": document["redirect_uris"], "DefaultRedirectURI": "",
+            "_cimd_grants": _cimd_grants(document)}
+
+
+def _find_metadata_client(address):
+    """_find_pool_by_client_id for a metadata address, which several pools may accept: AWS knows the pool by its
+    domain, so the request's host decides where it names one, and the closest match where it does not."""
+    host = _hosted_ui_host.get().split(":")[0].lower()
+    pools = list(_user_pools.all_items())
+    owned = [item for item in pools if {host, host.split(".", 1)[0]}
+             & {d.lower() for d in item[1].get("_managed_login_versions") or {}}]
+    found = [(best[0], item) for item in owned or pools if (best := _cimd_best_match(item[1], address))]
+    if not found:
+        return None, None, None
+    (account_id, region, pid), pool = max(found, key=lambda f: f[0])[1]
+    client = _pool_client(pool, address)
+    if client is None:
+        return None, None, None
+    set_request_account_id(account_id)
+    set_request_region(region)
+    return pid, pool, client
+
+
+def _redirect_uri_allowed(client, redirect_uri) -> bool:
+    """Whether a client may be sent back to a redirect URI. A metadata document's loopback one matches on any port."""
+    registered = client.get("CallbackURLs") or []
+    if redirect_uri in registered or "_cimd_grants" not in client:
+        return redirect_uri in registered
+
+    def portless(uri):
+        match = re.fullmatch(r"(https?://(?:localhost|127\.0\.0\.1|\[::1\]))(?::\d{1,5})?((?:[/?].*)?)", uri)
+        return match and match.groups()
+
+    wanted = portless(redirect_uri)
+    return wanted is not None and any(portless(uri) == wanted for uri in registered)
+
+
+def _cimd_policy_out(policy, pool, patterns=None):
+    """A policy as AWS answers it, without its ClientId once the app client is deleted."""
+    out = {k: v for k, v in policy.items() if not k.startswith("_")}
+    if policy["ClientId"] not in pool["_clients"]:
+        del out["ClientId"]
+    out["URLPatterns"] = patterns or sorted(policy["URLPatterns"])
+    return out
+
+
+def _cimd_pool(data):
+    pid = data["UserPoolId"]
+    pool = _user_pools.get(pid)
+    if not pool:
+        return None, error_response_json("ResourceNotFoundException", f"User pool {pid} does not exist", 400)
+    return pool, None
+
+
+def _find_cimd_policy(data, *required):
+    """The pool and policy a call names."""
+    err = _cimd_request_error(data, "CIMDPolicyId", *required)
+    if err:
+        return None, None, err
+    pool, err = _cimd_pool(data)
+    if err:
+        return None, None, err
+    policy = pool.get("_cimd_policies", {}).get(data["CIMDPolicyId"])
+    if not policy:
+        return None, None, _cimd_policy_missing(data)
+    return pool, policy, None
+
+
+def _cimd_policy_missing(data):
+    return error_response_json("ResourceNotFoundException", (
+        f"CIMD policy {data['CIMDPolicyId']} does not exist in user pool {data['UserPoolId']}."), 400)
+
+
+def _cimd_client_error(data):
+    """(pool, error) for the app client a policy would use: the pool's plan first, then the client."""
+    pid, cid = data["UserPoolId"], data["ClientId"]
+    pool = _user_pools.get(pid)
+    err = _cimd_tier_error(pool) if pool else None
+    if err:
+        return None, err
+    if not pool or cid not in pool["_clients"]:
+        elsewhere = not pool or any(cid in p["_clients"] for p in _user_pools.values())
+        where = f" in user pool {pid}" if elsewhere else ""
+        return None, error_response_json(
+            "ResourceNotFoundException", f"User pool client {cid} does not exist{where}.", 400)
+    if pool["_clients"][cid].get("ClientSecret"):
+        return None, _cimd_invalid(
+            f"User pool client {cid} has a client secret. A CIMD policy can only be assigned to a public client.")
+    return pool, None
+
+
+def _cimd_patterns_error(patterns):
+    for pattern in patterns:
+        if _cimd_split(pattern, wildcard=True) is None:
+            return _cimd_invalid(f"'{'null' if pattern is None else pattern}' is not a valid CIMD policy URL pattern")
+    repeated = next((p for i, p in enumerate(patterns) if p in patterns[:i]), None)
+    return _cimd_invalid(f"Duplicate URL pattern in request: '{repeated}'") if repeated else None
+
+
+def _cimd_pattern_owner(pool, patterns, but=None):
+    """The id of another policy of the pool that has one of these patterns, or None."""
+    return next((pid for pid, policy in pool.get("_cimd_policies", {}).items()
+                 if pid != but and set(patterns) & set(policy["URLPatterns"])), None)
+
+
+_CIMD_PATTERN_TAKEN = "One or more metadata URLs are already registered to another CIMD policy for this tenant."
+
+
+def _create_cimd_policy(data):
+    err = _cimd_request_error(data, "ClientId", "PolicyName", "URLPatterns")
+    if err:
+        return err
+    pool, err = _cimd_client_error(data)
+    err = err or _cimd_patterns_error(data["URLPatterns"])
+    if err:
+        return err
+    policies = pool.setdefault("_cimd_policies", {})
+    if len(policies) >= _CIMD_MAX_POLICIES:
+        return error_response_json("LimitExceededException",
+                                   f"The limit for cimd-policies is: {_CIMD_MAX_POLICIES}.", 400)
+    if _cimd_pattern_owner(pool, data["URLPatterns"]):
+        return _cimd_invalid(_CIMD_PATTERN_TAKEN)
+    now = _now_epoch()
+    policy = {
+        "UserPoolId": pool["Id"],
+        "CIMDPolicyId": new_uuid().replace("-", ""),
+        "ClientId": data["ClientId"],
+        "PolicyName": data["PolicyName"],
+        "CacheDuration": int(data.get("CacheDuration") or _CIMD_CACHE_SECONDS[0]),
+        "URLPatterns": list(data["URLPatterns"]),
+        "CreationDate": now,
+        "LastModifiedDate": now,
+        "_documents": {},
+    }
+    policies[policy["CIMDPolicyId"]] = policy
+    _cimd_prefetch(policy)
+    # A write answers the patterns as a Java HashSet lists them, a read sorted.
+    return json_response({"CIMDPolicy": _cimd_policy_out(policy, pool, _aws_scope_order(policy["URLPatterns"]))})
+
+
+def _describe_cimd_policy(data):
+    pool, policy, err = _find_cimd_policy(data)
+    if err:
+        return err
+    return json_response({"CIMDPolicy": _cimd_policy_out(policy, pool)})
+
+
+def _update_cimd_policy(data):
+    err = _cimd_request_error(data, "CIMDPolicyId", "ClientId", "URLPatterns")
+    if err:
+        return err
+    pool, err = _cimd_client_error(data)
+    if err:
+        return err
+    policy = pool.get("_cimd_policies", {}).get(data["CIMDPolicyId"])
+    if not policy:
+        return _cimd_policy_missing(data)
+    err = _cimd_patterns_error(data["URLPatterns"])
+    if err:
+        return err
+    if _cimd_pattern_owner(pool, data["URLPatterns"], but=policy["CIMDPolicyId"]):
+        return _cimd_invalid(_CIMD_PATTERN_TAKEN)
+    policy.update({
+        "ClientId": data["ClientId"],
+        "PolicyName": data.get("PolicyName") or policy["PolicyName"],
+        "CacheDuration": int(data.get("CacheDuration") or policy["CacheDuration"]),
+        "URLPatterns": list(data["URLPatterns"]),
+        "LastModifiedDate": _now_epoch(),
+    })
+    _cimd_prefetch(policy)
+    return json_response({"CIMDPolicy": _cimd_policy_out(policy, pool, _aws_scope_order(policy["URLPatterns"]))})
+
+
+def _delete_cimd_policy(data):
+    pool, policy, err = _find_cimd_policy(data)
+    if err:
+        return err
+    del pool["_cimd_policies"][policy["CIMDPolicyId"]]
+    return json_response({})
+
+
+def _cimd_page(data, items, key, name):
+    """A page of items sorted by a member, whose token names the last one listed."""
+    items = sorted(items, key=lambda item: item[key])
+    if data.get("NextToken"):
+        try:
+            after = base64.urlsafe_b64decode(data["NextToken"]).decode()
+        except ValueError:
+            after = ""
+        if not after.startswith(f"{name}:"):
+            return _cimd_invalid("Invalid pagination token provided")
+        items = [item for item in items if item[key] > after.partition(":")[2]]
+    size = int(data.get("MaxResults") or 60)
+    out = {name: items[:size]}
+    if len(items) > size:
+        out["NextToken"] = base64.urlsafe_b64encode(f"{name}:{items[size - 1][key]}".encode()).decode()
+    return json_response(out)
+
+
+def _list_cimd_policies(data):
+    err = _cimd_request_error(data)
+    if err:
+        return err
+    pool, err = _cimd_pool(data)
+    if err:
+        return err
+    policies = [{k: v for k, v in _cimd_policy_out(p, pool).items() if k not in ("UserPoolId", "URLPatterns")}
+                for p in pool.get("_cimd_policies", {}).values()]
+    return _cimd_page(data, policies, "CIMDPolicyId", "CIMDPolicies")
+
+
+def _list_client_metadata_urls(data):
+    _pool, policy, err = _find_cimd_policy(data)
+    if err:
+        return err
+    urls = [{"URL": url, "ExpirationDate": entry["expires"]} for url, entry in list(policy["_documents"].items())
+            if time.time() < entry["expires"]]
+    return _cimd_page(data, urls, "URL", "ClientMetadataURLs")
+
+
+def _update_client_metadata_url_state(data):
+    err = _cimd_request_error(data, "CIMDPolicyId", "URL", "Action")
+    if err:
+        return err
+    pid, url = data["UserPoolId"], data["URL"]
+    pool = _user_pools.get(pid)
+    if not pool:
+        # AWS leaves out the space.
+        return error_response_json("ResourceNotFoundException", f"UserPool with ID: {pid}does not exist.", 400)
+    err = _cimd_tier_error(pool)
+    if err:
+        return err
+    policy = pool.get("_cimd_policies", {}).get(data["CIMDPolicyId"])
+    if data["Action"] == "INVALIDATE":
+        if not policy:
+            return _cimd_policy_missing(data)
+        with _cimd_cache_lock:
+            policy["_documents"] = {k: v for k, v in policy["_documents"].items() if k != url}
+        return json_response({})
+    if not policy or not any(_cimd_match(p, url) for p in policy["URLPatterns"]):
+        return error_response_json("ResourceNotFoundException", (
+            f"CIMD policy {data['CIMDPolicyId']} does not exist in user pool {pid}, "
+            f"or URL {url} matches no CIMD policy in it."), 400)
+    if time.time() >= (policy["_documents"].get(url) or {}).get("expires", 0):
+        return error_response_json("CachedCIMDURLDoesNotExistException",
+                                   f"URL {url} is not cached for user pool {pid}.", 400)
+    # A failed refresh keeps the cached document.
+    if _cimd_document(policy, url, refresh=True) is None:
+        return _cimd_invalid(f"Unable to retrieve a valid client metadata document from {url}")
     return json_response({})
 
 
@@ -5997,7 +6616,7 @@ def _pool_for_client(cid):
 
 def _rotation_grace(pool, cid):
     """The retry grace period of a client that rotates refresh tokens, else None."""
-    rotation = ((pool or {}).get("_clients", {}).get(cid) or {}).get("RefreshTokenRotation") or {}
+    rotation = _app_client(pool, cid).get("RefreshTokenRotation") or {}
     return int(rotation.get("RetryGracePeriodSeconds", 0)) if rotation.get("Feature") == "ENABLED" else None
 
 
@@ -6416,6 +7035,13 @@ def _global_sign_out(data):
                     if e.get("username") == username and e.get("pool_id") == pool_id]:
             del _refresh_tokens[tok]
     return json_response({})
+
+
+def _revoke_token_api(data):
+    """RevokeToken, whose ClientId can't be the metadata address a token was issued to: only /oauth2/revoke takes it."""
+    if _is_metadata_url(_token_claims(data.get("Token") or "").get("client_id")):
+        return error_response_json("UnauthorizedException", "Invalid client or secret", 400)
+    return _revoke_token(data)
 
 
 def _revoke_token(data):
@@ -8312,8 +8938,7 @@ def _oauth2_authorize_federation(query_params):
     if not pool:
         return error_response_json("ResourceNotFoundException", f"Client {client_id} not found.", 400)
 
-    callback_urls = client.get("CallbackURLs", [])
-    if redirect_uri not in callback_urls:
+    if not _redirect_uri_allowed(client, redirect_uri):
         return error_response_json("InvalidParameterException",
                                    f"redirect_uri {redirect_uri} is not in CallbackURLs.", 400)
     invalid_scope = _invalid_scope_redirect(client, redirect_uri, _qp(query_params, "scope"), state)
@@ -8401,9 +9026,48 @@ def _managed_login(pool, headers):
     return 2 in versions.values()
 
 
+def _cimd_authorize_refusal(query_params):
+    """What AWS answers an authorize request whose client_id is a metadata address it does not accept as sent, or
+    None: an error page until the redirect URI is known to be the document's, then a redirect with the error."""
+    response_type, redirect_uri = _qp(query_params, "response_type"), _qp(query_params, "redirect_uri")
+    if not response_type:
+        return _hosted_error_page("Required parameters missing")
+    client = _find_pool_by_client_id(_qp(query_params, "client_id"))[2]
+    grant = {"code": "authorization_code", "token": "implicit"}.get(response_type)
+    if not client or not grant:
+        return _hosted_error_page("invalid_request")
+    if grant not in client["_cimd_grants"]:
+        return _hosted_error_page("unauthorized_client")
+    if not _redirect_uri_allowed(client, redirect_uri):
+        return _hosted_error_page("redirect_mismatch")
+    if response_type != "code":
+        return None
+    challenge, challenge_method = _qp(query_params, "code_challenge"), _qp(query_params, "code_challenge_method")
+    allowed_scopes = client.get("AllowedOAuthScopes") or []
+    if "code" not in (client.get("AllowedOAuthFlows") or []):
+        error, description = "invalid_request", "unauthorized_client"
+    elif any(s not in allowed_scopes for s in _qp(query_params, "scope").split()):
+        error, description = "invalid_scope", "invalid_scope"
+    elif bool(challenge) != bool(challenge_method):
+        error, description = "invalid_request", "missing_required_code_challenge_parameter"
+    elif challenge and challenge_method != "S256":
+        error, description = "invalid_request", "unsupported_code_challenge_method"
+    else:
+        return None
+    state = _qp(query_params, "state")
+    answer = urlencode({"error_description": description, **({"state": state} if state else {}), "error": error})
+    return 302, {"Location": f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{answer}",
+                 "Cache-Control": "no-store"}, b""
+
+
 def handle_oauth2_authorize(method, path, headers, query_params):
     """GET /oauth2/authorize — if identity_provider is given, redirect to external IdP;
     otherwise show managed login form."""
+    _hosted_ui_host.set((headers or {}).get("host", ""))
+    if _is_metadata_url(_qp(query_params, "client_id")):
+        refusal = _cimd_authorize_refusal(query_params)
+        if refusal:
+            return refusal
     # Federation redirect (SAML / OIDC external IdP)
     identity_provider = _qp(query_params, "identity_provider")
     if identity_provider and identity_provider != "COGNITO":  # COGNITO names the pool's own sign-in page
@@ -8439,12 +9103,11 @@ def handle_oauth2_authorize(method, path, headers, query_params):
         return _oauth2_error("unauthorized_client", "Client is not allowed to use the code flow.")
 
     # Validate redirect_uri
-    callback_urls = client.get("CallbackURLs", [])
     if not redirect_uri:
         redirect_uri = client.get("DefaultRedirectURI", "")
     if not redirect_uri:
         return _oauth2_error("invalid_request", "redirect_uri is required.")
-    if redirect_uri not in callback_urls:
+    if not _redirect_uri_allowed(client, redirect_uri):
         return _oauth2_error("invalid_request", f"redirect_uri is not allowed: {redirect_uri}")
     invalid_scope = _invalid_scope_redirect(client, redirect_uri, scope, state)
     if invalid_scope:
@@ -8944,7 +9607,7 @@ def _finish_password_sign_in(pool, pool_id, user, oauth):
         now = time.time()
         for stale in [t for t, s in _pending_hosted_mfa.items() if s["expires_at"] < now]:
             _pending_hosted_mfa.pop(stale, None)
-        client = (pool.get("_clients") or {}).get(oauth.get("client_id"), {})
+        client = _app_client(pool, oauth.get("client_id"))
         token = secrets.token_urlsafe(24)
         session = _pending_hosted_mfa[token] = {
             **{k: oauth.get(k, "") for k in _HOSTED_OAUTH_FIELDS}, "pool_id": pool_id,
@@ -9063,10 +9726,11 @@ def handle_forgot_password_page(method, path, headers, query_params):
     """GET /forgotPassword — the page the sign-in page's "Forgot your password?"
     link opens. AWS sends a bad request to /error with a 302; it is rendered here."""
     oauth = {k: _qp(query_params, k) for k in _HOSTED_OAUTH_FIELDS}
+    _hosted_ui_host.set((headers or {}).get("host", ""))
     _pool_id, pool, client = _find_pool_by_client_id(oauth["client_id"])
     if not pool:
         return _oauth2_error("invalid_client", f"Client {oauth['client_id']} not found.")
-    if oauth["redirect_uri"] not in (client.get("CallbackURLs") or []):
+    if not _redirect_uri_allowed(client, oauth["redirect_uri"]):
         return _hosted_error_page("redirect_mismatch")
     if oauth["response_type"] != "code":
         return _hosted_error_page("unauthorized_client")
@@ -9094,7 +9758,7 @@ def _handle_forgot_password_submit(form):
                 "Could not reset password for the account, please contact support or try again"))
         destination = _masked_destination(username)
     else:
-        _status, _, body = _forgot_password({"ClientId": oauth["client_id"], "Username": username})
+        _status, _, body = _forgot_password({"ClientId": _client["ClientId"], "Username": username})
         destination = json.loads(body)["CodeDeliveryDetails"]["Destination"]
     return _html_page(_confirm_forgot_password_page_html(oauth, username, destination, "EMAIL"))
 
@@ -9126,7 +9790,7 @@ def _handle_confirm_forgot_password_submit(form):
         reason = "Password not long enough" if policy[0].startswith("Password must have length") else policy[0]
         return again(f"Password does not conform to policy: {reason}")
     status, _, _body = _confirm_forgot_password(
-        {"ClientId": oauth["client_id"], "Username": username, "ConfirmationCode": code, "Password": password})
+        {"ClientId": _client["ClientId"], "Username": username, "ConfirmationCode": code, "Password": password})
     if status >= 400:
         return again(invalid_code)
     return _sign_in_again(oauth)
@@ -9188,8 +9852,8 @@ def _issue_auth_code_redirect(client_id, pool_id, redirect_uri, scope, username,
                                code_challenge, code_challenge_method, state, resource="", from_session=False):
     """Mint an authorization code and build the 302 redirect response for the Hosted UI. A sign-in (not a session
     reuse) also sets the `cognito` session cookie."""
-    client = _find_pool_by_client_id(client_id)[2] or {}
-    if redirect_uri not in client.get("CallbackURLs", []):
+    client = _pool_client(_get_pool_unscoped(pool_id), client_id) or {}
+    if not _redirect_uri_allowed(client, redirect_uri):
         return _oauth2_error("invalid_request", f"redirect_uri is not allowed: {redirect_uri}")
     pkce_error = _pkce_error_redirect(redirect_uri, code_challenge, code_challenge_method, state)
     if pkce_error:
@@ -9306,6 +9970,7 @@ def _start_new_password_session(pool_id, client_id, username, redirect_uri, scop
 
 def handle_login_submit(method, path, headers, body, query_params):
     """POST /login — process the login form and redirect with auth code."""
+    _hosted_ui_host.set((headers or {}).get("host", ""))
     return _cookie_domain(_handle_login_submit(headers, body), headers)
 
 
@@ -9547,6 +10212,79 @@ def _handle_new_password_submit(np_token, form):
 
 # -- /oauth2/token (POST) ---------------------------------------------------
 
+def _refreshes(client) -> bool:
+    """Whether a sign-in gets a refresh token: always, unless a metadata document leaves the grant out."""
+    return "refresh_token" in (client or {}).get("_cimd_grants", ["refresh_token"])
+
+
+def _bare_oauth2_error(error: str, description: str = ""):
+    """A token endpoint error as AWS answers it, with a description only where it gives one."""
+    answer = {"error": error, **({"error_description": description} if description else {})}
+    return 400, {"Content-Type": "application/json"}, json.dumps(answer).encode()
+
+
+def _cimd_token_client(claims, cid, headers, form):
+    """The client a metadata address names at /oauth2/token or /oauth2/revoke, or None. The pool is the one a
+    code or token was issued by. A client of this kind is public, so a request with a secret names none."""
+    if not _is_metadata_url(cid) or "client_secret" in form or (headers or {}).get("authorization"):
+        return None
+    issuer = str(claims.get("iss") or "").rsplit("/", 1)[-1]
+    pool = _get_pool_unscoped(claims.get("pool_id") or issuer)
+    return _pool_client(pool, cid) if pool else _find_pool_by_client_id(cid)[2]
+
+
+def _cimd_token_bound(claims, cid, client) -> bool:
+    """Whether a refresh token was issued to a metadata address and the app client its policy names now. A token
+    that is not one of ours was issued to nobody, which revoking it does not mind."""
+    return not claims or (claims.get("client_id") == cid and claims.get("app_client_id") == client["ClientId"])
+
+
+def _cimd_token_refusal(form, cid, headers):
+    """What AWS answers a token request that names a metadata address, or uses a code or refresh token issued to
+    one, and does not match it, or None. AWS spends a code sent with another client, redirect URI or verifier."""
+    grant_type = form.get("grant_type", "")
+    if grant_type == "refresh_token":
+        claims = _token_claims(form.get("refresh_token", ""))
+        if not _is_metadata_url(cid) and not _is_metadata_url(claims.get("client_id")):
+            return None
+        if _is_metadata_url(cid):
+            client = _cimd_token_client(claims, cid, headers, form)
+            if not client:
+                return _bare_oauth2_error("invalid_client")
+            if claims and _cimd_token_bound(claims, cid, client):
+                return None if "refresh_token" in client["_cimd_grants"] else _bare_oauth2_error("unauthorized_client")
+        return _bare_oauth2_error("invalid_grant" if cid else "invalid_client")
+
+    code = form.get("code", "")
+    issued = _authorization_codes.get(code) or _auth_codes.get(code) or {}
+    if grant_type != "authorization_code" or issued.get("type") == "relay":
+        issued = {}
+    if not _is_metadata_url(cid) and not _is_metadata_url(issued.get("client_id")):
+        return None
+    if not cid or (_is_metadata_url(cid) and not _cimd_token_client(issued, cid, headers, form)):
+        return _bare_oauth2_error("invalid_client")
+    if grant_type != "authorization_code":
+        return _bare_oauth2_error("unauthorized_client" if grant_type else "invalid_request")
+    if "redirect_uri" not in form:
+        return _bare_oauth2_error("invalid_request", "invalid_redirect")
+    challenge = issued.get("code_challenge")
+    if not issued or issued.get("expires_at", time.time()) < time.time():
+        refusal = _bare_oauth2_error("invalid_grant")
+    elif issued["client_id"] != cid:
+        refusal = _bare_oauth2_error("unauthorized_client", "invalid_client")
+    elif issued["redirect_uri"] != form["redirect_uri"]:
+        refusal = _bare_oauth2_error("unauthorized_client", "invalid_redirect")
+    elif challenge and not form.get("code_verifier"):
+        refusal = _bare_oauth2_error("invalid_request", "invalid_code_verifier")
+    elif challenge and not _verify_pkce(form["code_verifier"], challenge, issued.get("code_challenge_method", "")):
+        refusal = _bare_oauth2_error("invalid_request")
+    else:
+        return None
+    _authorization_codes.pop(code, None)
+    _auth_codes.pop(code, None)
+    return refusal
+
+
 def _oauth2_refresh_token_reused():
     """/oauth2/token's answer to a refresh token a rotating client refuses, or one rotation replaced: the bare error."""
     return 400, {"Content-Type": "application/json"}, json.dumps({"error": "invalid_grant"}).encode()
@@ -9606,6 +10344,10 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
 
     # Client authentication
     cid, csec = _authenticate_client(headers or {}, form)
+    _hosted_ui_host.set((headers or {}).get("host", ""))
+    refusal = _cimd_token_refusal(form, cid, headers)
+    if refusal:
+        return refusal
 
     # ── authorization_code ──
     if grant_type == "authorization_code":
@@ -9637,7 +10379,7 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
             # client_secret_post fallback — as Go/Vault does) can still succeed
             # on the retry. Consuming the code first turned that retry into
             # invalid_grant "Invalid or expired authorization code" (#932).
-            _, _, client = _find_pool_by_client_id(cid)
+            client = _pool_client(_get_pool_unscoped(entry["pool_id"]), cid)
             if client and client.get("ClientSecret") and csec not in _client_secret_values(client):
                 return _oauth2_error("invalid_client", "Invalid client credentials.")
 
@@ -9671,13 +10413,6 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
             result = _build_auth_result(pool_id, cid, user, nonce=entry.get("nonce", ""),
                                          trigger_source="TokenGeneration_HostedAuth", scope=scope, audience=resource)
             refresh_val = result["RefreshToken"]
-            _refresh_tokens[refresh_val] = {
-                "pool_id": pool_id,
-                "client_id": cid,
-                "username": entry["username"],
-                "scope": entry.get("scope", ""),
-            }
-
             resp = {
                 "access_token": result["AccessToken"],
                 "id_token": result["IdToken"],
@@ -9685,6 +10420,15 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
                 "token_type": "Bearer",
                 "expires_in": result["ExpiresIn"],
             }
+            if _refreshes(client):
+                _refresh_tokens[refresh_val] = {
+                    "pool_id": pool_id,
+                    "client_id": cid,
+                    "username": entry["username"],
+                    "scope": entry.get("scope", ""),
+                }
+            else:
+                del resp["refresh_token"]
             if not _id_token_granted(scope):
                 del resp["id_token"]
             return 200, {"Content-Type": "application/json"}, json.dumps(resp).encode()
@@ -9706,8 +10450,9 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
             user_attrs = {}
             groups = []
             origin_jti = new_uuid()
-            scope = _granted_scopes(_find_pool_by_client_id(effective_client_id)[2], code_data.get("scopes"))
             pool = _get_pool_unscoped(pool_id)
+            client = _pool_client(pool, effective_client_id)
+            scope = _granted_scopes(client, code_data.get("scopes"))
             if pool:
                 user = pool["_users"].get(username)
                 if user:
@@ -9732,6 +10477,8 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
                 "token_type": "Bearer",
                 "expires_in": _token_validity(pool_id, effective_client_id, "access"),
             }
+            if not _refreshes(client):
+                del resp["refresh_token"]
             if not _id_token_granted(scope):
                 del resp["id_token"]
             return json_response(resp)
@@ -9763,7 +10510,7 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
             return _oauth2_refresh_token_reused() if rotating else _oauth2_error("invalid_grant", "Invalid refresh token.")
 
         # Validate client secret if client has one
-        _, _, client = _find_pool_by_client_id(cid or entry["client_id"])
+        client = _pool_client(pool, cid or entry["client_id"])
         if client and client.get("ClientSecret") and csec and csec not in _client_secret_values(client):
             return _oauth2_error("invalid_client", "Invalid client credentials.")
 
@@ -9896,6 +10643,10 @@ def handle_oauth2_userinfo(method, path, headers, body, query_params):
     token = auth.split(" ", 1)[1].strip()
     from ministack.app import AUTH
     error = _userinfo_token_error(token) if AUTH else None
+    if _is_metadata_url(_token_claims(token).get("client_id")):
+        # AWS refuses these tokens here, though they are valid everywhere else.
+        return 401, {"Content-Type": "application/json"}, json.dumps(
+            {"error": "invalid_token", "error_description": "Access token format is not valid"}).encode()
     if error:
         iss = _token_claims(token).get("iss")
         pool_id = iss.rsplit("/", 1)[-1] if isinstance(iss, str) else ""
@@ -9988,6 +10739,16 @@ def handle_logout(method, path, headers, query_params):
 
     if not client_id:
         return _oauth2_error("invalid_request", "client_id is required.")
+    if _is_metadata_url(client_id):
+        # AWS signs the browser out and shows the sign-in page: a logout_uri is not followed, even one the
+        # policy's app client registers.
+        _hosted_ui_host.set((headers or {}).get("host", ""))
+        if not _find_pool_by_client_id(client_id)[2]:
+            return _hosted_error_page("invalid_request")
+        _hosted_sessions.pop(_session_token(headers), None)
+        query = urlencode({k: _qp(query_params, k) for k in query_params})
+        return _cookie_domain((302, {"Location": f"/oauth2/authorize?{query}", "Cache-Control": "no-store",
+                                     "Set-Cookie": _session_cookie()}, b""), headers)
     if not logout_uri:
         return _oauth2_error("invalid_request", "logout_uri is required.")
 

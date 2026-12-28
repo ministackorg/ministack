@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Cognito — client ID metadata documents** — a `client_id` that is the https address of a metadata document, as MCP clients such as Claude send, now signs in through managed login and gets, refreshes and revokes tokens. `CreateCIMDPolicy`, the other six CIMD operations and `AWS::Cognito::CIMDPolicy` name the addresses a pool accepts and the app client they use. The discovery document now lists `none`. Contributed by @toby6578.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
