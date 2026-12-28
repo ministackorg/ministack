@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFormation — EventBridge Scheduler stacks** — a stack reported success for a schedule that Scheduler refused, took over an existing schedule or group of the same name and deleted it with the stack. Such stacks now fail with AWS's messages, and so do a missing `Target`, `ScheduleExpression` or `FlexibleTimeWindow`, a changed `GroupName` and `ActionAfterCompletion`, which AWS doesn't support there. `KmsKeyArn` is applied, and an update resets what the template no longer sets. Contributed by @jankreimeier.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
