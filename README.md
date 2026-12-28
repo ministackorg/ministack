@@ -573,6 +573,8 @@ subnet = ec2.create_subnet(
 | `AWS::EC2::VPC` | VPC ID | VpcId, DefaultSecurityGroup, DefaultNetworkAcl |
 | `AWS::EC2::Subnet` | Subnet ID | SubnetId, AvailabilityZone |
 | `AWS::EC2::SecurityGroup` | SG ID | GroupId, VpcId |
+| `AWS::EC2::SecurityGroupIngress` | Security group rule ID | Id |
+| `AWS::EC2::SecurityGroupEgress` | Security group rule ID | Id |
 | `AWS::EC2::InternetGateway` | IGW ID | InternetGatewayId |
 | `AWS::EC2::VPCGatewayAttachment` | Attachment ID | — |
 | `AWS::EC2::RouteTable` | RTB ID | RouteTableId |
@@ -611,6 +613,7 @@ subnet = ec2.create_subnet(
 | `AWS::Signer::SigningProfile` | Profile ARN | Arn, ProfileName, ProfileVersion, ProfileVersionArn |
 | `AWS::Signer::ProfilePermission` | `<statement id>\|<profile name>` | — |
 | `AWS::WAFv2::WebACL` | WebACL ID | Arn, Id |
+| `AWS::WAFv2::IPSet` | `name\|id\|scope` | Arn, Id |
 | `AWS::CloudFront::Distribution` | Distribution ID | Arn, DomainName, Id |
 | `AWS::CloudWatch::Alarm` | Alarm name | Arn |
 | `AWS::CloudWatch::Dashboard` | Dashboard name | — |
@@ -959,7 +962,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 | `SFN_MOCK_CONFIG` | _(unset)_ | Path to JSON file for Step Functions mock testing; compatible with AWS SFN Local format. Also accepts `LOCALSTACK_SFN_MOCK_CONFIG` |
 | `ATHENA_ENGINE` | `auto` | SQL engine for Athena: `auto`, `duckdb`, `mock` |
 | `SMTP_HOST` | _(unset)_ | SMTP server for SES email relay (e.g. `mailhog:1025`). When set, SES SendEmail/SendRawEmail actually deliver mail, in the background after the `MessageId` is returned, with a 10-second connect timeout. When unset, emails are stored in-memory only |
-| `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` | `30` | API Gateway v1/v2 HTTP `HTTP_PROXY` / `HTTP` integration: upstream request timeout (seconds) |
+| `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` | `30` | Maximum upstream wait in seconds for HTTP API (v2) `HTTP_PROXY` integrations. A shorter `TimeoutInMillis` takes precedence. REST API (v1) `HTTP_PROXY` and `HTTP` integrations use their own `timeoutInMillis` |
 | `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` | `5` | API Gateway v2 JWT authorizer: JWKS document fetch timeout (seconds) |
 | `USE_SSL` | `0` | Enable HTTPS on the gateway listener. Accepts `1`, `true`, `yes`. LocalStack-compatible flag name |
 | `MINISTACK_SSL_CERT` | _(unset)_ | Optional PEM-encoded server certificate path; required together with `MINISTACK_SSL_KEY`. When unset, MiniStack auto-generates a self-signed cert under `${TMPDIR}/ministack-tls/` (cached across restarts) |
@@ -975,7 +978,7 @@ When Docker is available, `StartApplication` for a `FLINK-1_19` or `FLINK-1_20` 
 
 ### API Gateway HTTP proxy execution model
 
-API Gateway v1/v2 HTTP proxy forwarding uses non-blocking event-loop semantics by offloading the upstream socket call to a worker thread. This preserves AWS-compatible response behavior while preventing long-running proxy calls from stalling unrelated requests (for example, parallel DynamoDB operations). The same non-blocking path is used for JWT **JWKS** fetches. Tune wall-clock limits with `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` and `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` at the bottom of the [Configuration](#configuration) table above.
+API Gateway v1/v2 HTTP proxy forwarding uses non-blocking event-loop semantics by offloading the upstream socket call to a worker thread. This preserves AWS-compatible response behavior while preventing long-running proxy calls from stalling unrelated requests (for example, parallel DynamoDB operations). The same non-blocking path is used for JWT **JWKS** fetches. A REST API integration is bounded by its own `timeoutInMillis`, as on AWS. Tune the HTTP API and JWKS wall-clock limits with `MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS` and `MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS` at the bottom of the [Configuration](#configuration) table above.
 
 ### Cognito OIDC discovery (`USE_SSL=1`)
 
