@@ -4374,14 +4374,12 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
-def _scheduler_time_zone(props):
-    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+def _scheduler_check(props):
+    """Fail the resource for a time zone, expression, enum value or dead-letter queue ARN that AWS refuses."""
     import ministack.services.scheduler as _sched
-    zone = props.get("ScheduleExpressionTimezone")
-    invalid = _sched._time_zone_error(zone)
+    invalid = _sched._constraint_error(props) or _sched._expression_error(props)
     if invalid:
         raise ValueError(json.loads(invalid[2])["Message"])
-    return zone
 
 
 def _scheduler_dates(props):
@@ -4405,10 +4403,11 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     group = props.get("GroupName", "default")
+    _scheduler_check(props)
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
-        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
+        "ScheduleExpressionTimezone": props.get("ScheduleExpressionTimezone"),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -16031,9 +16030,10 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
+    _scheduler_check(new_props)
     changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                                                   "State", "Description") if prop in new_props}
-    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    changes["ScheduleExpressionTimezone"] = new_props.get("ScheduleExpressionTimezone") or "UTC"
     changes.update(_scheduler_dates(new_props))
     _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
     schedule.update(changes)
