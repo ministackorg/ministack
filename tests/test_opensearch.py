@@ -1734,7 +1734,12 @@ def test_opensearch_dataplane_upgrade_persists_volume_before_deleting_source(tmp
     orig_save = persistence.save_state
 
     def tracked_save(svc, data):
-        events.append(("save", data["domains"].get(name)["_DataVolumeName"]))
+        assert os_._domains[name]["Processing"] is True
+        saved_rec = data["domains"].get(name)
+        assert saved_rec["Processing"] is False
+        assert saved_rec["UpgradeProcessing"] is False
+        events.append(("save", saved_rec["_DataVolumeName"]))
+        time.sleep(0.05)
         return orig_save(svc, data)
 
     monkeypatch.setattr(persistence, "save_state", tracked_save)

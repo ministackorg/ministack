@@ -31,7 +31,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ministack.core import container_reaper, persistence
 from ministack.core.arn import ArnParseError, parse_arn
@@ -1589,10 +1589,8 @@ def _fail_change(name, rec, change_id):
     }
 
 
-def _record_change(name, rec, completed_properties, change_id=None):
-    """Record a completed configuration change, reported by DescribeDomainChangeProgress and
-    summarized on the domain's ChangeProgressDetails under the same ChangeId. Earlier changes
-    stay readable by their ChangeId (real AWS, us-west-2)."""
+def _apply_change_progress(rec, completed_properties, change_id=None):
+    """Apply a completed configuration change to `rec` and return its progress record."""
     now = _now()
     change_id = change_id or new_uuid()
     existing = (rec.get("_Changes") or {}).get(change_id) or {}
@@ -1619,8 +1617,7 @@ def _record_change(name, rec, completed_properties, change_id=None):
             {"Name": stage_name, "Status": "COMPLETED", "Description": description, "LastUpdated": now},
         ]
         progress["TotalNumberOfStages"] = 2
-    _change_progress[name] = progress
-    rec.setdefault("_Changes", {})[change_id] = _change_progress[name]
+    rec.setdefault("_Changes", {})[change_id] = progress
     rec["ChangeProgressDetails"] = {
         "ChangeId": change_id,
         "ConfigChangeStatus": "Completed",
@@ -1628,6 +1625,14 @@ def _record_change(name, rec, completed_properties, change_id=None):
         "StartTime": start_time,
         "LastUpdatedTime": now,
     }
+    return progress
+
+
+def _record_change(name, rec, completed_properties, change_id=None):
+    """Record a completed configuration change, reported by DescribeDomainChangeProgress and
+    summarized on the domain's ChangeProgressDetails under the same ChangeId. Earlier changes
+    stay readable by their ChangeId (real AWS, us-west-2)."""
+    _change_progress[name] = _apply_change_progress(rec, completed_properties, change_id=change_id)
 
 
 def delete_domain_record(name, missing_ok=False):
@@ -2106,7 +2111,7 @@ def _apply_spawned_dataplane(rec: dict, spawned) -> None:
         rec["DashboardEndpoint"] = dash_endpoint
 
 
-def _complete_domain_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> None:
+def _apply_completed_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> dict:
     rec["EngineVersion"] = job.target
     if job.adv_opts:
         rec["AdvancedOptions"] = _merge_option_dict(rec.get("AdvancedOptions"), job.adv_opts)
@@ -2135,7 +2140,11 @@ def _complete_domain_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None
             "UpgradeStatus": "SUCCEEDED",
             "StepsList": completed_steps,
         })
-    _record_change(job.name, rec, ["EngineVersion"], change_id=job.change_id or None)
+    return _apply_change_progress(rec, ["EngineVersion"], change_id=job.change_id or None)
+
+
+def _complete_domain_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> None:
+    _change_progress[job.name] = _apply_completed_upgrade(rec, job, now, spawned=spawned)
 
 
 def _fail_domain_upgrade(rec: dict, job: _UpgradeJob, reason: str, restored=None) -> None:
@@ -2221,11 +2230,28 @@ def _prepare_target_volume(docker, job: _UpgradeJob, target_image: str) -> str |
     return None
 
 
-def _persist_volume_transition(name: str, target_volume: str) -> bool:
+def _snapshot_completed_state(
+    expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str
+) -> dict | None:
+    """Snapshot service state with the completed upgrade for durable persistence."""
+    with resource_lock("opensearch", job.name):
+        if _domains.get(job.name) is not expected_rec:
+            return None
+        state = get_state()
+    saved = state["domains"].get(job.name)
+    if not isinstance(saved, dict):
+        return None
+    saved["_DataVolumeName"] = target_volume
+    history = saved.get("_UpgradeHistory")
+    saved_entry = history[-1] if isinstance(history, list) and history else None
+    saved_job = replace(job, history_entry=saved_entry)
+    state["change_progress"][job.name] = _apply_completed_upgrade(saved, saved_job, _now(), spawned=spawned)
+    return state
+
+
+def _persist_volume_transition(state: dict, name: str, target_volume: str) -> bool:
     """Persist the active volume swap before deleting the superseded volume."""
-    if not (persistence.PERSIST_STATE and OPENSEARCH_PERSIST):
-        return True
-    persistence.save_state("opensearch", get_state())
+    persistence.save_state("opensearch", state)
     persisted = persistence.load_state("opensearch")
     domains = persisted.get("domains") if isinstance(persisted, dict) else None
     if not isinstance(domains, AccountRegionScopedDict):
@@ -2234,18 +2260,28 @@ def _persist_volume_transition(name: str, target_volume: str) -> bool:
     return isinstance(saved, dict) and saved.get("_DataVolumeName") == target_volume
 
 
+def _cleanup_superseded_volume(
+    expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str
+) -> None:
+    if not job.source_volume or job.source_volume == target_volume:
+        return
+    if persistence.PERSIST_STATE and OPENSEARCH_PERSIST:
+        state = _snapshot_completed_state(expected_rec, job, spawned, target_volume)
+        if state is None or not _persist_volume_transition(state, job.name, target_volume):
+            return
+    elif not _domain_is_live(job.name, expected_rec):
+        return
+    _remove_volume_by_name(job.source_volume)
+
+
 def _publish_completed_upgrade(expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str) -> None:
+    _cleanup_superseded_volume(expected_rec, job, spawned, target_volume)
     with resource_lock("opensearch", job.name):
         live = _domains.get(job.name)
-        completed = live is expected_rec
-        if completed:
+        if live is expected_rec:
             live["_DataVolumeName"] = target_volume
             _complete_domain_upgrade(live, job, _now(), spawned=spawned)
-    if completed:
-        if job.source_volume and job.source_volume != target_volume:
-            if _persist_volume_transition(job.name, target_volume):
-                _remove_volume_by_name(job.source_volume)
-        return
+            return
     _remove_dataplane_containers((spawned[2], spawned[4]))
     _remove_volume_by_name(target_volume)
 
