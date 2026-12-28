@@ -652,8 +652,7 @@ class DuplicateItemError(Exception):
 
 
 class InvalidIPSetError(Exception):
-    """An IP set Description or address AWS WAF refuses. ``message`` is the
-    service's text and ``code`` the exception the API answers with."""
+    """A Description or address AWS WAF refuses."""
 
     def __init__(self, code, message):
         super().__init__(message)
@@ -661,9 +660,7 @@ class InvalidIPSetError(Exception):
         self.message = message
 
 
-# The Description member of the CreateIPSet / UpdateIPSet requests (botocore
-# wafv2 model, EntityDescription). A real account answered the pattern failure
-# with the ValidationException text built below (recorded 2026-12-11).
+# botocore EntityDescription; message captured 2026-12-11.
 _IP_SET_DESCRIPTION_PATTERN = r"^[\w+=:#@/\-,\.][\w+=:#@/\-,\.\s]+[\w+=:#@/\-,\.]$"
 _IP_SET_DESCRIPTION_RE = re.compile(_IP_SET_DESCRIPTION_PATTERN)
 
@@ -677,10 +674,7 @@ def _validate_ip_set_description(description):
 
 
 def _validate_ip_set_input(version, props):
-    """Check the Description, and the addresses against the set's IPAddressVersion.
-    UpdateIPSet has no IPAddressVersion member, so an update is checked against
-    the version the set already has; the message is the reason a real account's
-    CloudFormation handler reported for an IPv6 address on an IPV4 set."""
+    """Check the Description and that each address is of the set's IP version (captured 2026-12-11)."""
     if "Description" in props:
         _validate_ip_set_description(props["Description"])
     wanted = 4 if version == "IPV4" else 6
@@ -697,10 +691,7 @@ def _validate_ip_set_input(version, props):
 
 
 def create_ip_set_record(name, scope, props):
-    """Store an IP set and return ``(id, arn, record)``. The API handler and
-    the CloudFormation provisioner both create through it, so both refuse a
-    name already used in the scope with ``DuplicateItemError`` (the
-    WAFDuplicateItemException that CreateIPSet lists)."""
+    """Store an IP set and return ``(id, arn, record)``; shared by the API and CloudFormation."""
     scope = _normalize_scope(scope)
     _validate_ip_set_input(props.get("IPAddressVersion", "IPV4"), props)
     for existing in _values_for_scope(_ip_sets, scope):
@@ -722,15 +713,12 @@ def create_ip_set_record(name, scope, props):
 
 
 def ip_set_record(uid, scope):
-    """The stored IP set, or None. The CloudFormation provisioner reads it to
-    update a set in place."""
+    """The stored IP set, or None."""
     return _resource_from_scope(_ip_sets, uid, scope)
 
 
 def update_ip_set_record(ipset, props):
-    """Replace the description and addresses and roll the lock token, as
-    ``UpdateIPSet`` does. The set keeps its id, ARN and tags, and its
-    IPAddressVersion: the request has no such member."""
+    """UpdateIPSet: new description and addresses, new lock token; IPAddressVersion stays."""
     _validate_ip_set_input(ipset["IPAddressVersion"], props)
     ipset["Description"] = props.get("Description", "")
     ipset["Addresses"] = props.get("Addresses", ipset["Addresses"])
@@ -739,8 +727,7 @@ def update_ip_set_record(ipset, props):
 
 
 def replace_tags(arn, tags):
-    """Make the resource's tags the given list, as a CloudFormation update of
-    ``Tags`` does."""
+    """Set the resource's tags, as a stack update of Tags does."""
     _waf_tags[arn] = list(tags)
 
 

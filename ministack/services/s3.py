@@ -1729,11 +1729,7 @@ def _copied_extras(headers: dict, query_params: dict) -> tuple[bool, bool]:
 
 
 def _copy_source_denied(headers: dict, query_params: dict, caller: str, anonymous: bool, internal: bool):
-    """AccessDenied when a copy reads a source object its caller may not read in another account's bucket.
-
-    Tags and annotations that come along need their own grants, for annotations the read and the list action
-    (recorded on AWS, us-west-2, 2026-12-28).
-    """
+    """AccessDenied for a foreign source the caller may not read, tags and annotations included (AWS capture)."""
     if internal or not headers.get("x-amz-copy-source", ""):
         return None
     src_owner, src_bucket, src_key, version = _copy_source_object(headers)
@@ -7210,7 +7206,8 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
                 pending_dest_annotations[name] = carried
 
     resp_headers = {"Content-Type": "application/xml"}
-    resp_headers.update(dest_sse)
+    # Every bucket encrypts with SSE-S3 by default, and the copy's reply says so (AWS capture).
+    resp_headers.update(dest_sse or {"x-amz-server-side-encryption": "AES256"})
     if copy_src_vid:
         resp_headers["x-amz-copy-source-version-id"] = copy_src_vid
     if dest_sc != "STANDARD":
@@ -7273,6 +7270,10 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
     root = Element("CopyObjectResult", xmlns=S3_NS)
     SubElement(root, "LastModified").text = last_modified
     SubElement(root, "ETag").text = new_etag
+    if dest_checksums and (src_obj.get("checksum_type") or "FULL_OBJECT") == "FULL_OBJECT":
+        for alg, value in dest_checksums.items():
+            SubElement(root, f"Checksum{alg}").text = value
+        SubElement(root, "ChecksumType").text = "FULL_OBJECT"
     return 200, resp_headers, _xml_body(root)
 
 
@@ -9517,9 +9518,10 @@ def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, heade
     }
 
     root = Element("CopyPartResult", xmlns=S3_NS)
-    SubElement(root, "ETag").text = etag
     SubElement(root, "LastModified").text = now_iso()
-    resp_headers = {"Content-Type": "application/xml", **_stored_sse_headers(_multipart_uploads[upload_id])}
+    SubElement(root, "ETag").text = etag
+    resp_headers = {"Content-Type": "application/xml",
+                    **(_stored_sse_headers(_multipart_uploads[upload_id]) or {"x-amz-server-side-encryption": "AES256"})}
     if src_version_id:
         # AWS echoes the copied source version on a versioned source.
         resp_headers["x-amz-copy-source-version-id"] = src_version_id

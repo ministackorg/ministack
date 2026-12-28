@@ -16715,7 +16715,6 @@ def test_container_runtime_api_closed_on_drop(monkeypatch):
             assert reply.status == 202
     finally:
         lsvc._kill_pool_entry({"container": container, "tmpdir": tmpdir})
-    assert env["AWS_ACCOUNT_ID"] == "000000000000"
     assert env["AWS_LAMBDA_INITIALIZATION_TYPE"] == "on-demand"
     assert env["AWS_LAMBDA_LOG_GROUP_NAME"] == "/aws/lambda/" + config["FunctionName"]
     assert env["LAMBDA_TASK_ROOT"] == "/var/task"

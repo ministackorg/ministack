@@ -10102,13 +10102,13 @@ def test_cfn_wafv2_ip_set_tags_update_in_place(cfn, wafv2):
         _delete_cfn_test_stack(cfn, stack_name)
 
 
-def test_cfn_wafv2_ip_set_description_pattern_fails_the_stack(cfn):
-    """Recorded from a real account: a Description under the pattern's
-    three-character minimum is refused before the set is created."""
+@pytest.mark.parametrize("description", ["d1", "a_b"])
+def test_cfn_wafv2_ip_set_description_pattern_fails_the_stack(cfn, description):
+    """d1 captured (2026-12-11); a_b passes the API pattern but not the resource schema's, which has no "_"."""
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-ipset-desc-{uid}"
 
-    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, description="d1"))
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ip_set_template(uid, description=description))
     try:
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] in ("ROLLBACK_COMPLETE", "CREATE_FAILED"), stack.get("StackStatusReason")
@@ -41841,19 +41841,29 @@ def test_cfn_ec2_security_group_rule_requires_ip_protocol(cfn, ec2):
             _delete_cfn_test_stack(cfn, stack_name)
 
 
-def test_cfn_ec2_security_group_rule_refuses_group_names(cfn, ec2):
-    """Group names aren't supported, so a stack that uses one fails instead of losing the source."""
-    for extra, name in (({"GroupName": "default"}, "GroupName"),
-                        ({"GroupId": {"Ref": "Sg"}, "SourceSecurityGroupName": "default"}, "SourceSecurityGroupName")):
-        stack_name = f"cfn-sg-rule-names-{_uuid_mod.uuid4().hex[:8]}"
-        template = json.dumps({"Resources": {
-            "Sg": {"Type": "AWS::EC2::SecurityGroup", "Properties": {"GroupDescription": "u"}},
-            "R": {"Type": "AWS::EC2::SecurityGroupIngress", "Properties": {
-                "IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, **extra}}}})
-        cfn.create_stack(StackName=stack_name, TemplateBody=template)
-        try:
-            assert _wait_stack(cfn, stack_name)["StackStatus"] == "ROLLBACK_COMPLETE"
-            assert _cfn_sg_failed_reasons(cfn, stack_name, "R", "CREATE_FAILED") == [
-                f"Properties.{name} is not supported; use the security group ID."]
-        finally:
-            _delete_cfn_test_stack(cfn, stack_name)
+def test_cfn_ec2_security_group_rule_resolves_default_vpc_group_names(cfn, ec2):
+    """In the default VPC either the ID or the name of a group can be given (aws-resource-ec2-securitygroupingress)."""
+    stack_name = f"cfn-sg-rule-names-{_uuid_mod.uuid4().hex[:8]}"
+    target, source = (f"{stack_name}-{n}" for n in ("target", "source"))
+    template = json.dumps({"Resources": {
+        "Target": {"Type": "AWS::EC2::SecurityGroup", "Properties": {"GroupName": target, "GroupDescription": "t"}},
+        "Source": {"Type": "AWS::EC2::SecurityGroup", "Properties": {"GroupName": source, "GroupDescription": "s"}},
+        "R": {"Type": "AWS::EC2::SecurityGroupIngress", "DependsOn": ["Target", "Source"], "Properties": {
+            "GroupName": target, "SourceSecurityGroupName": source,
+            "IpProtocol": "tcp", "FromPort": 80, "ToPort": 80}},
+        "Missing": {"Type": "AWS::EC2::SecurityGroupIngress", "DependsOn": "R", "Properties": {
+            "GroupName": f"{stack_name}-none", "CidrIp": "10.0.0.0/8",
+            "IpProtocol": "tcp", "FromPort": 80, "ToPort": 80}}},
+    })
+    cfn.create_stack(StackName=stack_name, TemplateBody=template, DisableRollback=True)
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_FAILED"
+        assert _cfn_sg_failed_reasons(cfn, stack_name, "Missing", "CREATE_FAILED")[0].startswith(
+            f"InvalidGroup.NotFound: The security group '{stack_name}-none' does not exist in default VPC")
+        ids = {r["LogicalResourceId"]: r.get("PhysicalResourceId")
+               for r in cfn.describe_stack_resources(StackName=stack_name)["StackResources"]}
+        group = ec2.describe_security_groups(GroupIds=[ids["Target"]])["SecurityGroups"][0]
+        source_id = ids["Source"]
+        assert [pair["GroupId"] for perm in group["IpPermissions"] for pair in perm["UserIdGroupPairs"]] == [source_id]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)

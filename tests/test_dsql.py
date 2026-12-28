@@ -420,9 +420,13 @@ class TestPointInTimeRecovery:
         time.sleep(0.05)
         _raw("DELETE", f"/cluster/{src['identifier']}")
         gone = _raw("GET", f"/cluster/{src['identifier']}?include-deleted=true")[1]["deletionTime"]
-        spec = {"pointInTime": {"sourceClusterIdentifier": src["arn"],
-                                "target": {"timespec": {"seconds": int(gone), "nanos": int(gone % 1 * 1e9) - 1000000}}}}
-        assert make(source=spec, recoveryPeriodInDays=0)[0] == 200
+        def spec(nanoseconds):
+            return {"pointInTime": {"sourceClusterIdentifier": src["arn"],
+                                    "target": {"timespec": {"seconds": gone, "nanoseconds": nanoseconds}}}}
+
+        assert make(source=spec(0), recoveryPeriodInDays=0)[0] == 200
+        # Half a second past the deletion is outside the window.
+        assert make(source=spec(500_000_000))[0] == 400
         assert make(source=self._source(src["arn"], gone + 60))[0] == 400
 
     def test_restore_errors(self, make):
