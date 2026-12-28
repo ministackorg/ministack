@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **CloudFormation — `AWS::BedrockAgentCore::Runtime`** — stacks can now create, update and delete AgentCore runtimes. `Ref` returns the runtime ID, and an in-place update makes a new runtime version. Contributed by @hiddengearz.
 - **CloudFormation — `AWS::Budgets::Budget`** — stacks can now create, update and delete budgets with their notifications and tags. Changing the notifications of a budget with an explicit name fails with `AlreadyExists`, as on AWS. Contributed by @hiddengearz.
 - **Aurora DSQL — PL/pgSQL, procedures and `DO`** — with `DSQL_STRICT=1` they were refused. PL/pgSQL functions, `CREATE PROCEDURE`, `CALL` and `DO` now run, while `EXCEPTION` blocks, explicit cursors, `RAISE LOG`/`DEBUG` and other languages answer `0A000`, and a `RAISE` with a reserved SQLSTATE fails when it runs, as on the live service (eu-central-1, 2026-12-23). Contributed by @vivedo.
 - **Aurora DSQL — triggers** — `CREATE TRIGGER` was refused. Row, statement and constraint triggers now work, with `SET CONSTRAINTS`; `TRUNCATE` and event triggers answer `0A000`, as on the live service. Contributed by @vivedo.

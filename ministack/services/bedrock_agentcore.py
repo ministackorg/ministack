@@ -1328,9 +1328,11 @@ def _create_agent_runtime(body):
     name = data.get("agentRuntimeName")
     if not name or not _NAME_RE.match(name):
         return _validation("agentRuntimeName must match ^[a-zA-Z][a-zA-Z0-9_]{0,47}$")
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
     if any(r.get("agentRuntimeName") == name for r in _runtimes.values()):
         return _conflict(f"Agent runtime with name {name} already exists")
 
@@ -1436,9 +1438,11 @@ def _update_agent_runtime(runtime_id, body):
     if record is None:
         return _runtime_not_found(runtime_id)
     data = _parse_body(body)
-    for field in ("agentRuntimeArtifact", "roleArn", "networkConfiguration"):
+    for field in ("agentRuntimeArtifact", "roleArn"):
         if not data.get(field):
             return _validation(f"{field} is required")
+    if not data.get("networkConfiguration"):
+        return _validation("NetworkConfiguration is required")
 
     versions = record.get("_versions")
     if not versions:
