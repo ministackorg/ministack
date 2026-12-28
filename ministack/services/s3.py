@@ -5006,12 +5006,14 @@ _S3_EVENTBRIDGE_DETAIL_TYPE = {
     "ObjectCreated": "Object Created",
     "ObjectRemoved": "Object Deleted",
 }
-# The restore family is the one family whose events map to distinct
-# detail-types (and whose details carry no `reason` field).
-_S3_EVENTBRIDGE_EVENT_DETAIL_TYPE = {
-    "ObjectRestore:Post": "Object Restore Initiated",
-    "ObjectRestore:Completed": "Object Restore Completed",
-    "ObjectRestore:Delete": "Object Restore Expired",
+# The restore and annotation events map to a detail-type and `reason` of their
+# own (the details of the restore events carry no `reason` field).
+_S3_EVENTBRIDGE_DETAIL_TYPE_AND_REASON = {
+    "ObjectRestore:Post": ("Object Restore Initiated", None),
+    "ObjectRestore:Completed": ("Object Restore Completed", None),
+    "ObjectRestore:Delete": ("Object Restore Expired", None),
+    "ObjectAnnotation:Put": ("Object Annotation Created", "PutObjectAnnotation"),
+    "ObjectAnnotation:Delete": ("Object Annotation Removed", "DeleteObjectAnnotation"),
 }
 # `reason` reflects the S3 API that produced the event.
 _S3_EVENTBRIDGE_REASON = {
@@ -5026,14 +5028,14 @@ _S3_EVENTBRIDGE_REASON = {
 def _s3_event_to_eventbridge(event_name: str) -> tuple[str, str | None]:
     """Map an S3 notification event name (e.g. ``s3:ObjectCreated:Put``) to the EventBridge
     ``detail-type`` and ``reason`` Amazon S3 emits. Created/Removed collapse per family
-    exactly as real S3 does; the restore events each carry their own detail-type and no
-    reason."""
+    exactly as real S3 does; the restore and annotation events each carry their own
+    detail-type, the restore events without a reason."""
     parts = event_name.split(":")
     family = parts[1] if len(parts) > 1 else ""
     action = parts[2] if len(parts) > 2 else ""
-    per_event = _S3_EVENTBRIDGE_EVENT_DETAIL_TYPE.get(f"{family}:{action}")
+    per_event = _S3_EVENTBRIDGE_DETAIL_TYPE_AND_REASON.get(f"{family}:{action}")
     if per_event is not None:
-        return per_event, None
+        return per_event
     detail_type = _S3_EVENTBRIDGE_DETAIL_TYPE.get(family, "Object Created")
     reason = _S3_EVENTBRIDGE_REASON.get(action, "DeleteObject" if family == "ObjectRemoved" else "PutObject")
     return detail_type, reason
@@ -5164,6 +5166,15 @@ def _fire_s3_event(
                     "requester": get_account_id(),
                     "source-ip-address": "127.0.0.1",
                 }
+                if object_extra and "hasObjectAnnotation" in object_extra:
+                    detail["object"]["has-object-annotation"] = object_extra["hasObjectAnnotation"]
+                if record_extra and "objectAnnotation" in record_extra:
+                    # The event of an annotation names its object by key and version only.
+                    detail["object"] = {"key": key}
+                    detail["object-annotation"] = [
+                        {name.lower(): value for name, value in annotation.items()}
+                        for annotation in record_extra["objectAnnotation"]
+                    ]
                 # AWS leaves the null version out here.
                 if version_id and version_id != "null":
                     detail["object"]["version-id"] = version_id

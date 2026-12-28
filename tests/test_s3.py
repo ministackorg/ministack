@@ -2868,8 +2868,8 @@ def test_s3_eventbridge_notification_object_deleted(s3, sqs, eb):
     assert "version-id" not in body["detail"]["object"]
 
 
-def test_s3_eventbridge_notification_version_id(s3, sqs, eb):
-    """``object.version-id`` is the version the request made, or the delete marker, but never ``null``."""
+def _eventbridge_bucket(s3, sqs, eb):
+    """A versioned bucket whose events reach a queue through EventBridge: (bucket, receive the next event)."""
     bucket = _bucket(s3, versioned=True)
     s3.put_bucket_notification_configuration(
         Bucket=bucket,
@@ -2883,21 +2883,53 @@ def test_s3_eventbridge_notification_version_id(s3, sqs, eb):
     )
     eb.put_targets(Rule=bucket, Targets=[{"Id": "t", "Arn": queue_arn}])
 
-    def event_object():
+    def next_event():
         [msg] = sqs.receive_message(QueueUrl=queue_url, WaitTimeSeconds=5)["Messages"]
         sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
-        return json.loads(msg["Body"])["detail"]["object"]
+        return json.loads(msg["Body"])
 
+    return bucket, next_event
+
+
+def test_s3_eventbridge_notification_version_id(s3, sqs, eb):
+    """``object.version-id`` is the version the request made, or the delete marker, but never ``null``."""
+    bucket, next_event = _eventbridge_bucket(s3, sqs, eb)
     put = s3.put_object(Bucket=bucket, Key="src.txt", Body=b"x")
-    assert event_object()["version-id"] == put["VersionId"]
+    assert next_event()["detail"]["object"]["version-id"] == put["VersionId"]
     copied = s3.copy_object(Bucket=bucket, Key="dst.txt", CopySource=f"{bucket}/src.txt")
-    assert event_object()["version-id"] == copied["VersionId"]
+    assert next_event()["detail"]["object"]["version-id"] == copied["VersionId"]
     deleted = s3.delete_object(Bucket=bucket, Key="src.txt")
-    assert event_object()["version-id"] == deleted["VersionId"]
+    assert next_event()["detail"]["object"]["version-id"] == deleted["VersionId"]
 
     s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Suspended"})
     assert s3.delete_object(Bucket=bucket, Key="dst.txt")["VersionId"] == "null"
-    assert "version-id" not in event_object()
+    assert "version-id" not in next_event()["detail"]["object"]
+
+
+def test_s3_eventbridge_notification_annotations(s3, sqs, eb):
+    """Annotation events have a detail-type of their own and describe the annotation, not the object."""
+    bucket, next_event = _eventbridge_bucket(s3, sqs, eb)
+    version = s3.put_object(Bucket=bucket, Key="src.txt", Body=b"x")["VersionId"]
+    assert next_event()["detail-type"] == "Object Created"
+
+    s3.put_object_annotation(Bucket=bucket, Key="src.txt", AnnotationName="a", AnnotationPayload=b"abc")
+    created = next_event()
+    assert created["detail-type"] == "Object Annotation Created"
+    assert created["detail"]["reason"] == "PutObjectAnnotation"
+    assert created["detail"]["object"] == {"key": "src.txt", "version-id": version}
+    assert created["detail"]["object-annotation"] == [{"name": "a", "size": 3, "etag": hashlib.md5(b"abc").hexdigest()}]
+
+    s3.copy_object(Bucket=bucket, Key="with.txt", CopySource=f"{bucket}/src.txt")
+    assert next_event()["detail"]["object"]["has-object-annotation"] is True
+    s3.copy_object(Bucket=bucket, Key="without.txt", CopySource=f"{bucket}/src.txt", AnnotationDirective="EXCLUDE")
+    assert next_event()["detail"]["object"]["has-object-annotation"] is False
+
+    s3.delete_object_annotation(Bucket=bucket, Key="src.txt", AnnotationName="a")
+    removed = next_event()
+    assert removed["detail-type"] == "Object Annotation Removed"
+    assert removed["detail"]["reason"] == "DeleteObjectAnnotation"
+    assert removed["detail"]["object"] == {"key": "src.txt", "version-id": version}
+    assert removed["detail"]["object-annotation"] == [{"name": "a"}]
 
 
 def test_s3_list_object_versions(s3):
