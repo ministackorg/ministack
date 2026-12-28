@@ -7,6 +7,7 @@ CloudFormation provisioners — resource create/delete handlers for each AWS res
 import base64
 import contextvars
 import copy
+import datetime
 import hashlib
 import html
 import io
@@ -32,6 +33,7 @@ import ministack.services.appsync as _appsync
 import ministack.services.athena as _athena
 import ministack.services.autoscaling as _asg
 import ministack.services.backup as _backup
+import ministack.services.budgets as _budgets_svc
 import ministack.services.cloudfront as _cf
 import ministack.services.cloudwatch as _cw
 import ministack.services.cloudwatch_logs as _cw_logs
@@ -698,6 +700,17 @@ _CUSTOM_NAME_REPLACEMENT = {
     # name, as the replacement's CreateUserPoolDomain does.
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
+    # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
+    # can change under a kept name: Budget updates in place. Recorded from a real
+    # account (us-east-1, 2026-12-11): the replacement's create fails in the Budgets
+    # handler on the taken name, not with the custom-named-resource sentence.
+    "AWS::Budgets::Budget": {
+        "name": ["Budget", "BudgetName"],
+        "exists": ('Resource handler returned message: "A budget or resource with the same name but a '
+                   'different internalId already exists. (Service: Budgets, Status Code: 400, '
+                   'Request ID: {request_id}) (SDK Attempt Count: 1)" '
+                   "(RequestToken: {request_token}, HandlerErrorCode: AlreadyExists)"),
+    },
     "AWS::Pipes::Pipe": {
         "name": "Name",
         "requires_replacement": _requires_replacement_pipes,
@@ -897,11 +910,21 @@ def _custom_named_replacement_error(resource_type, old_props, new_props,
     return None
 
 
+def _nested_get(props, path):
+    for key in path:
+        props = props.get(key) if isinstance(props, dict) else None
+    return props
+
+
 def _kept_custom_name(resource_type, old_props, new_props):
     """The explicit name (or tuple of names) an update keeps unchanged, else None."""
     spec = _CUSTOM_NAME_REPLACEMENT.get(resource_type)
     if not spec:
         return None
+    if isinstance(spec["name"], list):
+        # The name sits inside a nested property: a path of keys.
+        old_name, new_name = (_nested_get(props, spec["name"]) for props in (old_props, new_props))
+        return old_name if old_name and old_name == new_name else None
     if isinstance(spec["name"], tuple):
         names = [old_props.get(p) for p in spec["name"]]
         kept = all(names) and names == [new_props.get(p) for p in spec["name"]]
@@ -992,7 +1015,8 @@ def _replace_resource(resource_type, physical_id, old_props, new_props,
     """Create the resource anew under a new generated name."""
     name = _kept_custom_name(resource_type, old_props, new_props)
     if name:
-        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(name=name))
+        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(
+            name=name, request_id=new_uuid(), request_token=new_uuid()))
     # Not reset: the caller keeps the seed on the resource record.
     _NAME_SEED.set(new_uuid()[:8])
     created = _provision_resource(resource_type, logical_id or physical_id,
@@ -14707,6 +14731,120 @@ def _athena_workgroup_delete(physical_id, props):
     _athena._delete_workgroup({"WorkGroup": physical_id, "RecursiveDeleteOption": bool(props.get("RecursiveDeleteOption"))})
 
 
+# --- AWS::Budgets::Budget ---
+# Calls the Budgets handlers CreateBudget (with NotificationsWithSubscribers and
+# ResourceTags), UpdateBudget and DeleteBudget reach. Ref is the budget name, and
+# the type has no Fn::GetAtt attributes. Per the template reference, Budget and
+# ResourceTags update in place, while BudgetName and NotificationsWithSubscribers
+# require replacement; a budget that keeps its BudgetName cannot be replaced, since
+# the new budget is created before the old one is deleted and the name is taken.
+# https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-budgets-budget.html
+
+
+def _budget_timestamp(value):
+    """A TimePeriod Start/End as the API's epoch seconds: the template carries epoch
+    seconds or an ISO 8601 date."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _budget_spend(spend):
+    """A Spend whose Amount the API carries as a string; a template may give a number."""
+    return {**spend, "Amount": str(spend["Amount"])} if "Amount" in spend else dict(spend)
+
+
+def _budget_api_shape(budget, name):
+    """The BudgetData property as the API's Budget: names, numbers and booleans the
+    template may carry as strings or scalars are coerced to the API types."""
+    data = copy.deepcopy(budget)
+    data["BudgetName"] = name
+    if isinstance(data.get("BudgetLimit"), dict):
+        data["BudgetLimit"] = _budget_spend(data["BudgetLimit"])
+    if isinstance(data.get("PlannedBudgetLimits"), dict):
+        data["PlannedBudgetLimits"] = {str(k): _budget_spend(v) for k, v in data["PlannedBudgetLimits"].items()}
+    if isinstance(data.get("CostFilters"), dict):
+        data["CostFilters"] = {k: v if isinstance(v, list) else [v] for k, v in data["CostFilters"].items()}
+    if isinstance(data.get("CostTypes"), dict):
+        data["CostTypes"] = {k: _cfn_bool(v) for k, v in data["CostTypes"].items()}
+    if isinstance(data.get("TimePeriod"), dict):
+        data["TimePeriod"] = {k: _budget_timestamp(v) for k, v in data["TimePeriod"].items()}
+    return data
+
+
+def _budget_notification_entries(props):
+    entries = copy.deepcopy(props.get("NotificationsWithSubscribers") or [])
+    for entry in entries:
+        notification = entry.get("Notification")
+        if isinstance(notification, dict) and isinstance(notification.get("Threshold"), str):
+            notification["Threshold"] = float(notification["Threshold"])
+    return entries
+
+
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _budget_name(logical_id, props, stack_name):
+    """The explicit BudgetName, else the name a real account generated (us-east-1,
+    2026-12-11): ``{LogicalId}-{region}-{12 alphanumerics}``, with no stack name. The
+    suffix is derived from the stack and logical id (and the replacement seed) so an
+    update recomputes the same name, as ``_physical_name`` does."""
+    explicit = (props.get("Budget") or {}).get("BudgetName")
+    if explicit:
+        return explicit
+    seed = _NAME_SEED.get()
+    digest = int.from_bytes(hashlib.sha256(f"{stack_name}:{logical_id}:{seed}".encode()).digest(), "big")
+    suffix = ""
+    for _ in range(12):
+        digest, index = divmod(digest, len(_BASE62))
+        suffix += _BASE62[index]
+    tail = f"-{get_region()}-{suffix}"
+    return logical_id[:100 - len(tail)] + tail
+
+
+def _budget_call(fn, data, action):
+    status, _headers, body = fn(data)
+    if status >= 400:
+        message = json.loads(body).get("message") if body else None
+        raise ValueError(f"AWS::Budgets::Budget {action} failed: {message or body.decode()}")
+
+
+def _budget_create(logical_id, props, stack_name):
+    name = _budget_name(logical_id, props, stack_name)
+    data = {"Budget": _budget_api_shape(props.get("Budget") or {}, name),
+            "NotificationsWithSubscribers": _budget_notification_entries(props)}
+    if props.get("ResourceTags"):
+        data["ResourceTags"] = copy.deepcopy(props["ResourceTags"])
+    _budget_call(_budgets_svc._create_budget, data, "create")
+    return name, {}
+
+
+def _budget_update(physical_id, old_props, new_props, stack_name, logical_id=None):
+    name = _budget_name(logical_id or physical_id, new_props, stack_name)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id, name,
+        physical_id if physical_id in _budgets_svc._budgets else None,
+        _budget_create, _budget_delete)
+    if replaced:
+        return replaced
+    _budget_call(_budgets_svc._update_budget,
+                 {"NewBudget": _budget_api_shape(new_props.get("Budget") or {}, name)}, "update")
+    _reconcile_tag_map(_budgets_svc._tags.setdefault(_budgets_svc._budget_arn(name), {}),
+                       old_props, new_props, "ResourceTags")
+    return name, {}
+
+
+def _budget_delete(physical_id, props):
+    _budgets_svc._delete_budget({"BudgetName": physical_id})
+
+
 def _glue_database_name(logical_id, props, stack_name):
     # DatabaseName is the schema's primary identifier, so it wins over
     # DatabaseInput.Name when both are given.
@@ -16265,6 +16403,8 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     # Table, Partition and Connection replace on nested members
     # (TableInput.Name, PartitionInput.Values, ConnectionInput.Name).
     "AWS::Athena::WorkGroup": ("Name",),
+    # BudgetName sits inside Budget: the update handler replaces on a new name.
+    "AWS::Budgets::Budget": ("NotificationsWithSubscribers",),
     "AWS::Glue::Database": ("DatabaseName",),
     "AWS::Glue::Crawler": ("Name",),
     "AWS::Glue::Job": ("Name",),
@@ -16475,6 +16615,12 @@ _RESOURCE_HANDLERS = {
         "update": _athena_workgroup_update,
         "update_with_logical_id": True,
         "delete": _athena_workgroup_delete,
+    },
+    "AWS::Budgets::Budget": {
+        "create": _budget_create,
+        "update": _budget_update,
+        "update_with_logical_id": True,
+        "delete": _budget_delete,
     },
     "AWS::Glue::Database": {
         "create": _glue_database_create,

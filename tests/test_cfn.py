@@ -1,4 +1,5 @@
 import base64
+import datetime
 import io
 import json
 import os
@@ -41865,3 +41866,197 @@ def test_cfn_nested_stack_update_keeps_an_unchanged_resources_attributes(cfn, s3
         for key in ("v1.json", "v2.json"):
             s3.delete_object(Bucket=name, Key=key)
         s3.delete_bucket(Bucket=name)
+
+
+def _budget_template(name=None, amount="100", notifications=None, tags=None, cost_filters=None):
+    """An AWS::Budgets::Budget template; the property shapes follow the template reference."""
+    budget = {"BudgetType": "COST", "TimeUnit": "MONTHLY", "BudgetLimit": {"Amount": amount, "Unit": "USD"},
+              "CostFilters": cost_filters or {"Service": ["Amazon Elastic Compute Cloud - Compute"]}}
+    if name:
+        budget["BudgetName"] = name
+    props = {"Budget": budget, "NotificationsWithSubscribers": notifications or [{
+        "Notification": {"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": 80,
+                         "ThresholdType": "PERCENTAGE"},
+        "Subscribers": [{"SubscriptionType": "EMAIL", "Address": "ops@example.com"}]}]}
+    if tags:
+        props["ResourceTags"] = tags
+    return json.dumps({"Resources": {"B": {"Type": "AWS::Budgets::Budget", "Properties": props}},
+                       "Outputs": {"Ref": {"Value": {"Ref": "B"}}}})
+
+
+def test_cfn_budgets_budget_create_reads_back_through_the_budgets_api(cfn):
+    """AWS::Budgets::Budget: Ref is the budget name; the budget, its notifications and their subscribers
+    and ResourceTags read back through the Budgets API."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
+    stack_name = f"cfn-budget-{name[-8:]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template(
+        name, tags=[{"Key": "team", "Value": "finops"}]))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "Ref") == name
+        budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
+        assert (budget["BudgetType"], budget["TimeUnit"]) == ("COST", "MONTHLY")
+        assert budget["BudgetLimit"] == {"Amount": "100.0", "Unit": "USD"}
+        assert budget["CostFilters"] == {"Service": ["Amazon Elastic Compute Cloud - Compute"]}
+        notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=name)["Notifications"]
+        assert [(n["NotificationType"], n["ComparisonOperator"], n["Threshold"]) for n in notes] == [
+            ("ACTUAL", "GREATER_THAN", 80.0)]
+        subs = budgets.describe_subscribers_for_notification(
+            AccountId=account, BudgetName=name, Notification=notes[0])["Subscribers"]
+        assert subs == [{"SubscriptionType": "EMAIL", "Address": "ops@example.com"}]
+        tags = budgets.list_tags_for_resource(ResourceARN=f"arn:aws:budgets::{account}:budget/{name}")
+        assert tags["ResourceTags"] == [{"Key": "team", "Value": "finops"}]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        budgets.describe_budget(AccountId=account, BudgetName=name)
+    assert exc.value.response["Error"]["Code"] == "NotFoundException"
+
+
+def test_cfn_budgets_budget_without_a_name_gets_a_generated_one(cfn):
+    """BudgetName omitted: Billing and Cost Management assigns a name, which Ref returns."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    stack_name = f"cfn-budget-gen-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template())
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        name = _output(stack, "Ref")
+        # Recorded from a real account (us-east-1, 2026-12-11): {LogicalId}-{region}-{12 alphanumerics},
+        # with no stack name in it.
+        assert re.fullmatch(r"B-us-east-1-[A-Za-z0-9]{12}", name), name
+        budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
+        assert budget["BudgetName"] == name
+        # No TimePeriod in the template: Start is the first of the month (UTC), End 2087-06-15
+        # (recorded from a real account, 2026-12-11).
+        start = budget["TimePeriod"]["Start"].astimezone(datetime.timezone.utc)
+        assert (start.day, start.hour) == (1, 0)
+        assert budget["TimePeriod"]["End"].timestamp() == 3706473600
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_budgets_budget_budget_and_tags_update_in_place(cfn):
+    """Budget (BudgetLimit, CostFilters) and ResourceTags are 'Update requires: No interruption'."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
+    arn = f"arn:aws:budgets::{account}:budget/{name}"
+    stack_name = f"cfn-budget-upd-{name[-8:]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template(
+        name, tags=[{"Key": "team", "Value": "finops"}, {"Key": "env", "Value": "dev"}]))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        cfn.update_stack(StackName=stack_name, TemplateBody=_budget_template(
+            name, amount="250", tags=[{"Key": "team", "Value": "platform"}],
+            cost_filters={"Region": ["us-east-1"]}))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "Ref") == name
+        budget = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]
+        assert budget["BudgetLimit"]["Amount"] == "250.0"
+        assert budget["CostFilters"] == {"Region": ["us-east-1"]}
+        assert budgets.list_tags_for_resource(ResourceARN=arn)["ResourceTags"] == [
+            {"Key": "team", "Value": "platform"}]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_budgets_budget_notification_change_replaces_a_generated_name(cfn):
+    """NotificationsWithSubscribers is 'Update requires: Replacement': a budget with a generated
+    name is replaced under a new name and the old one is deleted."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    stack_name = f"cfn-budget-rep-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template())
+    try:
+        first = _output(_wait_stack(cfn, stack_name), "Ref")
+        cfn.update_stack(StackName=stack_name, TemplateBody=_budget_template(notifications=[{
+            "Notification": {"NotificationType": "FORECASTED", "ComparisonOperator": "GREATER_THAN",
+                             "Threshold": 100},
+            "Subscribers": [{"SubscriptionType": "EMAIL", "Address": "ops@example.com"}]}]))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        second = _output(stack, "Ref")
+        assert second != first
+        notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=second)["Notifications"]
+        assert [n["NotificationType"] for n in notes] == ["FORECASTED"]
+        with pytest.raises(ClientError) as exc:
+            budgets.describe_budget(AccountId=account, BudgetName=first)
+        assert exc.value.response["Error"]["Code"] == "NotFoundException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_budgets_budget_notification_change_with_a_kept_name_fails(cfn):
+    """Recorded from a real account (us-east-1, 2026-12-11): replacing a budget that keeps its BudgetName
+    fails in the Budgets handler with AlreadyExists, not CloudFormation's custom-named resource sentence,
+    and the stack rolls back with the original budget intact."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
+    stack_name = f"cfn-budget-kept-{name[-8:]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template(name))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        cfn.update_stack(StackName=stack_name, TemplateBody=_budget_template(name, notifications=[{
+            "Notification": {"NotificationType": "ACTUAL", "ComparisonOperator": "GREATER_THAN", "Threshold": 95},
+            "Subscribers": [{"SubscriptionType": "EMAIL", "Address": "ops@example.com"}]}]))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE", stack["StackStatus"]
+        reasons = _stack_event_reasons(cfn, stack_name)
+        assert ('Resource handler returned message: "A budget or resource with the same name but a different '
+                'internalId already exists. (Service: Budgets, Status Code: 400, Request ID: ') in reasons
+        assert "HandlerErrorCode: AlreadyExists" in reasons
+        assert "The following resource(s) failed to update: [B]." in reasons
+        assert "custom-named resource" not in reasons
+        notes = budgets.describe_notifications_for_budget(AccountId=account, BudgetName=name)["Notifications"]
+        assert [n["Threshold"] for n in notes] == [80.0]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_budgets_budget_rename_replaces_the_budget(cfn):
+    """BudgetName is 'Update requires: Replacement': a new name creates a new budget and deletes the old."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    uid = _uuid_mod.uuid4().hex[:8]
+    first, second = f"cfn-budget-a-{uid}", f"cfn-budget-b-{uid}"
+    stack_name = f"cfn-budget-ren-{uid}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_budget_template(first))
+    try:
+        assert _wait_stack(cfn, stack_name)["StackStatus"] == "CREATE_COMPLETE"
+        cfn.update_stack(StackName=stack_name, TemplateBody=_budget_template(second))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "Ref") == second
+        assert budgets.describe_budget(AccountId=account, BudgetName=second)["Budget"]["BudgetName"] == second
+        with pytest.raises(ClientError) as exc:
+            budgets.describe_budget(AccountId=account, BudgetName=first)
+        assert exc.value.response["Error"]["Code"] == "NotFoundException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_budgets_budget_time_period_accepts_epoch_seconds_and_dates(cfn):
+    """TimePeriod Start/End arrive as epoch-second or ISO 8601 strings and read back as timestamps."""
+    budgets = make_client("budgets")
+    account = make_client("sts").get_caller_identity()["Account"]
+    name = f"cfn-budget-{_uuid_mod.uuid4().hex[:8]}"
+    stack_name = f"cfn-budget-tp-{name[-8:]}"
+    template = json.loads(_budget_template(name))
+    template["Resources"]["B"]["Properties"]["Budget"]["TimePeriod"] = {
+        "Start": "1225864800", "End": "2087-06-15T00:00:00Z"}
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps(template))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        period = budgets.describe_budget(AccountId=account, BudgetName=name)["Budget"]["TimePeriod"]
+        assert period["Start"].timestamp() == 1225864800
+        assert period["End"].year == 2087
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
