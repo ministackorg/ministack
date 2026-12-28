@@ -8917,6 +8917,8 @@ def _delete_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
 # Bucket inventory configurations (stored only: no inventory report is delivered)
 # ---------------------------------------------------------------------------
 
+_INVENTORY_PAGE_SIZE = 100
+_INVENTORY_MAX_PER_BUCKET = 1000
 _INVENTORY_OPTIONAL_FIELDS = {
     "Size", "LastModifiedDate", "StorageClass", "ETag", "IsMultipartUploaded", "ReplicationStatus", "EncryptionStatus",
     "ObjectLockRetainUntilDate", "ObjectLockMode", "ObjectLockLegalHoldStatus", "ObjectLockEventHoldStatus",
@@ -8935,15 +8937,16 @@ def _parse_inventory_configuration(root) -> dict | None:
                         if _child(destination, name) is not None},
         "Frequency": _child_text(_child(root, "Schedule"), "Frequency"),
         "IncludedObjectVersions": _child_text(root, "IncludedObjectVersions"),
-        "OptionalFields": [] if optional_fields is None else [el.text for el in optional_fields],
     }
+    if optional_fields is not None:
+        config["OptionalFields"] = [el.text for el in optional_fields]
     if (not _CONFIG_ID_RE.fullmatch(config["Id"]) or len(config["Id"]) > 64
             or config["IsEnabled"] not in ("true", "false")
             or config["Destination"].get("Format") not in ("CSV", "ORC", "Parquet")
-            or not config["Destination"].get("Bucket")
+            or "Bucket" not in config["Destination"] or not all(config["Destination"].values())
             or config["Frequency"] not in ("Daily", "Weekly")
             or config["IncludedObjectVersions"] not in ("All", "Current")
-            or not _INVENTORY_OPTIONAL_FIELDS.issuperset(config["OptionalFields"])):
+            or not _INVENTORY_OPTIONAL_FIELDS.issuperset(config.get("OptionalFields", ()))):
         return None
     filter_el = _child(root, "Filter")
     if filter_el is not None:
@@ -8952,10 +8955,24 @@ def _parse_inventory_configuration(root) -> dict | None:
             return None
     encryption = _child(destination, "Encryption")
     if encryption is not None:
-        config["KmsKeyId"] = _child_text(_child(encryption, "SSE-KMS"), "KeyId")
-        if not config["KmsKeyId"] and _child(encryption, "SSE-S3") is None:
+        kms = _child(encryption, "SSE-KMS")
+        config["KmsKeyId"] = _child_text(kms, "KeyId")
+        if (kms is None) == (_child(encryption, "SSE-S3") is None) or (kms is not None and not config["KmsKeyId"]):
             return None
     return config
+
+
+def _inventory_destination_error(config: dict) -> tuple | None:
+    arn = config["Destination"]["Bucket"].split(":", 5)
+    if len(arn) != 6 or arn[0] != "arn" or not arn[5]:
+        return _error("InvalidS3DestinationBucket", "Invalid bucket ARN.", 400)
+    if arn[2] != "s3":
+        return _error("InvalidS3DestinationBucket", "Bucket ARN must have the s3 service.", 400)
+    if not _BUCKET_NAME_RE.match(arn[5]):
+        return _error("InvalidS3DestinationBucket", f"Invalid Bucket Name: {arn[5]}", 400)
+    if config.get("KmsKeyId") and not config["KmsKeyId"].startswith("arn:"):
+        return _error("InvalidKmskeyId", "Invalid kms key id ARN.", 400)
+    return None
 
 
 def _put_bucket_inventory(bucket_name: str, body: bytes, query_params: dict):
@@ -8970,9 +8987,14 @@ def _put_bucket_inventory(bucket_name: str, body: bytes, query_params: dict):
         return _error("MalformedXML", _MALFORMED_XML, 400)
     if config["Id"] != _qp(query_params, "id"):
         return _error("IdMismatch", "Document ID does not match the specified configuration ID.", 400)
-    if not config["Destination"]["Bucket"].startswith("arn:"):
-        return _error("InvalidS3DestinationBucket", "Invalid bucket ARN.", 400)
-    _bucket_inventory[bucket_name] = {**_bucket_inventory.get(bucket_name, {}), config["Id"]: config}
+    destination_error = _inventory_destination_error(config)
+    if destination_error is not None:
+        return destination_error
+    configs = {**_bucket_inventory.get(bucket_name, {}), config["Id"]: config}
+    if len(configs) > _INVENTORY_MAX_PER_BUCKET:
+        return _error("TooManyConfigurations", "You have attempted to create more configurations than the "
+                      f"{_INVENTORY_MAX_PER_BUCKET} allowed.", 400)
+    _bucket_inventory[bucket_name] = configs
     return 204, {}, b""
 
 
@@ -8992,7 +9014,7 @@ def _inventory_xml(parent, config: dict) -> None:
             SubElement(encryption, "SSE-S3")
     SubElement(SubElement(parent, "Schedule"), "Frequency").text = config["Frequency"]
     SubElement(parent, "IncludedObjectVersions").text = config["IncludedObjectVersions"]
-    if config["OptionalFields"]:
+    if "OptionalFields" in config:
         fields = SubElement(parent, "OptionalFields")
         for name in config["OptionalFields"]:
             SubElement(fields, "Field").text = name
@@ -9012,22 +9034,36 @@ def _get_bucket_inventory(bucket_name: str, query_params: dict):
 def _list_bucket_inventory(bucket_name: str, query_params: dict):
     if _ensure_bucket(bucket_name) is None:
         return _no_such_bucket(bucket_name)
-    # No listing is ever truncated, so no token we accept exists.
-    if "continuation-token" in query_params:
+    # The token is the last Id returned.
+    token = _qp(query_params, "continuation-token")
+    try:
+        after = base64.urlsafe_b64decode(token.encode()).decode("utf-8")
+    except ValueError:
+        after = ""
+    if token and not _CONFIG_ID_RE.fullmatch(after):
         return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
-    root = Element("ListInventoryConfigurationsResult", xmlns=S3_NS)
     configs = _bucket_inventory.get(bucket_name, {})
-    for config_id in sorted(configs):
+    ids = sorted(config_id for config_id in configs if config_id > after)
+    page = ids[:_INVENTORY_PAGE_SIZE]
+    root = Element("ListInventoryConfigurationsResult", xmlns=S3_NS)
+    for config_id in page:
         _inventory_xml(SubElement(root, "InventoryConfiguration"), configs[config_id])
-    SubElement(root, "IsTruncated").text = "false"
+    SubElement(root, "IsTruncated").text = "true" if len(ids) > len(page) else "false"
+    if token:
+        SubElement(root, "ContinuationToken").text = token
+    if len(ids) > len(page):
+        SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(page[-1].encode()).decode()
     return 200, {}, _xml_body(root)
 
 
 def _delete_bucket_inventory(bucket_name: str, query_params: dict):
     if _ensure_bucket(bucket_name) is None:
         return _no_such_bucket(bucket_name)
+    config_id = _qp(query_params, "id")
+    if not config_id:
+        return _error("InvalidConfigurationId", "The specified configuration id is invalid.", 400)
     configs = dict(_bucket_inventory.get(bucket_name, {}))
-    if configs.pop(_qp(query_params, "id"), None) is None:
+    if configs.pop(config_id, None) is None:
         return _no_such_configuration()
     _bucket_inventory[bucket_name] = configs
     return 204, {}, b""

@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 import uuid
 import uuid as _uuid_mod
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit
@@ -14898,7 +14899,7 @@ def test_s3_inventory_configuration_crud_and_list(s3):
         assert resp["ResponseMetadata"]["HTTPStatusCode"] == 204
     assert s3.list_bucket_inventory_configurations(Bucket=bucket)["InventoryConfigurationList"] == configs
     assert s3.get_bucket_inventory_configuration(Bucket=bucket, Id="full")["InventoryConfiguration"] == full
-    assert requests.get(f"{ENDPOINT}/{bucket}?inventory&id=").status_code == 200
+    assert "<ListInventoryConfigurationsResult " in requests.get(f"{ENDPOINT}/{bucket}?inventory&id=").text
 
     raw = requests.get(f"{ENDPOINT}/{bucket}?inventory&id=full")
     assert raw.text.endswith(
@@ -14908,6 +14909,10 @@ def test_s3_inventory_configuration_crud_and_list(s3):
         '<Prefix>p</Prefix><Encryption><SSE-S3 /></Encryption></S3BucketDestination></Destination>'
         '<Schedule><Frequency>Weekly</Frequency></Schedule><IncludedObjectVersions>Current</IncludedObjectVersions>'
         '<OptionalFields><Field>StorageClass</Field><Field>Size</Field></OptionalFields></InventoryConfiguration>')
+    s3.put_bucket_inventory_configuration(
+        Bucket=bucket, Id="b", InventoryConfiguration=_inventory_config("b", OptionalFields=[]))
+    assert requests.get(f"{ENDPOINT}/{bucket}?inventory&id=b").text.endswith(
+        "</IncludedObjectVersions><OptionalFields /></InventoryConfiguration>")
 
     replaced = _inventory_config("full", {"Format": "ORC"})
     s3.put_bucket_inventory_configuration(Bucket=bucket, Id="full", InventoryConfiguration=replaced)
@@ -14920,6 +14925,8 @@ def test_s3_inventory_configuration_crud_and_list(s3):
     assert _it_error(lambda: s3.delete_bucket_inventory_configuration(Bucket=bucket, Id="full")) == missing
     assert _it_error(lambda: s3.list_bucket_inventory_configurations(Bucket=bucket, ContinuationToken="bogus")) == (
         400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+    no_id = requests.delete(f"{ENDPOINT}/{bucket}?inventory&id=")
+    assert (no_id.status_code, "<Code>InvalidConfigurationId</Code>" in no_id.text) == (400, True)
 
     s3.delete_bucket(Bucket=bucket)
     for call in (lambda: s3.get_bucket_inventory_configuration(Bucket=bucket, Id="b"),
@@ -14946,6 +14953,9 @@ def test_s3_inventory_configuration_validation(s3):
                 _inventory_config("x" * 65), _inventory_config("a/b"), _inventory_config("a b"),
                 _inventory_config(IncludedObjectVersions="Some"), _inventory_config(Schedule={"Frequency": "Hourly"}),
                 _inventory_config(destination={"Format": "JSON"}), _inventory_config(OptionalFields=["Nope"]),
+                _inventory_config(destination={"Prefix": ""}), _inventory_config(destination={"AccountId": ""}),
+                _inventory_config(destination={"Encryption": {}}),
+                _inventory_config(destination={"Encryption": {"SSES3": {}, "SSEKMS": {"KeyId": "arn:aws:kms:x"}}}),
                 _inventory_config(Filter={"Prefix": ""})):
             assert put(config)[:2] == (400, "MalformedXML"), config
         for element in ("IsEnabled", "IncludedObjectVersions", "Schedule", "Destination"):
@@ -14959,10 +14969,45 @@ def test_s3_inventory_configuration_validation(s3):
             assert (resp.status_code, "<Code>MalformedXML</Code>" in resp.text) == (400, True), element
         assert put(_inventory_config("other"), "c") == (
             400, "IdMismatch", "Document ID does not match the specified configuration ID.")
-        assert put(_inventory_config(destination={"Bucket": "reports"})) == (
-            400, "InvalidS3DestinationBucket", "Invalid bucket ARN.")
+        for arn, message in (("reports", "Invalid bucket ARN."), ("arn:aws:s3:::", "Invalid bucket ARN."),
+                             ("arn:aws:sqs:us-east-1:123456789012:q", "Bucket ARN must have the s3 service."),
+                             ("arn:aws:s3:::reports/key", "Invalid Bucket Name: reports/key")):
+            assert put(_inventory_config(destination={"Bucket": arn})) == (400, "InvalidS3DestinationBucket", message)
+        assert put(_inventory_config(destination={"Encryption": {"SSEKMS": {"KeyId": "x"}}})) == (
+            400, "InvalidKmskeyId", "Invalid kms key id ARN.")
         assert "InventoryConfigurationList" not in s3.list_bucket_inventory_configurations(Bucket=bucket)
         s3.put_bucket_inventory_configuration(
             Bucket=bucket, Id="x" * 64, InventoryConfiguration=_inventory_config("x" * 64))
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_inventory_configuration_pages_and_limit(s3):
+    """Recorded on AWS (us-west-2, 2026-12-28): 100 configurations a page, 1,000 a bucket."""
+    bucket = f"inventory-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+
+    def put(config_id):
+        s3.put_bucket_inventory_configuration(
+            Bucket=bucket, Id=config_id, InventoryConfiguration=_inventory_config(config_id))
+
+    ids = [f"n{i:04}" for i in range(1000)]
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(put, ids))
+        assert _it_error(lambda: put("one-more")) == (
+            400, "TooManyConfigurations", "You have attempted to create more configurations than the 1000 allowed.")
+        put(ids[0])
+        listed, token = [], {}
+        while True:
+            page = s3.list_bucket_inventory_configurations(Bucket=bucket, **token)
+            assert len(page["InventoryConfigurationList"]) == 100
+            assert page.get("ContinuationToken") == token.get("ContinuationToken")
+            listed += [c["Id"] for c in page["InventoryConfigurationList"]]
+            assert page["IsTruncated"] is ("NextContinuationToken" in page)
+            if not page["IsTruncated"]:
+                break
+            token = {"ContinuationToken": page["NextContinuationToken"]}
+        assert listed == ids
     finally:
         s3.delete_bucket(Bucket=bucket)
