@@ -1380,3 +1380,255 @@ def test_agentcore_memory_arn_from_another_account_is_denied():
         assert owner.list_actors(memoryId=memory["arn"])["actorSummaries"] == []
     finally:
         control.delete_memory(memoryId=memory["id"])
+
+
+# ---------------------------------------------------------------------------
+# CloudFormation: AWS::BedrockAgentCore::Runtime
+# ---------------------------------------------------------------------------
+
+def _cfn_stack(cfn, name, resources, outputs=None, action="create"):
+    body = json.dumps({
+        "AWSTemplateFormatVersion": "2010-09-09",
+        "Resources": resources,
+        "Outputs": {k: {"Value": v} for k, v in (outputs or {}).items()},
+    })
+    getattr(cfn, f"{action}_stack")(StackName=name, TemplateBody=body)
+    waiter = "stack_create_complete" if action == "create" else "stack_update_complete"
+    try:
+        cfn.get_waiter(waiter).wait(StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+    stack = cfn.describe_stacks(StackName=name)["Stacks"][0]
+    return stack, {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
+
+
+def _cfn_delete(cfn, name):
+    cfn.delete_stack(StackName=name)
+    try:
+        cfn.get_waiter("stack_delete_complete").wait(
+            StackName=name, WaiterConfig={"Delay": 1, "MaxAttempts": 30})
+    except Exception:
+        pass
+
+
+def _runtime_resource(**props):
+    base = {
+        "AgentRuntimeName": props.pop("name"),
+        "AgentRuntimeArtifact": {"ContainerConfiguration": {
+            "ContainerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}},
+        "RoleArn": _ROLE,
+        "NetworkConfiguration": {"NetworkMode": "PUBLIC"},
+    }
+    base.update(props)
+    return {"Type": "AWS::BedrockAgentCore::Runtime", "Properties": base}
+
+
+_RUNTIME_OUTPUTS = {
+    "Ref": {"Ref": "Rt"},
+    "Arn": {"Fn::GetAtt": ["Rt", "AgentRuntimeArn"]},
+    "Id": {"Fn::GetAtt": ["Rt", "AgentRuntimeId"]},
+    "Version": {"Fn::GetAtt": ["Rt", "AgentRuntimeVersion"]},
+    "Status": {"Fn::GetAtt": ["Rt", "Status"]},
+    "CreatedAt": {"Fn::GetAtt": ["Rt", "CreatedAt"]},
+    "LastUpdatedAt": {"Fn::GetAtt": ["Rt", "LastUpdatedAt"]},
+}
+
+
+def test_cfn_agentcore_runtime_create_update_delete():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rt-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    full = dict(
+        name=rt_name,
+        Description="first",
+        ProtocolConfiguration="MCP",
+        EnvironmentVariables={"LOG_level": "debug"},
+        LifecycleConfiguration={"IdleRuntimeSessionTimeout": 900, "MaxLifetime": 3600},
+        RequestHeaderConfiguration={"RequestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]},
+        AuthorizerConfiguration={"CustomJWTAuthorizer": {
+            "DiscoveryUrl": "https://idp.example.com/.well-known/openid-configuration",
+            "AllowedAudience": ["aud"], "AllowedClients": ["client"]}},
+        Tags={"env": "test"},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**full)}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        rid = out["Id"]
+        assert re.fullmatch(rf"{rt_name}-[a-zA-Z0-9]{{10}}", rid)
+        # Ref is the runtime id (measured on AWS); AgentRuntimeArn is the ARN.
+        assert out["Ref"] == rid
+        assert out["Arn"] == f"arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/{rid}"
+        assert out["Version"] == "1"
+        assert out["Status"] == "READY"
+        assert out["CreatedAt"] and out["LastUpdatedAt"]
+
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeName"] == rt_name
+        assert got["agentRuntimeArtifact"] == {"containerConfiguration": {
+            "containerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}}
+        assert got["roleArn"] == _ROLE
+        assert got["networkConfiguration"] == {"networkMode": "PUBLIC"}
+        assert got["description"] == "first"
+        assert got["protocolConfiguration"] == {"serverProtocol": "MCP"}
+        assert got["environmentVariables"] == {"LOG_level": "debug"}
+        assert got["lifecycleConfiguration"] == {
+            "idleRuntimeSessionTimeout": 900, "maxLifetime": 3600}
+        assert got["requestHeaderConfiguration"] == {
+            "requestHeaderAllowlist": ["X-Amzn-Bedrock-AgentCore-Runtime-Custom-A"]}
+        assert got["authorizerConfiguration"]["customJWTAuthorizer"]["allowedClients"] == ["client"]
+
+        # An in-place property creates a new runtime version under the same id.
+        updated = dict(full, Description="second", EnvironmentVariables={"LOG_level": "info"})
+        updated.pop("ProtocolConfiguration")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**updated)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] == rid and out["Ref"] == rid
+        assert out["Version"] == "2"
+        got = ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert got["agentRuntimeVersion"] == "2"
+        assert got["description"] == "second"
+        assert got["environmentVariables"] == {"LOG_level": "info"}
+        assert "protocolConfiguration" not in got  # dropped from the template
+        assert ctl.get_agent_runtime(agentRuntimeId=rid, agentRuntimeVersion="1")[
+            "description"] == "first"
+
+        # AgentRuntimeName is replacement-only: a rename creates a new runtime
+        # and removes the old one.
+        renamed = dict(updated, name=f"{rt_name}x")
+        stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(**renamed)},
+                                _RUNTIME_OUTPUTS, action="update")
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert out["Id"] != rid
+        assert out["Version"] == "1"
+        assert ctl.get_agent_runtime(agentRuntimeId=out["Id"])["agentRuntimeName"] == f"{rt_name}x"
+        with pytest.raises(ClientError) as exc:
+            ctl.get_agent_runtime(agentRuntimeId=rid)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+        rid = out["Id"]
+    finally:
+        _cfn_delete(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ctl.get_agent_runtime(agentRuntimeId=rid)
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def _failed_stack_reason(cfn, stack_name):
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    return " ".join(e.get("ResourceStatusReason", "") for e in events)
+
+
+def _failed_reason(cfn, stack_name, logical_id):
+    events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
+    return next(e["ResourceStatusReason"] for e in events
+                if e["LogicalResourceId"] == logical_id and e["ResourceStatus"] == "CREATE_FAILED")
+
+
+def test_cfn_agentcore_runtime_requires_network_configuration():
+    """AWS refuses a Runtime without NetworkConfiguration although the resource reference lists it as
+    "Required: No" (measured: CREATE_FAILED, HandlerErrorCode InvalidRequest, stack ROLLBACK_COMPLETE)."""
+    cfn = _client("cloudformation")
+    stack_name = f"cfn-rtn-{_uuid_mod.uuid4().hex[:8]}"
+    minimal = _runtime_resource(name=f"rt_{_uuid_mod.uuid4().hex[:8]}")
+    minimal["Properties"].pop("NetworkConfiguration")
+    stack, _ = _cfn_stack(cfn, stack_name, {"Rt": minimal})
+    try:
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE"
+        assert re.fullmatch(
+            r'Resource handler returned message: "Invalid request provided: NetworkConfiguration is required '
+            r'\(Service: BedrockAgentCoreControl, Status Code: 400, Request ID: [0-9a-f-]{36}\) '
+            r'\(SDK Attempt Count: 1\)" \(RequestToken: [0-9a-f-]{36}, HandlerErrorCode: InvalidRequest\)',
+            _failed_reason(cfn, stack_name, "Rt"))
+    finally:
+        _cfn_delete(cfn, stack_name)
+
+
+def test_agentcore_runtime_network_configuration_is_required_on_create_and_update():
+    ctl = _client("bedrock-agentcore-control")
+    name = f"rt_{_uuid_mod.uuid4().hex[:8]}"
+    request = dict(agentRuntimeArtifact={"containerConfiguration": {
+        "containerUri": "000000000000.dkr.ecr.us-east-1.amazonaws.com/agent:v1"}}, roleArn=_ROLE)
+    with pytest.raises(ClientError) as exc:
+        ctl.create_agent_runtime(agentRuntimeName=name, **request)
+    assert exc.value.response["Error"]["Code"] == "ValidationException"
+    assert exc.value.response["Error"]["Message"] == "NetworkConfiguration is required"
+    created = ctl.create_agent_runtime(
+        agentRuntimeName=name, networkConfiguration={"networkMode": "PUBLIC"}, **request)
+    try:
+        with pytest.raises(ClientError) as exc:
+            ctl.update_agent_runtime(agentRuntimeId=created["agentRuntimeId"], **request)
+        assert exc.value.response["Error"]["Code"] == "ValidationException"
+        assert exc.value.response["Error"]["Message"] == "NetworkConfiguration is required"
+    finally:
+        ctl.delete_agent_runtime(agentRuntimeId=created["agentRuntimeId"])
+
+
+def test_cfn_agentcore_runtime_workload_identity_attributes():
+    """AWS rejects the nested WorkloadIdentityDetails.WorkloadIdentityArn (not a read-only schema property)
+    and resolves the plain WorkloadIdentityDetails to an object, which no String target accepts."""
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    resource = _runtime_resource(name=f"rt_{_uuid_mod.uuid4().hex[:8]}")
+
+    nested = f"cfn-rtw-{_uuid_mod.uuid4().hex[:8]}"
+    stack, _ = _cfn_stack(cfn, nested, {"Rt": resource}, {
+        "Workload": {"Fn::GetAtt": ["Rt", "WorkloadIdentityDetails.WorkloadIdentityArn"]}})
+    try:
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE"
+        assert ("Requested attribute WorkloadIdentityDetails.WorkloadIdentityArn must be a readonly "
+                "property in schema for AWS::BedrockAgentCore::Runtime") in _failed_stack_reason(cfn, nested)
+    finally:
+        _cfn_delete(cfn, nested)
+
+    plain = f"cfn-rtw-{_uuid_mod.uuid4().hex[:8]}"
+    stack, _ = _cfn_stack(cfn, plain, {"Rt": resource}, {
+        "Workload": {"Fn::GetAtt": ["Rt", "WorkloadIdentityDetails"]}})
+    try:
+        # The attribute resolves (it is not reported as missing); an Output must be a String.
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE"
+        reason = _failed_stack_reason(cfn, plain)
+        assert "does not exist in schema" not in reason
+        assert "must evaluate to a String" in reason
+    finally:
+        _cfn_delete(cfn, plain)
+
+
+def test_agentcore_runtime_workload_identity_details_attribute_is_an_object():
+    from ministack.services.cloudformation.engine import _resolve_refs
+    from ministack.services.cloudformation.provisioners import _agentcore_runtime_attrs
+    record = {
+        "agentRuntimeArn": "arn", "agentRuntimeId": "id", "agentRuntimeVersion": "1", "status": "READY",
+        "createdAt": 0, "lastUpdatedAt": 0,
+        "workloadIdentityDetails": {"workloadIdentityArn": "wi-arn"},
+    }
+    resources = {"Rt": {"PhysicalResourceId": "id", "Attributes": _agentcore_runtime_attrs(record)}}
+    resolved = _resolve_refs({"Fn::GetAtt": ["Rt", "WorkloadIdentityDetails"]}, resources, {}, {}, {}, "s", "sid")
+    assert resolved == {"WorkloadIdentityArn": "wi-arn"}
+
+
+def test_cfn_agentcore_runtime_vpc_network_and_code_artifact():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-rtv-{_uuid_mod.uuid4().hex[:8]}"
+    rt_name = f"rtv_{_uuid_mod.uuid4().hex[:8]}"
+    resource = _runtime_resource(
+        name=rt_name,
+        AgentRuntimeArtifact={"CodeConfiguration": {
+            "Code": {"S3": {"Bucket": "agent-code", "Prefix": "agent.zip"}},
+            "Runtime": "PYTHON_3_12", "EntryPoint": ["main.py"]}},
+        NetworkConfiguration={"NetworkMode": "VPC", "NetworkModeConfig": {
+            "Subnets": ["subnet-0123456789abcdef0"],
+            "SecurityGroups": ["sg-0123456789abcdef0"]}},
+    )
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": resource}, _RUNTIME_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        got = ctl.get_agent_runtime(agentRuntimeId=out["Id"])
+        assert got["agentRuntimeArtifact"] == _CODE_ARTIFACT
+        assert got["networkConfiguration"] == {
+            "networkMode": "VPC",
+            "networkModeConfig": {"subnets": ["subnet-0123456789abcdef0"],
+                                  "securityGroups": ["sg-0123456789abcdef0"]}}
+    finally:
+        _cfn_delete(cfn, stack_name)

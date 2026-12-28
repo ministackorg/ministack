@@ -164,10 +164,39 @@ def _eventbridge_parameters_error(target):
             errors.append(f"Value '{value}' {where}: Member must have length greater than or equal to 1")
         elif len(value) > max_len:
             errors.append(f"Value '{value}' {where}: Member must have length less than or equal to {max_len}")
+    return _validation_errors(errors)
+
+
+def _validation_errors(errors):
+    """AWS's error for members that break the constraints of the API, or None without any."""
     if not errors:
         return None
     count = "1 validation error" if len(errors) == 1 else f"{len(errors)} validation errors"
     return _error(400, "ValidationException", f"{count} detected: " + "; ".join(errors))
+
+
+_DLQ_ARN_PATTERN = r"arn:aws[a-z-]*:sqs:[a-z0-9\-]+:\d{12}:[a-zA-Z0-9\-_]+"
+
+
+def _constraint_error(body):
+    """AWS's error for an enum value or dead-letter queue ARN that a schedule can't have, or None."""
+    window, target = (body.get(k) if isinstance(body.get(k), dict) else {} for k in ("FlexibleTimeWindow", "Target"))
+    dlq = target.get("DeadLetterConfig")
+    dlq_arn = dlq.get("Arn") if isinstance(dlq, dict) else None
+    enums = (
+        ("state", body.get("State"), ("ENABLED", "DISABLED")),
+        ("actionAfterCompletion", body.get("ActionAfterCompletion"), ("DELETE", "NONE")),
+        ("flexibleTimeWindow.mode", window.get("Mode"), ("FLEXIBLE", "OFF")),
+    )
+    for value in (*(value for _path, value, _allowed in enums), dlq_arn):
+        if value is not None and not isinstance(value, str):
+            return _error(400, "SerializationException", _not_a_string_message(value))
+    errors = [f"Value '{value}' at '{path}' failed to satisfy constraint: Member must satisfy enum value set: "
+              f"[{', '.join(allowed)}]" for path, value, allowed in enums if value is not None and value not in allowed]
+    if dlq_arn is not None and not re.fullmatch(_DLQ_ARN_PATTERN, dlq_arn, re.ASCII):
+        errors.append(f"Value '{dlq_arn}' at 'target.deadLetterConfig.arn' failed to satisfy constraint: "
+                      f"Member must satisfy regular expression pattern: {_DLQ_ARN_PATTERN}")
+    return _validation_errors(errors)
 
 
 # AWS also accepts an offset as time zone, such as +02:00 or GMT+2 (AWS capture).
@@ -261,6 +290,60 @@ def _tag_resource_arn(arn):
 _AT_EXPRESSION_RE = re.compile(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)")
 
 
+_CRON_LIMITS = ((0, 59), (0, 23), (1, 31), (1, 12), (1, 7), (1970, 2199))
+
+
+def _cron_fields(expression):
+    """The parsed fields of a cron() expression, or None; AWS accepts one without the year (AWS capture)."""
+    from ministack.services import eventbridge as _eb
+
+    match = re.fullmatch(r"cron\((.+)\)", expression.strip())
+    if not match:
+        return None
+    parts = match.group(1).split()
+    if len(parts) == 5:
+        parts.append("*")
+    # _parse_cron_fields doesn't check ranges. The number after / or # is not a value of the field.
+    for part, (low, high) in zip(parts, _CRON_LIMITS):
+        if any(not low <= int(value) <= high for value in re.findall(r"(?<![/#\d])\d{1,9}", part)):
+            return None
+    return _eb._parse_cron_fields(f"cron({' '.join(parts)})")
+
+
+def _expression_error(body):
+    """AWS's error for a ScheduleExpressionTimezone or ScheduleExpression, or None. The zone comes first."""
+    from ministack.services import eventbridge as _eb
+
+    invalid = _time_zone_error(body.get("ScheduleExpressionTimezone"))
+    if invalid:
+        return invalid
+    expression = body.get("ScheduleExpression")
+    if expression is None:
+        return None
+    if not isinstance(expression, str):
+        return _error(400, "SerializationException", _not_a_string_message(expression))
+    zone = _time_zone(body.get("ScheduleExpressionTimezone") or "UTC")
+    fields = None
+    if expression.startswith("cron("):
+        valid = fields = _cron_fields(expression)
+    elif expression.startswith("at("):
+        valid = _AT_EXPRESSION_RE.fullmatch(expression) and _at_time_epoch(expression, zone) is not None
+    else:
+        valid = _eb._parse_rate_seconds(expression)  # neither None nor 0
+    if not valid:
+        return _error(400, "ValidationException", f"Invalid Schedule Expression {expression}.")
+    # AWS's wording with a StartDate or EndDate was not captured, so those are not refused.
+    if fields and fields[5] and not body.get("StartDate") and not body.get("EndDate"):
+        now = _now()
+        # Later years are not searched: _next_cron_epoch only looks four years ahead.
+        if (max(fields[5]) <= datetime.fromtimestamp(now, tz=zone).year
+                and _next_cron_epoch(fields, now, zone) is None):
+            return _error(400, "ValidationException",
+                          f"The schedule expression {expression}, with StartDate null and EndDate null, is invalid "
+                          "because it will never schedule an invocation.")
+    return None
+
+
 def _create_schedule(name, body):
     _ensure_default_group()
 
@@ -275,12 +358,9 @@ def _create_schedule(name, body):
     if not body.get("ScheduleExpression"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'scheduleExpression' failed to satisfy constraint.")
-    invalid = _time_zone_error(body.get("ScheduleExpressionTimezone"))
+    invalid = _expression_error(body)
     if invalid:
         return invalid
-    expression = body["ScheduleExpression"]
-    if expression.startswith("at(") and not _AT_EXPRESSION_RE.fullmatch(expression):
-        return _error(400, "ValidationException", f"Invalid Schedule Expression {expression}.")
     if not body.get("FlexibleTimeWindow"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'flexibleTimeWindow' failed to satisfy constraint.")
@@ -350,7 +430,7 @@ def _update_schedule(name, body):
     if not body.get("ScheduleExpression"):
         return _error(400, "ValidationException",
                        "1 validation error detected: Value at 'scheduleExpression' failed to satisfy constraint.")
-    invalid = _time_zone_error(body.get("ScheduleExpressionTimezone"))
+    invalid = _expression_error(body)
     if invalid:
         return invalid
     if not body.get("FlexibleTimeWindow"):
@@ -593,7 +673,7 @@ async def handle_request(method, path, headers, body_bytes, query_params):
     if m:
         name = m.group(1)
         if method in ("POST", "PUT"):
-            invalid = _eventbridge_parameters_error(body.get("Target"))
+            invalid = _eventbridge_parameters_error(body.get("Target")) or _constraint_error(body)
             if invalid:
                 return invalid
         if method == "POST":
@@ -796,7 +876,7 @@ def _tick_schedules():
                 due = at_epoch
             else:
                 interval = _eb._parse_rate_seconds(expr)
-                if interval is not None:
+                if interval:  # an older version could save rate(0 minutes)
                     # rate(): first run at the StartDate, or right away without one, then every interval
                     # from the time the first run was due; after a pause only the latest run is made.
                     since = _schedule_last_fired.get(state_key)
@@ -810,7 +890,7 @@ def _tick_schedules():
                             since = now
                     due = last_run = now - (now - since) % interval
                 else:
-                    fields = _eb._parse_cron_fields(expr)
+                    fields = _cron_fields(expr)
                     if fields is None:
                         continue  # unsupported / unparseable expression
                     # cron(): fire once per scheduled occurrence.

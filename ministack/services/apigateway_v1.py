@@ -3702,8 +3702,7 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
     for k, v in headers.items():
         if k.lower() not in ("host", "content-length"):
             req.add_header(k, v)
-    # The integration's timeoutInMillis bounds the whole backend call, not
-    # each socket read, so a backend that trickles bytes still times out.
+    # timeoutInMillis bounds the whole call, not each read.
     timeout_seconds = _integration_timeout_seconds(integration)
     try:
         status, resp_headers_raw, resp_body = await asyncio.wait_for(

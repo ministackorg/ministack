@@ -7,6 +7,7 @@ CloudFormation provisioners — resource create/delete handlers for each AWS res
 import base64
 import contextvars
 import copy
+import datetime
 import hashlib
 import html
 import io
@@ -32,6 +33,7 @@ import ministack.services.appsync as _appsync
 import ministack.services.athena as _athena
 import ministack.services.autoscaling as _asg
 import ministack.services.backup as _backup
+import ministack.services.budgets as _budgets_svc
 import ministack.services.cloudfront as _cf
 import ministack.services.cloudwatch as _cw
 import ministack.services.cloudwatch_logs as _cw_logs
@@ -698,6 +700,17 @@ _CUSTOM_NAME_REPLACEMENT = {
     # name, as the replacement's CreateUserPoolDomain does.
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
+    # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
+    # can change under a kept name: Budget updates in place. Recorded from a real
+    # account (us-east-1, 2026-12-11): the replacement's create fails in the Budgets
+    # handler on the taken name, not with the custom-named-resource sentence.
+    "AWS::Budgets::Budget": {
+        "name": ["Budget", "BudgetName"],
+        "exists": ('Resource handler returned message: "A budget or resource with the same name but a '
+                   'different internalId already exists. (Service: Budgets, Status Code: 400, '
+                   'Request ID: {request_id}) (SDK Attempt Count: 1)" '
+                   "(RequestToken: {request_token}, HandlerErrorCode: AlreadyExists)"),
+    },
     "AWS::Pipes::Pipe": {
         "name": "Name",
         "requires_replacement": _requires_replacement_pipes,
@@ -897,11 +910,21 @@ def _custom_named_replacement_error(resource_type, old_props, new_props,
     return None
 
 
+def _nested_get(props, path):
+    for key in path:
+        props = props.get(key) if isinstance(props, dict) else None
+    return props
+
+
 def _kept_custom_name(resource_type, old_props, new_props):
     """The explicit name (or tuple of names) an update keeps unchanged, else None."""
     spec = _CUSTOM_NAME_REPLACEMENT.get(resource_type)
     if not spec:
         return None
+    if isinstance(spec["name"], list):
+        # The name sits inside a nested property: a path of keys.
+        old_name, new_name = (_nested_get(props, spec["name"]) for props in (old_props, new_props))
+        return old_name if old_name and old_name == new_name else None
     if isinstance(spec["name"], tuple):
         names = [old_props.get(p) for p in spec["name"]]
         kept = all(names) and names == [new_props.get(p) for p in spec["name"]]
@@ -992,7 +1015,8 @@ def _replace_resource(resource_type, physical_id, old_props, new_props,
     """Create the resource anew under a new generated name."""
     name = _kept_custom_name(resource_type, old_props, new_props)
     if name:
-        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(name=name))
+        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(
+            name=name, request_id=new_uuid(), request_token=new_uuid()))
     # Not reset: the caller keeps the seed on the resource record.
     _NAME_SEED.set(new_uuid()[:8])
     created = _provision_resource(resource_type, logical_id or physical_id,
@@ -4374,14 +4398,12 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
-def _scheduler_time_zone(props):
-    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+def _scheduler_check(props):
+    """Fail the resource for a time zone, expression, enum value or dead-letter queue ARN that AWS refuses."""
     import ministack.services.scheduler as _sched
-    zone = props.get("ScheduleExpressionTimezone")
-    invalid = _sched._time_zone_error(zone)
+    invalid = _sched._constraint_error(props) or _sched._expression_error(props)
     if invalid:
         raise ValueError(json.loads(invalid[2])["Message"])
-    return zone
 
 
 def _scheduler_dates(props):
@@ -4405,10 +4427,11 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     group = props.get("GroupName", "default")
+    _scheduler_check(props)
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
-        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
+        "ScheduleExpressionTimezone": props.get("ScheduleExpressionTimezone"),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -9144,13 +9167,21 @@ def _ec2_sg_delete(physical_id, props):
     _ec2._tags.pop(physical_id, None)
 
 
+def _ec2_sg_id_by_name(name):
+    """A default-VPC group named in GroupName or SourceSecurityGroupName (aws-resource-ec2-securitygroupingress)."""
+    vpc_id = _ec2._DEFAULT_VPC_ID
+    group_id = next((g["GroupId"] for g in _ec2._security_groups.values()
+                     if g.get("GroupName") == name and g.get("VpcId") == vpc_id), None)
+    if group_id is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{name}' does not exist in default VPC '{vpc_id}'")
+    return group_id
+
+
 def _ec2_sg_rule_group(props):
     """The security group a standalone rule belongs to."""
-    for name in ("GroupName", "SourceSecurityGroupName"):
-        if props.get(name):
-            raise ValueError(f"Properties.{name} is not supported; use the security group ID.")
     _ec2._ensure_defaults_initialized()
-    group = _ec2._security_groups.get(props.get("GroupId"))
+    group_id = props.get("GroupId") or (_ec2_sg_id_by_name(props["GroupName"]) if props.get("GroupName") else None)
+    group = _ec2._security_groups.get(group_id)
     if group is None:
         raise ValueError(f"InvalidGroup.NotFound: The security group '{props.get('GroupId')}' does not exist")
     return group
@@ -9169,6 +9200,9 @@ def _ec2_sg_rule_create(is_egress, logical_id, props):
             "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
     group = _ec2_sg_rule_group(props)
     key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    if props.get("SourceSecurityGroupName") and not props.get("SourceSecurityGroupId"):
+        props = {**props, "SourceSecurityGroupId": _ec2_sg_id_by_name(props["SourceSecurityGroupName"])}
+        props.pop("SourceSecurityGroupName")
     perm = _ec2_sg_permissions([props])[0]
     # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
     # (inline or standalone) and answers the same sgr- id.
@@ -12624,11 +12658,18 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 # WAFv2 IPSet
 # ---------------------------------------------------------------------------
 
+# Description pattern of the resource schema (aws-resource-wafv2-ipset), narrower than the API's.
+_WAF_IP_SET_DESCRIPTION_RE = re.compile(
+    r"^[a-zA-Z0-9=:#@/\-,.][a-zA-Z0-9+=:#@/\-,.\s]+[a-zA-Z0-9+=:#@/\-,.]{1,256}$")
+
+
+def _waf_ip_set_check_description(logical_id, props):
+    if "Description" in props and not _WAF_IP_SET_DESCRIPTION_RE.search(str(props["Description"])):
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError("ValidationException", ""))
+
+
 def _waf_ip_set_error(logical_id, exc):
-    """The failure a real account reported for a refused IP set: CloudFormation
-    checks the Description pattern itself before calling the service; an
-    address the service refuses comes back as the resource handler's
-    InvalidRequest, and a duplicate name as AlreadyExists (recorded 2026-12-11)."""
+    """The stack failure for a refused IP set (captured 2026-12-11)."""
     if exc.code == "ValidationException":
         return ValueError(f"Properties validation failed for resource {logical_id} with message: "
                           "#/Description: failed validation constraint for keyword [pattern]")
@@ -12640,6 +12681,7 @@ def _waf_ip_set_error(logical_id, exc):
 
 def _waf_ip_set_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
+    _waf_ip_set_check_description(logical_id, props)
     try:
         uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
     except _waf.DuplicateItemError as exc:
@@ -12658,15 +12700,7 @@ def _waf_ip_set_delete(physical_id, props):
 
 def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
                        logical_id=None):
-    """Update an IP set in place, keeping its id and ARN so a web ACL rule's
-    ``IPSetReferenceStatement`` keeps pointing at a live set. ``Addresses``,
-    ``Description`` and ``IPAddressVersion`` are "Update requires: No
-    interruption" on the resource reference
-    (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-wafv2-ipset.html);
-    ``Name`` and ``Scope`` require replacement, which ``_update_resource``
-    performs before this runs. A real account (2026-12-11) applied a changed
-    ``Tags`` in place, and ended UPDATE_COMPLETE with the set still IPV4 when
-    only ``IPAddressVersion`` changed, since UpdateIPSet cannot carry it."""
+    """In place, keeping id and ARN; a lone IPAddressVersion change is a no-op (captured 2026-12-11)."""
     name = new_props.get("Name") or _physical_name(
         stack_name, logical_id or physical_id, max_len=128)
     _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
@@ -12679,6 +12713,7 @@ def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
     if replaced is not None:
         return replaced
 
+    _waf_ip_set_check_description(logical_id or physical_id, new_props)
     try:
         _waf.update_ip_set_record(ipset, new_props)
     except _waf.InvalidIPSetError as exc:
@@ -14696,6 +14731,120 @@ def _athena_workgroup_delete(physical_id, props):
     _athena._delete_workgroup({"WorkGroup": physical_id, "RecursiveDeleteOption": bool(props.get("RecursiveDeleteOption"))})
 
 
+# --- AWS::Budgets::Budget ---
+# Calls the Budgets handlers CreateBudget (with NotificationsWithSubscribers and
+# ResourceTags), UpdateBudget and DeleteBudget reach. Ref is the budget name, and
+# the type has no Fn::GetAtt attributes. Per the template reference, Budget and
+# ResourceTags update in place, while BudgetName and NotificationsWithSubscribers
+# require replacement; a budget that keeps its BudgetName cannot be replaced, since
+# the new budget is created before the old one is deleted and the name is taken.
+# https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-budgets-budget.html
+
+
+def _budget_timestamp(value):
+    """A TimePeriod Start/End as the API's epoch seconds: the template carries epoch
+    seconds or an ISO 8601 date."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _budget_spend(spend):
+    """A Spend whose Amount the API carries as a string; a template may give a number."""
+    return {**spend, "Amount": str(spend["Amount"])} if "Amount" in spend else dict(spend)
+
+
+def _budget_api_shape(budget, name):
+    """The BudgetData property as the API's Budget: names, numbers and booleans the
+    template may carry as strings or scalars are coerced to the API types."""
+    data = copy.deepcopy(budget)
+    data["BudgetName"] = name
+    if isinstance(data.get("BudgetLimit"), dict):
+        data["BudgetLimit"] = _budget_spend(data["BudgetLimit"])
+    if isinstance(data.get("PlannedBudgetLimits"), dict):
+        data["PlannedBudgetLimits"] = {str(k): _budget_spend(v) for k, v in data["PlannedBudgetLimits"].items()}
+    if isinstance(data.get("CostFilters"), dict):
+        data["CostFilters"] = {k: v if isinstance(v, list) else [v] for k, v in data["CostFilters"].items()}
+    if isinstance(data.get("CostTypes"), dict):
+        data["CostTypes"] = {k: _cfn_bool(v) for k, v in data["CostTypes"].items()}
+    if isinstance(data.get("TimePeriod"), dict):
+        data["TimePeriod"] = {k: _budget_timestamp(v) for k, v in data["TimePeriod"].items()}
+    return data
+
+
+def _budget_notification_entries(props):
+    entries = copy.deepcopy(props.get("NotificationsWithSubscribers") or [])
+    for entry in entries:
+        notification = entry.get("Notification")
+        if isinstance(notification, dict) and isinstance(notification.get("Threshold"), str):
+            notification["Threshold"] = float(notification["Threshold"])
+    return entries
+
+
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _budget_name(logical_id, props, stack_name):
+    """The explicit BudgetName, else the name a real account generated (us-east-1,
+    2026-12-11): ``{LogicalId}-{region}-{12 alphanumerics}``, with no stack name. The
+    suffix is derived from the stack and logical id (and the replacement seed) so an
+    update recomputes the same name, as ``_physical_name`` does."""
+    explicit = (props.get("Budget") or {}).get("BudgetName")
+    if explicit:
+        return explicit
+    seed = _NAME_SEED.get()
+    digest = int.from_bytes(hashlib.sha256(f"{stack_name}:{logical_id}:{seed}".encode()).digest(), "big")
+    suffix = ""
+    for _ in range(12):
+        digest, index = divmod(digest, len(_BASE62))
+        suffix += _BASE62[index]
+    tail = f"-{get_region()}-{suffix}"
+    return logical_id[:100 - len(tail)] + tail
+
+
+def _budget_call(fn, data, action):
+    status, _headers, body = fn(data)
+    if status >= 400:
+        message = json.loads(body).get("message") if body else None
+        raise ValueError(f"AWS::Budgets::Budget {action} failed: {message or body.decode()}")
+
+
+def _budget_create(logical_id, props, stack_name):
+    name = _budget_name(logical_id, props, stack_name)
+    data = {"Budget": _budget_api_shape(props.get("Budget") or {}, name),
+            "NotificationsWithSubscribers": _budget_notification_entries(props)}
+    if props.get("ResourceTags"):
+        data["ResourceTags"] = copy.deepcopy(props["ResourceTags"])
+    _budget_call(_budgets_svc._create_budget, data, "create")
+    return name, {}
+
+
+def _budget_update(physical_id, old_props, new_props, stack_name, logical_id=None):
+    name = _budget_name(logical_id or physical_id, new_props, stack_name)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id, name,
+        physical_id if physical_id in _budgets_svc._budgets else None,
+        _budget_create, _budget_delete)
+    if replaced:
+        return replaced
+    _budget_call(_budgets_svc._update_budget,
+                 {"NewBudget": _budget_api_shape(new_props.get("Budget") or {}, name)}, "update")
+    _reconcile_tag_map(_budgets_svc._tags.setdefault(_budgets_svc._budget_arn(name), {}),
+                       old_props, new_props, "ResourceTags")
+    return name, {}
+
+
+def _budget_delete(physical_id, props):
+    _budgets_svc._delete_budget({"BudgetName": physical_id})
+
+
 def _glue_database_name(logical_id, props, stack_name):
     # DatabaseName is the schema's primary identifier, so it wins over
     # DatabaseInput.Name when both are given.
@@ -16031,9 +16180,10 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
+    _scheduler_check(new_props)
     changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                                                   "State", "Description") if prop in new_props}
-    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    changes["ScheduleExpressionTimezone"] = new_props.get("ScheduleExpressionTimezone") or "UTC"
     changes.update(_scheduler_dates(new_props))
     _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
     schedule.update(changes)
@@ -16130,6 +16280,94 @@ def _location_tracker_delete(physical_id, props):
     _location._delete_tracker(physical_id)
 
 
+# --- Amazon Bedrock AgentCore (AWS::BedrockAgentCore::Runtime) ---
+
+# Properties whose value is a map keyed by user-chosen names: their keys keep
+# their case when the template's PascalCase is turned into the API's camelCase.
+_AGENTCORE_VERBATIM_MAPS = ("EnvironmentVariables", "AdvertisedScopeMapping")
+
+
+def _agentcore_api_value(value, verbatim=False):
+    """A template value in the API's shape: both sides name a structure's
+    members alike, PascalCase in the template and camelCase in the API."""
+    if isinstance(value, dict):
+        return {
+            (key if verbatim else key[:1].lower() + key[1:]):
+                _agentcore_api_value(item, key in _AGENTCORE_VERBATIM_MAPS)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_agentcore_api_value(item) for item in value]
+    return value
+
+
+def _agentcore_runtime_body(props):
+    """The Create/Update request for a runtime's properties. ProtocolConfiguration is the protocol
+    name where the API takes a structure. Tags are left out: the service has no tag operations."""
+    body = _agentcore_api_value({key: value for key, value in props.items() if key != "Tags"})
+    if "protocolConfiguration" in body:
+        body["protocolConfiguration"] = {"serverProtocol": body["protocolConfiguration"]}
+    return body
+
+
+def _agentcore_call(resource_type, action, resp):
+    status, _headers, body = resp
+    if status >= 400:
+        data = json.loads(body) if body else {}
+        if data.get("__type") == "ValidationException":
+            # The handler's wording for a request the service refuses (measured on AWS).
+            message = _sdk_error(f"Invalid request provided: {data.get('message', '')}",
+                                 "BedrockAgentCoreControl", status)
+            raise ValueError(f'Resource handler returned message: "{message}" '
+                             f"(RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)")
+        raise ValueError(f"{resource_type} {action} failed: {body!r}")
+    return json.loads(body) if body else {}
+
+
+def _agentcore_runtime_attrs(rec):
+    import ministack.services.bedrock_agentcore as _agentcore
+    return {
+        "AgentRuntimeArn": rec["agentRuntimeArn"],
+        "AgentRuntimeId": rec["agentRuntimeId"],
+        "AgentRuntimeVersion": rec["agentRuntimeVersion"],
+        "Status": rec["status"],
+        "CreatedAt": _agentcore._iso(rec["createdAt"]),
+        "LastUpdatedAt": _agentcore._iso(rec["lastUpdatedAt"]),
+        # An object, as on AWS; the nested WorkloadIdentityArn is not a readable attribute.
+        "WorkloadIdentityDetails": {
+            "WorkloadIdentityArn": rec["workloadIdentityDetails"]["workloadIdentityArn"]},
+    }
+
+
+def _agentcore_runtime_create(logical_id, props, stack_name):
+    import ministack.services.bedrock_agentcore as _agentcore
+    created = _agentcore_call("AWS::BedrockAgentCore::Runtime", "create",
+                              _agentcore._create_agent_runtime(json.dumps(_agentcore_runtime_body(props))))
+    rec = _agentcore._runtimes[created["agentRuntimeId"]]
+    # Ref is the runtime's id (measured on AWS).
+    return rec["agentRuntimeId"], _agentcore_runtime_attrs(rec)
+
+
+def _agentcore_runtime_update(physical_id, old_props, new_props, stack_name):
+    """UpdateAgentRuntime makes a new version under the same id and ARN (measured on AWS). A changed
+    AgentRuntimeName replaces the runtime, which ``_update_resource`` does before this runs."""
+    import ministack.services.bedrock_agentcore as _agentcore
+    rec = _agentcore._runtimes[physical_id]
+    old_body, new_body = _agentcore_runtime_body(old_props), _agentcore_runtime_body(new_props)
+    if old_body != new_body:
+        # UpdateAgentRuntime keeps what a request leaves out; the template dropping a property removes it.
+        for key in old_body.keys() - new_body.keys():
+            rec.pop(key, None)
+        _agentcore_call("AWS::BedrockAgentCore::Runtime", "update",
+                        _agentcore._update_agent_runtime(physical_id, json.dumps(new_body)))
+    return physical_id, _agentcore_runtime_attrs(rec)
+
+
+def _agentcore_runtime_delete(physical_id, props):
+    import ministack.services.bedrock_agentcore as _agentcore
+    _agentcore._delete_agent_runtime(physical_id)
+
+
 # Per type, the create-only properties (Always): a change replaces the resource.
 _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
@@ -16175,6 +16413,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     ),
     "AWS::Backup::BackupVault": ("BackupVaultName", "EncryptionKeyArn"),
     "AWS::Location::Tracker": ("TrackerName", "KmsKeyId"),
+    "AWS::BedrockAgentCore::Runtime": ("AgentRuntimeName",),
     "AWS::S3::MultiRegionAccessPoint": ("Name", "PublicAccessBlockConfiguration", "Regions"),
     "AWS::S3::AccessPoint": ("Bucket", "BucketAccountId", "Name", "VpcConfiguration"),
     "AWS::S3ObjectLambda::AccessPoint": ("Name",),
@@ -16253,6 +16492,8 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     # Table, Partition and Connection replace on nested members
     # (TableInput.Name, PartitionInput.Values, ConnectionInput.Name).
     "AWS::Athena::WorkGroup": ("Name",),
+    # BudgetName sits inside Budget: the update handler replaces on a new name.
+    "AWS::Budgets::Budget": ("NotificationsWithSubscribers",),
     "AWS::Glue::Database": ("DatabaseName",),
     "AWS::Glue::Crawler": ("Name",),
     "AWS::Glue::Job": ("Name",),
@@ -16463,6 +16704,12 @@ _RESOURCE_HANDLERS = {
         "update": _athena_workgroup_update,
         "update_with_logical_id": True,
         "delete": _athena_workgroup_delete,
+    },
+    "AWS::Budgets::Budget": {
+        "create": _budget_create,
+        "update": _budget_update,
+        "update_with_logical_id": True,
+        "delete": _budget_delete,
     },
     "AWS::Glue::Database": {
         "create": _glue_database_create,
@@ -17392,6 +17639,12 @@ _RESOURCE_HANDLERS = {
         "update": _location_tracker_update,
         "update_with_logical_id": True,
         "delete": _location_tracker_delete,
+    },
+    # Bedrock AgentCore
+    "AWS::BedrockAgentCore::Runtime": {
+        "create": _agentcore_runtime_create,
+        "update": _agentcore_runtime_update,
+        "delete": _agentcore_runtime_delete,
     },
     # EKS
     "AWS::EKS::Cluster": {

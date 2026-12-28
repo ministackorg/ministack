@@ -476,11 +476,9 @@ class TxnState:
         self.bytes_est = 0  # cumulative DML payload bytes in this txn
         self.aborted = False  # backend reported a failed transaction block
         self.synthetic_abort = False  # *we* rejected a statement mid-transaction
-        # A 40001 ends the whole transaction: no savepoint recovers from it.
+        # The 40001 that ended the transaction, repeated until a full ROLLBACK.
         self.serialization_failed = False
-        # (name, counters) per live savepoint, oldest first. ROLLBACK TO brings
-        # the counters back: undone statements stop counting toward the DDL/DML
-        # and row limits (measured, eu-central-1 2026-12-23).
+        # (name, counters) per savepoint; ROLLBACK TO restores the counters (eu-central-1, 2026-12-23).
         self.savepoints = []
 
     def copy(self):
@@ -787,10 +785,7 @@ def _check_denylist(sql):
     return None
 
 
-# --- PL/pgSQL, procedures and triggers --------------------------------------
-#
-# Added to DSQL on 2026-11-19 (PL/pgSQL) and 2026-12-17 (triggers). Codes and
-# messages measured on Aurora DSQL, eu-central-1 2026-12-23.
+# --- PL/pgSQL, procedures and triggers (measured, eu-central-1 2026-12-23) ---
 
 _ROUTINE_RE = re.compile(
     r"\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?(FUNCTION|PROCEDURE)|(DO))\b", re.I
@@ -843,12 +838,7 @@ def _check_routine(sql):
 
 
 def _check_plpgsql_body(body, header=()):
-    """Refuse the PL/pgSQL features DSQL doesn't have.
-
-    An EXCEPTION block is reported ahead of anything inside it; otherwise the
-    first offending statement wins. A cursor name that was never declared is
-    left to the backend, which answers 42601 as DSQL does.
-    """
+    """Refuse the PL/pgSQL features DSQL lacks; EXCEPTION blocks are reported first."""
     toks = list(_sql_tokens(body))
     words = [t if k in ("name", "qname") else None for k, t in toks]
 
@@ -1566,9 +1556,7 @@ DSQL_SETTINGS = {
     "dsql.enable_batched_nestloop": "on",  # 2026-09-11
 }
 
-# Audit settings (2026-11-18) and their defaults. Changing one needs an audit
-# log delivery in every Region of the cluster; MiniStack has none, so it always
-# answers what DSQL answers in that case (measured, eu-central-1 2026-12-23).
+# Audit settings and defaults; with no audit delivery a change is refused (eu-central-1, 2026-12-23).
 _AUDIT_SETTINGS = {
     "dsql_audit.log": "none",
     "dsql_audit.log_parameter": "off",
@@ -1596,11 +1584,7 @@ _ALTER_SYSTEM_RE = re.compile(
 
 
 def _check_alter_system(sql):
-    """No parameter but the audit ones can be set at system level.
-
-    The AWS documentation shows ``dsql.enable_batched_nestloop`` as an example,
-    but the service refuses it like any other. RESET ALL is accepted.
-    """
+    """Every parameter is refused, the documented ``dsql.enable_batched_nestloop`` too; RESET ALL is accepted."""
     m = _ALTER_SYSTEM_RE.match(sql)
     if not m:
         return None
@@ -1754,8 +1738,7 @@ def validate(sql, txn_state=None):
         elif cls == "dml" and txn_state.ddl_seen:
             return DsqlError("0A000", "ddl and dml are not supported in the same transaction",
                              detail=f"ddl count: 1, dml count: {txn_state.dml_count + 1}")
-        # Message from the AWS quotas page; the live service was seen to close
-        # the connection instead.
+        # Message from the AWS quotas page.
         if (
             txn_state.started_at is not None
             and time.monotonic() - txn_state.started_at > 300
@@ -1940,8 +1923,9 @@ async def _backend_relay(conn, b_reader, c_writer):
         type_byte, payload = await _read_frame(b_reader)
         if type_byte == b"E":
             payload = _reserved_raise_error(payload)
-            if conn.txn.in_txn and _error_payload_fields(payload)[0] == "40001":
-                conn.txn.serialization_failed = True
+            code, message = _error_payload_fields(payload)
+            if conn.txn.in_txn and code == "40001":
+                conn.txn.serialization_failed = DsqlError(code, message)
         if type_byte == b"Z" and payload:
             conn.txn.note_backend_status(payload[:1])
         if conn.capture is None and conn.result_tags:
@@ -1955,8 +1939,7 @@ async def _backend_relay(conn, b_reader, c_writer):
             await c_writer.drain()
 
 
-# SQLSTATEs a PL/pgSQL RAISE may not use (every code Postgres defines was tried,
-# eu-central-1 2026-12-23). DSQL refuses them when the RAISE runs, not at CREATE.
+# SQLSTATEs a RAISE may not use, refused when it runs (eu-central-1, 2026-12-23).
 _RESERVED_RAISE_CODES = frozenset(("40001", "58030", "XX000", "XX001", "XX002"))
 
 
@@ -2080,7 +2063,7 @@ def _abort_gate(conn, sql):
         conn.txn.synthetic_abort = False
         return None, sql
     if cls != "tcl_end":
-        return (_OC001_ERR if failed else _ABORTED_ERR), sql
+        return (failed or _ABORTED_ERR), sql
     conn.txn.synthetic_abort = False
     if re.match(r"\s*(COMMIT|END)\b", strip_leading_comments(sql), re.I):
         return None, "ROLLBACK"
@@ -2233,8 +2216,7 @@ async def _check_statistics_limit(conn, b_writer, sql):
     return None
 
 
-# At most 1,000 user-created schemas per database (10 before 2026-12-16).
-# Message and SQLSTATE measured on real DSQL (eu-central-1, 2026-12-23).
+# User-created schemas per database; message and SQLSTATE measured (eu-central-1, 2026-12-23).
 _MAX_SCHEMAS = 1000
 _CREATE_SCHEMA_RE = re.compile(
     rf"\s*CREATE\s+SCHEMA\s+(IF\s+NOT\s+EXISTS\s+)?({_IDENT})", re.I
@@ -2690,7 +2672,7 @@ _OC001_ERR = DsqlError(
 
 def _fail_stale(conn):
     """Fail the block for good: only a full ROLLBACK leaves it, as on DSQL."""
-    conn.txn.serialization_failed = True
+    conn.txn.serialization_failed = _OC001_ERR
     conn.catalog_version = _catalog_versions.get(conn.cluster_id, 0)
 
 
@@ -2834,7 +2816,7 @@ async def _handle_query(conn, sql, b_writer, c_writer):
             ):
                 conn.txn.synthetic_abort = conn.txn.serialization_failed = False
             else:
-                err = _OC001_ERR if failed else _ABORTED_ERR
+                err = failed or _ABORTED_ERR
                 c_writer.write(
                     _error_response(err.sqlstate, err.message)
                     + _ready(_status(conn))
@@ -3267,8 +3249,7 @@ DSQL_PERSIST = os.environ.get("DSQL_PERSIST", "0").lower() in ("1", "true", "yes
 DSQL_STRICT = os.environ.get("DSQL_STRICT", "0").lower() in ("1", "true", "yes")
 
 _clusters = AccountRegionScopedDict()  # identifier -> cluster dict
-# Deleted clusters still inside their recovery period: identifier -> cluster dict.
-# Kept apart from _clusters so that only live clusters get a backend or a port.
+# identifier -> deleted cluster still in its recovery period
 _deleted_clusters = AccountRegionScopedDict()
 _client_tokens = AccountRegionScopedDict()  # clientToken -> identifier (create idempotency)
 _tags = AccountRegionScopedDict()  # cluster/stream arn -> {key: value}
@@ -3400,22 +3381,15 @@ def _constraint_error(member, constraint):
         f"Member must {constraint}", reason=None)
 
 
-# ---------------------------------------------------------------------------
-# Point-in-time recovery and metric groups
-#
-# API only: MiniStack tracks the settings, the recovery window and the deleted
-# clusters, but backs nothing up. A cluster restored from a source starts with
-# an empty database. Messages and lifecycle measured on Aurora DSQL,
-# eu-central-1 2026-12-23.
-# ---------------------------------------------------------------------------
+# --- Point-in-time recovery, API only (measured, eu-central-1 2026-12-23) ---
 
 _MAX_RECOVERY_DAYS = 35
 _DAY = 86400
 
 
 def _now():
-    """Current time in whole milliseconds, never rounded up into the future."""
-    return int(time.time() * 1000) / 1000
+    """Current time in whole seconds, never rounded up into the future."""
+    return int(time.time())
 
 
 def _recovery_period_error(data):
@@ -3535,7 +3509,7 @@ def _restore_source(source):
         spec = target["timespec"] or {}
         when = spec.get("seconds")
         if isinstance(when, (int, float)):
-            when += (spec.get("nanos") or 0) / 1e9
+            when += (spec.get("nanoseconds") or 0) / 1e9
     else:
         when = target.get("timestamp")
     earliest = _recovery_details(cluster).get("earliestRecoverableTime")
@@ -3547,15 +3521,7 @@ def _restore_source(source):
     return cluster, None
 
 
-# ---------------------------------------------------------------------------
-# Multi-Region properties
-#
-# Two layouts: two Regions plus a witness, and (since 2026-12-17) three full
-# Regions, selected with multiRegionEnabled and no witness. The errors and a
-# lone three-Region cluster's PENDING_SETUP were measured on Aurora DSQL,
-# eu-central-1 2026-12-23. That it turns ACTIVE once all three clusters list
-# each other comes from the AWS documentation. Peers share no data here.
-# ---------------------------------------------------------------------------
+# --- Multi-Region properties (measured 2026-12-23; ACTIVE once three peers list each other, per AWS docs) ---
 
 _THREE_REGION_PEERS = 3
 
@@ -3965,8 +3931,7 @@ def _create_cluster(data):
         # background; without one the cluster is metadata-only ACTIVE.
         "status": "CREATING" if has_backend else "ACTIVE",
         "creationTime": int(time.time()),
-        # AWS creates clusters with deletion protection ON by default. A restored
-        # cluster takes every setting the request leaves out from its source.
+        # On by default; a restore takes what the request omits from its source.
         "deletionProtectionEnabled": bool(
             data.get("deletionProtectionEnabled", source.get("deletionProtectionEnabled", True))),
         "encryptionDetails": (
@@ -4040,8 +4005,7 @@ def _lifecycle_response(cluster, status):
     })
 
 
-# UpdateCluster members other than recoveryPeriodInDays, with the names the
-# service gives them in a fieldList.
+# UpdateCluster members a deleted cluster refuses, with their fieldList names.
 _LIVE_ONLY_MEMBERS = {
     "deletionProtectionEnabled": "deletion-protection-enabled",
     "kmsEncryptionKey": "kms-encryption-key",
@@ -4076,8 +4040,7 @@ def _update_cluster(identifier, data):
     deleted = None if cluster else _deleted_cluster(identifier)
     if not cluster and not deleted:
         return _not_found(identifier)
-    # Every member is checked before any is applied; an update without members
-    # is accepted.
+    # Every member is checked before any is applied.
     err = _recovery_period_error(data) or _metric_groups_error(data)
     if err:
         return err
@@ -4139,8 +4102,7 @@ def _delete_cluster(identifier, query_params):
         _remove_container(identifier)
     resp = _lifecycle_response(cluster, "DELETING")
     if cluster.get("recoveryPeriodInDays"):
-        # Recoverable: the record stays, with its tags, until the period is
-        # over. The live service shows DELETING for about two minutes first.
+        # The record and its tags stay until the recovery period is over.
         kept = {k: v for k, v in cluster.items()
                 if k != "policy" and not k.startswith(("_backend", "_has_backend"))}
         _deleted_clusters[identifier] = {

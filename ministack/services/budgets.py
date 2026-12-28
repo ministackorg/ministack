@@ -219,6 +219,14 @@ def _find_notification_entry(budget_name: str, notification: dict):
     return None
 
 
+def _normalize_limit(budget: dict):
+    # A real account (us-east-1, 2026-12-11) described a limit created as "1" as "1.0".
+    limit = budget.get("BudgetLimit")
+    amount = limit.get("Amount") if isinstance(limit, dict) else None
+    if isinstance(amount, str) and amount.isdigit():
+        limit["Amount"] = f"{amount}.0"
+
+
 def _calculated_spend(budget: dict) -> dict:
     # No billing engine: always AWS's documented "no spend recorded yet" shape.
     unit = None
@@ -231,7 +239,7 @@ def _calculated_spend(budget: dict) -> dict:
             first = next(iter(planned.values()))
             if isinstance(first, dict):
                 unit = first.get("Unit")
-    return {"ActualSpend": {"Amount": "0", "Unit": unit or "USD"}}
+    return {"ActualSpend": {"Amount": "0.0", "Unit": unit or "USD"}}
 
 
 # AWS Budgets API Reference, Budget.TimePeriod: an omitted End always defaults
@@ -353,6 +361,7 @@ def _create_budget(data):
             return _err_invalid("Each ResourceTag must have Key and Value")
 
     stored_budget = copy.deepcopy(budget)
+    _normalize_limit(stored_budget)
     _apply_time_period_defaults(stored_budget)
     _apply_cost_type_defaults(stored_budget)
     stored_budget["CalculatedSpend"] = _calculated_spend(stored_budget)
@@ -399,6 +408,7 @@ def _update_budget(data):
         return _err_notfound(f"Unable to update budget: {budget_name} - the budget doesn't exist.")
 
     stored_budget = copy.deepcopy(new_budget)
+    _normalize_limit(stored_budget)
     stored_budget.setdefault("TimePeriod", copy.deepcopy(_budgets[budget_name].get("TimePeriod")))
     _apply_time_period_defaults(stored_budget)
     _apply_cost_type_defaults(stored_budget)

@@ -1679,6 +1679,14 @@ def _delete_security_group(p):
 def _describe_security_groups(p):
     filter_ids = _parse_member_list(p, "GroupId")
     filters = _parse_filters(p)
+    # GroupName addresses the default VPC only (botocore DescribeSecurityGroups).
+    for name in _parse_member_list(p, "GroupName"):
+        match = next((g["GroupId"] for g in _security_groups.values()
+                      if g.get("GroupName") == name and g.get("VpcId") == _DEFAULT_VPC_ID), None)
+        if match is None:
+            return _error("InvalidGroup.NotFound",
+                          f"The security group '{name}' does not exist in default VPC '{_DEFAULT_VPC_ID}'", 400)
+        filter_ids.append(match)
     if filter_ids:
         for gid in filter_ids:
             if gid in _security_groups:
