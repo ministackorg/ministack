@@ -7664,7 +7664,8 @@ _COGNITO_USER_POOL_UPDATABLE = {
             "RequireNumbers": True,
             "RequireSymbols": True,
             "TemporaryPasswordValidityDays": 7,
-        }
+        },
+        "SignInPolicy": {"AllowedFirstAuthFactors": ["PASSWORD"]},
     },
     "DeletionProtection": "INACTIVE",
     "AutoVerifiedAttributes": [],
@@ -7728,7 +7729,7 @@ def _cognito_user_pool_create(logical_id, props, stack_name):
 
 
 def _cognito_user_pool_software_token_mfa(pid, old_props, new_props):
-    """Apply an EnabledMfas change through SetUserPoolMfaConfig. EnabledMfas
+    """Apply an EnabledMfas change. EnabledMfas
     (what CDK emits for mfaSecondFactor) maps onto the per method config
     blocks GetUserPoolMfaConfig reports. Only the software token block
     carries an Enabled flag in the API model; SMS and email configs are
@@ -7743,11 +7744,9 @@ def _cognito_user_pool_software_token_mfa(pid, old_props, new_props):
     now = "SOFTWARE_TOKEN_MFA" in (new_props.get("EnabledMfas") or [])
     if was == now:
         return
-    status, _, body = _cognito._set_user_pool_mfa_config({
-        "UserPoolId": pid, "SoftwareTokenMfaConfiguration": {"Enabled": now},
-    })
-    if status >= 400:
-        raise ValueError(f"AWS::Cognito::UserPool EnabledMfas update failed: {body!r}")
+    # Not through SetUserPoolMfaConfig: it replaces the whole MFA configuration.
+    pool = _cognito._user_pools[pid]
+    pool["SoftwareTokenMfaConfiguration"] = {"Enabled": now}
 
 
 def _declared_or_default(old_props, new_props, defaults):
@@ -7816,9 +7815,16 @@ def _cognito_user_pool_update(physical_id, old_props, new_props, stack_name,
     # A dropped UserPoolTier keeps the pool's plan, as an UpdateUserPool without it does.
     if "UserPoolTier" in new_props:
         payload["UserPoolTier"] = new_props["UserPoolTier"]
+    policies = payload.get("Policies")
+    if policies is not None and not policies.get("SignInPolicy") and (old_props.get("Policies") or {}).get("SignInPolicy"):
+        # UpdateUserPool keeps a sign-in policy the request leaves out.
+        default = _COGNITO_USER_POOL_UPDATABLE["Policies"]["SignInPolicy"]
+        payload["Policies"] = {**policies, "SignInPolicy": copy.deepcopy(default)}
     if payload:
         payload["UserPoolId"] = physical_id
-        status, _, body = _cognito._update_user_pool(payload)
+        # A template can require MFA on an existing pool, and its passkey
+        # settings are not modelled, so the API's MFA checks do not apply.
+        status, _, body = _cognito._update_user_pool(payload, check_mfa=False)
         if status >= 400:
             raise ValueError(f"AWS::Cognito::UserPool update failed: {body!r}")
 

@@ -42363,3 +42363,45 @@ def test_cfn_budgets_budget_time_period_accepts_epoch_seconds_and_dates(cfn):
         assert period["End"].year == 2087
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_updates_a_cognito_pool_with_required_mfa(cognito_idp, cfn):
+    """A stack still turns required MFA on, and updates such a pool whatever its first factors are."""
+    name = "cfn-required-mfa"
+    totp = {"Enabled": True}
+    first_factors = {"PasswordPolicy": {"MinimumLength": 8},
+                     "SignInPolicy": {"AllowedFirstAuthFactors": ["PASSWORD", "WEB_AUTHN"]}}
+
+    def template(**props):
+        return json.dumps({"AWSTemplateFormatVersion": "2010-09-09", "Resources": {
+            "Pool": {"Type": "AWS::Cognito::UserPool", "Properties": {"UserPoolName": name, **props}}},
+            "Outputs": {"Id": {"Value": {"Ref": "Pool"}}}})
+
+    def update(**props):
+        cfn.update_stack(StackName=name, TemplateBody=template(**props))
+        return _wait_stack(cfn, name)["StackStatus"]
+
+    required = {"MfaConfiguration": "ON", "EnabledMfas": ["SOFTWARE_TOKEN_MFA"],
+                "Policies": first_factors}
+    cfn.create_stack(StackName=name, TemplateBody=template(Policies=first_factors))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE"
+        pid = stack["Outputs"][0]["OutputValue"]
+        # Single factor passkeys, which the API refuses here. They stay when a stack changes EnabledMfas.
+        webauthn = {"RelyingPartyId": "localhost", "FactorConfiguration": "SINGLE_FACTOR"}
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, WebAuthnConfiguration=webauthn)
+        assert update(**required) == "UPDATE_COMPLETE"
+        config = cognito_idp.get_user_pool_mfa_config(UserPoolId=pid)
+        config.pop("ResponseMetadata")
+        assert config == {
+            "MfaConfiguration": "ON", "SoftwareTokenMfaConfiguration": totp, "WebAuthnConfiguration": webauthn}
+        assert update(**required, UserPoolTags={"a": "b"}) == "UPDATE_COMPLETE"
+        for policies in ({"PasswordPolicy": {"MinimumLength": 9}}, {}, None):
+            assert update(Policies=first_factors) == "UPDATE_COMPLETE"
+            assert update(**({} if policies is None else {"Policies": policies})) == "UPDATE_COMPLETE"
+            described = cognito_idp.describe_user_pool(UserPoolId=pid)["UserPool"]["Policies"]
+            assert described["SignInPolicy"] == {"AllowedFirstAuthFactors": ["PASSWORD"]}
+    finally:
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)

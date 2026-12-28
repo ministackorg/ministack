@@ -3167,8 +3167,33 @@ def _user_pool_tier(pool: dict) -> str:
     return tier
 
 
+def _first_auth_factors(policies) -> list:
+    return ((policies or {}).get("SignInPolicy") or {}).get("AllowedFirstAuthFactors") or ["PASSWORD"]
+
+
+def _sign_in_policy_error(policies, mfa: str, webauthn):
+    """Refuse a sign-in policy without PASSWORD, or with first factors the required MFA rules out; else None."""
+    factors = set(_first_auth_factors(policies))
+    if mfa != "ON":
+        message = None if "PASSWORD" in factors else (
+            "Password should be configured as one of the allowed first auth factors.")
+    elif "PASSWORD" not in factors:
+        message = "Password needs to be enabled as one of the authFactor if MFA is enabled."
+    elif factors - {"PASSWORD", "WEB_AUTHN"}:
+        message = _OTP_FACTOR_WITH_MFA
+    elif "WEB_AUTHN" in factors and not _webauthn_is_multi_factor(webauthn):
+        message = "WEB_AUTHN cannot be used as an auth factor when MFA is enabled if not configured for MFA."
+    else:
+        message = None
+    return error_response_json("InvalidParameterException", message, 400) if message else None
+
+
+_OTP_FACTOR_WITH_MFA = "Only PASSWORD and WEB_AUTHN (if configured) can be enabled as an auth factor if MFA is enabled."
+
+
 def _user_pool_tier_error(tier, add_ons, policies, current=None, cimd=False):
-    """Refuse an unknown tier or a feature it lacks (threat protection on ESSENTIALS, password history on LITE)."""
+    """Refuse an unknown tier or a feature it lacks: threat protection on ESSENTIALS, password history and first
+    factors other than PASSWORD on LITE."""
     if tier not in _USER_POOL_TIERS:
         return error_response_json(
             "InvalidParameterException",
@@ -3180,6 +3205,8 @@ def _user_pool_tier_error(tier, add_ons, policies, current=None, cimd=False):
         feature = _CIMD_FEATURE
     elif tier == "LITE" and ((policies or {}).get("PasswordPolicy") or {}).get("PasswordHistorySize"):
         feature = "Password History"
+    elif tier == "LITE" and set(_first_auth_factors(policies)) - {"PASSWORD"}:
+        feature = "Passwordless Sign-In"
     else:
         return None
     # A plan change the pool's features rule out has its own error code.
@@ -3257,7 +3284,9 @@ def _create_user_pool(data):
                 "InvalidParameterException",
                 "Required custom attributes are not supported.", 400)
     tier = _user_pool_tier(data)
-    err = _user_pool_tier_error(tier, data.get("UserPoolAddOns"), data.get("Policies"))
+    # What AWS says to first factors that clash with MFA required at creation is not known.
+    err = (_user_pool_tier_error(tier, data.get("UserPoolAddOns"), data.get("Policies"))
+           or _sign_in_policy_error(data.get("Policies"), "OFF", None))
     if err:
         return err
 
@@ -3362,7 +3391,13 @@ def _list_user_pools(data):
     return json_response(resp)
 
 
-def _update_user_pool(data):
+def _with_sign_in_policy(policies, current) -> dict:
+    """*policies* with the SignInPolicy they leave out: that of *current*, else PASSWORD alone."""
+    return {**(policies or {}), "SignInPolicy": {"AllowedFirstAuthFactors": _first_auth_factors(
+        policies if (policies or {}).get("SignInPolicy") else current)}}
+
+
+def _update_user_pool(data, check_mfa=True):
     pid = data.get("UserPoolId")
     pool, err = _resolve_pool(pid)
     if err:
@@ -3377,11 +3412,22 @@ def _update_user_pool(data):
         data.get("UserAttributeUpdateSettings", pool.get("UserAttributeUpdateSettings")))
     if err:
         return err
+    policies = (_with_sign_in_policy(data["Policies"], pool.get("Policies")) if "Policies" in data
+                else pool.get("Policies"))
     # An omitted tier keeps the pool's plan; omitted add-ons stay out of the check, AWS resets them.
     current = _user_pool_tier(pool)
+    # A pool saved by an older version may have first factors that are refused now. It can still be updated otherwise.
+    sends_factors = bool((data.get("Policies") or {}).get("SignInPolicy"))
+    checked = policies if sends_factors or data.get("UserPoolTier", current) != current else {
+        **(policies or {}), "SignInPolicy": None}
     err = _user_pool_tier_error(data.get("UserPoolTier", current), data.get("UserPoolAddOns"),
-                                data.get("Policies", pool.get("Policies")), current,
-                                cimd=bool(pool.get("_cimd_policies")))
+                                checked, current, cimd=bool(pool.get("_cimd_policies")))
+    if not err and check_mfa and data.get("MfaConfiguration") == "ON" and pool.get("MfaConfiguration") != "ON":
+        err = error_response_json("InvalidParameterException",
+                                  "Cannot turn MFA functionality ON, once the user pool has been created.", 400)
+    if not err and sends_factors:
+        mfa = data.get("MfaConfiguration", pool.get("MfaConfiguration")) if check_mfa else "OFF"
+        err = _sign_in_policy_error(policies, mfa, pool.get("WebAuthnConfiguration"))
     if err:
         return err
     updatable = {
@@ -3400,6 +3446,8 @@ def _update_user_pool(data):
     for k in updatable:
         if k in data:
             pool[k] = data[k]
+    if "Policies" in data:
+        pool["Policies"] = policies
     if data.get("PoolName"):
         pool["Name"] = data["PoolName"]
     if "EmailConfiguration" in data:
@@ -3482,6 +3530,7 @@ def _pool_out(pool: dict) -> dict:
     _ensure_schema_attributes(pool)
     output = {k: v for k, v in pool.items() if not k.startswith("_")}
     output["UserPoolTier"] = _user_pool_tier(pool)
+    output["Policies"] = _with_sign_in_policy(pool.get("Policies"), None)
     if "EmailConfiguration" in output:
         output["EmailConfiguration"] = _email_configuration_out(
             output["EmailConfiguration"]
@@ -8569,6 +8618,10 @@ def _linked_username_for_federation(pool, provider_name, name_id, user_attrs):
 
 
 
+_MFA_CONFIG_BLOCKS = ("SmsMfaConfiguration", "SoftwareTokenMfaConfiguration", "EmailMfaConfiguration",
+                      "WebAuthnConfiguration")
+
+
 def _get_user_pool_mfa_config(data):
     # https://docs.aws.amazon.com/cognito-user-identity-pools/latest/APIReference/API_GetUserPoolMfaConfig.html
     # A configuration that was never set is absent from the response rather than
@@ -8579,8 +8632,7 @@ def _get_user_pool_mfa_config(data):
     if err:
         return err
     resp = {"MfaConfiguration": pool.get("MfaConfiguration", "OFF")}
-    for key in ("SmsMfaConfiguration", "SoftwareTokenMfaConfiguration",
-                "EmailMfaConfiguration", "WebAuthnConfiguration"):
+    for key in _MFA_CONFIG_BLOCKS:
         # `is not None`, not truthiness: a caller turning software-token MFA
         # off sends an empty object — `enabled = false` serialises with the
         # false field omitted — and that is a value it set, not a field it left
@@ -8649,38 +8701,79 @@ def _apply_mfa_preference(user: dict, data: dict):
             user["_preferred_mfa"] = ""
 
 
+_USER_VERIFICATIONS = ("preferred", "required")
+_WEBAUTHN_FACTOR_CONFIGURATIONS = ("MULTI_FACTOR_WITH_USER_VERIFICATION", "SINGLE_FACTOR")
+
+
+def _webauthn_is_multi_factor(config) -> bool:
+    return (config or {}).get("FactorConfiguration") == "MULTI_FACTOR_WITH_USER_VERIFICATION"
+
+
+def _webauthn_configuration_error(config: dict):
+    """The error for a WebAuthnConfiguration AWS refuses, or None."""
+    rp_id = config.get("RelyingPartyId")
+    message = None
+    if rp_id is not None and not 1 <= len(rp_id) <= 127:
+        bound = "less than or equal to 127" if rp_id else "greater than or equal to 1"
+        message = (f"1 validation error detected: Value '{rp_id}' at 'webAuthnConfiguration.relyingPartyId' failed to "
+                   f"satisfy constraint: Member must have length {bound}")
+    for key, member, allowed in (
+            ("UserVerification", "userVerification", _USER_VERIFICATIONS),
+            ("FactorConfiguration", "factorConfiguration", _WEBAUTHN_FACTOR_CONFIGURATIONS)):
+        if not message and key in config and config[key] not in allowed:
+            message = (f"1 validation error detected: Value '{config[key]}' at 'webAuthnConfiguration.{member}' failed "
+                       f"to satisfy constraint: Member must satisfy enum value set: [{', '.join(allowed)}]")
+    if not message and rp_id:
+        if not re.fullmatch(r"[A-Za-z0-9.-]+", rp_id):
+            message = "RelyingPartyId contains invalid characters"
+        # Only single labels are recognized as public suffixes; AWS checks the whole list.
+        elif "." not in rp_id and rp_id.lower() != "localhost":
+            message = "RelyingPartyId must not be part of public-suffix-list"
+    return error_response_json("InvalidParameterException", message, 400) if message else None
+
+
 def _set_user_pool_mfa_config(data):
+    """Replace the pool's whole MFA configuration: what the request leaves out, or sends as null, is unset."""
     pid = data.get("UserPoolId")
     pool, err = _resolve_pool(pid)
     if err:
         return err
-    if "SmsMfaConfiguration" in data:
-        pool["SmsMfaConfiguration"] = data["SmsMfaConfiguration"]
-    if "SoftwareTokenMfaConfiguration" in data:
-        pool["SoftwareTokenMfaConfiguration"] = data["SoftwareTokenMfaConfiguration"]
-    if "EmailMfaConfiguration" in data:
-        pool["EmailMfaConfiguration"] = data["EmailMfaConfiguration"]
-    if "WebAuthnConfiguration" in data:
-        pool["WebAuthnConfiguration"] = data["WebAuthnConfiguration"]
-    if "MfaConfiguration" in data:
-        pool["MfaConfiguration"] = data["MfaConfiguration"]
-    pool["LastModifiedDate"] = _now_epoch()
-    resp = {"MfaConfiguration": pool.get("MfaConfiguration", "OFF")}
-    for key in ("SmsMfaConfiguration", "SoftwareTokenMfaConfiguration",
-                "EmailMfaConfiguration", "WebAuthnConfiguration"):
-        # `is not None`, not truthiness: a caller turning software-token MFA
-        # off sends an empty object — `enabled = false` serialises with the
-        # false field omitted — and that is a value it set, not a field it left
-        # unset. Dropping it makes the caller re-send the change on every run.
-        value = pool.get(key)
-        if value is None:
-            continue
-        if key == "SoftwareTokenMfaConfiguration":
-            value = {"Enabled": bool(value.get("Enabled", False))}
-        elif not value:
-            continue
-        resp[key] = value
-    return json_response(resp)
+    mfa = "OFF" if data.get("MfaConfiguration") is None else data["MfaConfiguration"]
+    config = {key: data[key] for key in _MFA_CONFIG_BLOCKS if data.get(key) is not None}
+    webauthn = config.get("WebAuthnConfiguration")
+    if webauthn is not None:
+        webauthn = {k: v for k, v in webauthn.items() if v is not None}
+        err = _webauthn_configuration_error(webauthn)
+        if err:
+            return err
+        webauthn = config["WebAuthnConfiguration"] = {"FactorConfiguration": "SINGLE_FACTOR", **webauthn}
+    message = None
+    factors = _first_auth_factors(pool.get("Policies"))
+    sms, email = config.get("SmsMfaConfiguration"), config.get("EmailMfaConfiguration")
+    # What AWS answers for a pool that can send SMS or email is not known, so those are not checked further.
+    no_sms_sender = not any((c or {}).get("SnsCallerArn") for c in (
+        (sms or {}).get("SmsConfiguration"), pool.get("SmsConfiguration")))
+    no_email_sender = _email_configuration_out(pool.get("EmailConfiguration"))["EmailSendingAccount"] == "COGNITO_DEFAULT"
+    if sms is not None and no_sms_sender:
+        message = "Invalid SMS MFA configuration given, external id and a valid caller arn are required."
+    elif mfa == "OFF" and ("SoftwareTokenMfaConfiguration" in config or (email is not None and no_email_sender)):
+        message = "Invalid MFA configuration given, can't turn off MFA and configure an MFA together."
+    elif email is not None and no_email_sender:
+        message = ("Cannot set EmailMfaConfiguration when user pool EmailConfiguration contains an EmailSendingAccount "
+                   "of COGNITO_DEFAULT. Update the value of EmailSendingAccount.")
+    elif mfa != "OFF" and not config.keys() - {"WebAuthnConfiguration"}:
+        message = "Invalid MFA Configuration given. SMS MFA, Email MFA, or Software Token MFA must be enabled."
+    elif mfa == "ON" and set(factors) - {"PASSWORD", "WEB_AUTHN"}:
+        message = _OTP_FACTOR_WITH_MFA
+    elif mfa == "ON" and "WEB_AUTHN" in factors and not _webauthn_is_multi_factor(webauthn):
+        message = ("Cannot set WebAuthn factor configuration to SINGLE_FACTOR if MFA is required and WebAuthn is an "
+                   "allowed first auth factor.")
+    if message:
+        return error_response_json("InvalidParameterException", message, 400)
+    for key in _MFA_CONFIG_BLOCKS:
+        pool.pop(key, None)
+    pool.update(config, MfaConfiguration=mfa, LastModifiedDate=_now_epoch())
+    return _get_user_pool_mfa_config({"UserPoolId": pid})
 
 
 # Session string (from AssociateSoftwareToken) -> pending TOTP secret, for the
@@ -8872,9 +8965,7 @@ _SUPPORTED_FIRST_AUTH_FACTORS = ("PASSWORD", "EMAIL_OTP")
 def _available_first_auth_factors(pool):
     """Resolve the first-factor choices for choice-based sign-in from
     Policies.SignInPolicy.AllowedFirstAuthFactors (default ["PASSWORD"])."""
-    factors = ((pool.get("Policies") or {}).get("SignInPolicy") or {}).get(
-        "AllowedFirstAuthFactors") or ["PASSWORD"]
-    factors = [f for f in factors if f in _SUPPORTED_FIRST_AUTH_FACTORS]
+    factors = [f for f in _first_auth_factors(pool.get("Policies")) if f in _SUPPORTED_FIRST_AUTH_FACTORS]
     # AWS forbids OTP factors when MFA is required, restricting the choice to passwords.
     if pool.get("MfaConfiguration") == "ON":
         factors = [f for f in factors if f == "PASSWORD"]
