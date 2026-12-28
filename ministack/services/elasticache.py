@@ -38,7 +38,10 @@ import ipaddress
 import logging
 import os
 import re
+import secrets
+import ssl
 import tarfile
+import tempfile
 import time
 from urllib.parse import parse_qs
 from xml.sax.saxutils import escape as xml_escape
@@ -2661,9 +2664,58 @@ def _spawn_serverless_container(name, engine, full_version, host_port, labels, w
     return address, port, container.id
 
 
-def _acl_setuser(user, deny=()):
+def _auth_enabled():
+    from ministack.app import AUTH
+    return bool(AUTH)
+
+
+_serverless_iam_proxies: dict = {}
+_serverless_iam_passwords: dict = {}
+
+
+def _stop_serverless_iam_proxy(account_id, region, name):
+    proxy = _serverless_iam_proxies.pop((account_id, region, name), None)
+    if proxy is not None:
+        proxy.close()
+
+
+def _serverless_iam_user_names(account_id, region, group_id):
+    if not group_id:
+        return set()
+    group = _user_groups.get_scoped(account_id, region, group_id) or {}
+    names = set()
+    for uid in group.get("UserIds", []):
+        user = _users.get_scoped(account_id, region, uid)
+        if user and user.get("Authentication", {}).get("Type") == "iam" and _engine_user_name_ok(user):
+            names.add(user.get("UserName") or user["UserId"])
+    return names
+
+
+def _build_serverless_ssl_contexts(address):
+    from ministack.core.x509_utils import sign_leaf_certificate
+
+    ca_pem, ca_key = _ensure_serverless_ca()
+    candidates = ("localhost", _MINISTACK_HOST, address, "127.0.0.1", "::1")
+    dns_names = [n for n in dict.fromkeys(candidates) if n and not _is_ip(n)]
+    ips = [n for n in dict.fromkeys(candidates) if n and _is_ip(n)]
+    cert_pem, key_pem, _pub = sign_leaf_certificate(
+        ca_pem, ca_key, common_name=dns_names[0], san_dns=dns_names, san_ips=ips,
+    )
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.NamedTemporaryFile("w", suffix=".pem") as cf, tempfile.NamedTemporaryFile("w", suffix=".pem") as kf:
+        cf.write(cert_pem)
+        cf.flush()
+        kf.write(key_pem)
+        kf.flush()
+        server_ctx.load_cert_chain(cf.name, kf.name)
+    upstream_ctx = ssl.create_default_context(cadata=ca_pem)
+    return server_ctx, upstream_ctx
+
+
+def _acl_setuser(user, deny=(), *, auth_enabled=None, iam_password=None):
     """ACL SETUSER for an ElastiCache user: its access string, then its passwords (stored hashed).
-    An iam user's token is not checked, as with AUTH=false elsewhere."""
+    With AUTH=true, an iam user never gets nopass: it gets the proxy's internal password hash when
+    fronted by the IAM auth proxy, or resetpass otherwise (failing closed)."""
     tokens = _acl_split(user.get("AccessString", ""))  # as stored: NBSP stays inside a pattern
     # A string without channel rules gets all channels (real AWS, us-west-2: "on ~* +@all" is
     # "user app on ... ~* &* +@all" on the engine); reset alone would leave none. A string with a
@@ -2682,8 +2734,14 @@ def _acl_setuser(user, deny=()):
         else:
             rules.append(token)
     rules += deny
-    if user.get("Authentication", {}).get("Type") == "password" and user.get("_PasswordHashes"):
+    auth_type = user.get("Authentication", {}).get("Type")
+    if auth_type == "password" and user.get("_PasswordHashes"):
         rules += [f"#{h}" for h in user["_PasswordHashes"]]
+    elif auth_type == "iam" and (_auth_enabled() if auth_enabled is None else auth_enabled):
+        if iam_password:
+            rules.append(f"#{hashlib.sha256(iam_password.encode()).hexdigest()}")
+        else:
+            rules.append("resetpass")
     else:
         rules.append("nopass")
     return ["ACL", "SETUSER", user.get("UserName") or user["UserId"], *rules]
@@ -2702,7 +2760,7 @@ def _engine_user_name_ok(user):
     return bool(re.fullmatch(r"[^\s\x00-\x1f\x7f]+", user.get("UserName") or user.get("UserId") or ""))
 
 
-def _user_group_acl_commands(account_id, region, group_ids, deny=()):
+def _user_group_acl_commands(account_id, region, group_ids, deny=(), *, auth_enabled=None, iam_password=None):
     """The engine ACL for a cache with user groups: the groups' users, then `default` last. Groups
     without a user named default turn it off (AWS RBAC docs: attaching a Valkey user group disables it)."""
     if not any(group_ids or []):
@@ -2716,8 +2774,10 @@ def _user_group_acl_commands(account_id, region, group_ids, deny=()):
                            u.get("UserId"))
     users = [u for u in users if _engine_user_name_ok(u)]
     default = next((u for u in users if u.get("UserName") == "default"), None)
-    commands = [_acl_setuser(u, deny) for u in users if u.get("UserName") != "default"]
-    commands.append(_acl_setuser(default, deny) if default else ["ACL", "SETUSER", "default", "reset", "&*"])
+    commands = [_acl_setuser(u, deny, auth_enabled=auth_enabled, iam_password=iam_password)
+                for u in users if u.get("UserName") != "default"]
+    commands.append(_acl_setuser(default, deny, auth_enabled=auth_enabled, iam_password=iam_password)
+                    if default else ["ACL", "SETUSER", "default", "reset", "&*"])
     return commands
 
 
@@ -2727,14 +2787,17 @@ _ACL_DENY = ("-acl|setuser", "-acl|deluser", "-acl|load", "-acl|save", "-config"
 _ACL_DENY_V6 = ("-acl", "-config")
 
 
-def _engine_acl(rg, account_id, region):
+def _engine_acl(rg, account_id, region, *, auth_enabled=None, iam_password=None):
     """The ACL file of a replication group's engines: the groups' users only, or, with no group
     attached, `default` open or with the AUTH tokens. None for Redis below 6, which has no ACL."""
     major = (rg.get("EngineVersion") or "7").split(".")[0]
     if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 6:
         return None
     deny = _ACL_DENY_V6 if rg.get("Engine") == "redis" and major.isdigit() and int(major) < 7 else _ACL_DENY
-    commands = _user_group_acl_commands(account_id, region, rg.get("UserGroupIds"), deny)
+    commands = _user_group_acl_commands(
+        account_id, region, rg.get("UserGroupIds"), deny,
+        auth_enabled=auth_enabled, iam_password=iam_password,
+    )
     if not commands:
         tokens = [] if rg.get("_auth_optional") else rg.get("_auth_tokens") or []
         commands = [["ACL", "SETUSER", "default", "reset", "on", "~*", "&*", "+@all",
@@ -2811,6 +2874,10 @@ def _start_serverless_container(record, account_id, region, wait=True):
     """Start ``record``'s container and publish its endpoint, unless the cache
     was deleted meanwhile — then the container is removed instead."""
     name = record["ServerlessCacheName"]
+    key = (account_id, region, name)
+    use_iam_proxy = _auth_enabled() and bool(record.get("UserGroupId"))
+    if use_iam_proxy:
+        _serverless_iam_passwords.setdefault(key, secrets.token_urlsafe(32))
     acl = _serverless_acl(record, account_id, region)
     address, port, cid = _spawn_serverless_container(
         name=_serverless_container_name(account_id, region, name),
@@ -2826,14 +2893,38 @@ def _start_serverless_container(record, account_id, region, wait=True):
         wait=wait,
         **({"acl": acl} if acl != _OPEN_DEFAULT_ACL else {}),
     )
+    endpoint_port = port
+    proxy = None
+    if use_iam_proxy:
+        from ministack.core.elasticache_iam import ElastiCacheIamAuthProxy
+
+        server_ctx, upstream_ctx = _build_serverless_ssl_contexts(address)
+        proxy = ElastiCacheIamAuthProxy(
+            upstream_host=address,
+            upstream_port=port,
+            cache_name=name,
+            region=region,
+            account_id=account_id,
+            iam_users=lambda: _serverless_iam_user_names(account_id, region, record.get("UserGroupId")),
+            iam_password=_serverless_iam_passwords[key],
+            server_ssl_context=server_ctx,
+            upstream_ssl_context=upstream_ctx,
+            bind_host="0.0.0.0",
+        )
+        endpoint_port = proxy.start()
     with resource_lock("elasticache-serverless", f"{account_id}/{region}/{name}"):
         orphaned = _serverless_caches.get_scoped(account_id, region, name) is not record
         if not orphaned:
+            if proxy is not None:
+                _stop_serverless_iam_proxy(account_id, region, name)
+                _serverless_iam_proxies[key] = proxy
             record["_docker_container_id"] = cid
-            record["Endpoint"] = {"Address": address, "Port": port}
-            record["ReaderEndpoint"] = {"Address": address, "Port": port}
+            record["Endpoint"] = {"Address": address, "Port": endpoint_port}
+            record["ReaderEndpoint"] = {"Address": address, "Port": endpoint_port}
             record["Status"] = "available"
     if orphaned:
+        if proxy is not None:
+            proxy.close()
         _teardown_containers(_get_docker(), [cid])
     elif _serverless_acl(record, account_id, region) != acl:  # users or groups changed while it started
         _apply_serverless_acl(record, account_id, region)
@@ -2844,8 +2935,11 @@ def _serverless_acl(record, account_id, region):
     `default` open when no group is attached."""
     if not record.get("UserGroupId"):
         return _OPEN_DEFAULT_ACL
+    key = (account_id, region, record["ServerlessCacheName"])
+    iam_password = _serverless_iam_passwords.get(key)
     return _engine_acl({"Engine": record["Engine"], "EngineVersion": record.get("FullEngineVersion") or "7",
-                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region) or _OPEN_DEFAULT_ACL
+                        "UserGroupIds": [record["UserGroupId"]]}, account_id, region,
+                       iam_password=iam_password) or _OPEN_DEFAULT_ACL
 
 
 def _apply_serverless_acl(record, account_id, region):
@@ -3113,6 +3207,8 @@ def _delete_serverless_cache(p):
             return _error("ServerlessCacheNotFoundFault", f"Serverless cache {name} not found.", 404)
         del _serverless_caches[name]
         cache["Status"] = "deleting"
+    _stop_serverless_iam_proxy(account_id, region, name)
+    _serverless_iam_passwords.pop((account_id, region, name), None)
     docker_client = _get_docker()
     if docker_client:
         # By id and by name: a delete during provisioning has no id to go on yet.
