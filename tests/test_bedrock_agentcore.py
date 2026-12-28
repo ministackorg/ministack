@@ -1632,3 +1632,18 @@ def test_cfn_agentcore_runtime_vpc_network_and_code_artifact():
                                   "securityGroups": ["sg-0123456789abcdef0"]}}
     finally:
         _cfn_delete(cfn, stack_name)
+
+
+def test_cfn_agentcore_runtime_failure_reason_and_timestamps():
+    """AWS capture (eu-north-1, 2026-12-28): FailureReason is "" on a READY runtime, timestamps carry nine digits."""
+    cfn = _client("cloudformation")
+    stack_name = f"cfn-rt-{_uuid_mod.uuid4().hex[:8]}"
+    outputs = dict(_RUNTIME_OUTPUTS, FailureReason={"Fn::GetAtt": ["Rt", "FailureReason"]})
+    stack, out = _cfn_stack(cfn, stack_name, {"Rt": _runtime_resource(name=f"rt_{_uuid_mod.uuid4().hex[:8]}")}, outputs)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        assert out.get("FailureReason", "") == ""
+        for key in ("CreatedAt", "LastUpdatedAt"):
+            assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z", out[key]), out[key]
+    finally:
+        _cfn_delete(cfn, stack_name)

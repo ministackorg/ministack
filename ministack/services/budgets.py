@@ -220,7 +220,7 @@ def _find_notification_entry(budget_name: str, notification: dict):
 
 
 def _normalize_limit(budget: dict):
-    # A real account (us-east-1, 2026-12-11) described a limit created as "1" as "1.0".
+    # A limit created as "1" reads back as "1.0" (AWS capture).
     limit = budget.get("BudgetLimit")
     amount = limit.get("Amount") if isinstance(limit, dict) else None
     if isinstance(amount, str) and amount.isdigit():
