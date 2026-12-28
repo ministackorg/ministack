@@ -10110,7 +10110,8 @@ def test_s3_upload_part_copy_from_another_accounts_bucket(copy_across_accounts):
     old = owner.put_object(Bucket=src, Key="k", Body=b"old")["VersionId"]
     owner.put_object(Bucket=src, Key="k", Body=b"new")
     _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:GetObjectVersion")
-    for source, body in (({"Bucket": src, "Key": "k"}, b"new"), ({"Bucket": src, "Key": "k", "VersionId": old}, b"old")):
+    for source, body in (({"Bucket": src, "Key": "k"}, b"new"),
+                         ({"Bucket": src, "Key": "k", "VersionId": old}, b"old")):
         upload_id = copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]
         part = copier.upload_part_copy(Bucket=dst, Key="multi", UploadId=upload_id, PartNumber=1, CopySource=source)
         copier.complete_multipart_upload(Bucket=dst, Key="multi", UploadId=upload_id, MultipartUpload={
@@ -10120,7 +10121,6 @@ def test_s3_upload_part_copy_from_another_accounts_bucket(copy_across_accounts):
 
 @pytest.mark.auth_contract
 @pytest.mark.parametrize("extra,copied", [
-    ((), set()),
     (("GetObjectTagging",), {"tagged"}),
     (("GetObjectVersionTagging",), {"tagged version"}),
     (("GetObjectAnnotation",), set()),
@@ -10173,6 +10173,36 @@ def test_s3_copy_object_into_another_accounts_bucket(copy_across_accounts):
     assert copier.get_object_tagging(Bucket=dst, Key="tagged")["TagSet"] == [{"Key": "a", "Value": "b"}]
     note = copier.get_object_annotation(Bucket=dst, Key="noted", AnnotationName="note")
     assert note["AnnotationPayload"].read() == b"abc"
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_inside_another_accounts_bucket(copy_across_accounts):
+    """Tags need the read and the write grant when both ends are in the other account's bucket."""
+    owner, copier, src, _ = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    request = {"Bucket": src, "Key": "copy", "CopySource": {"Bucket": src, "Key": "tagged"}}
+    for extra in ((), ("s3:GetObjectTagging",), ("s3:PutObjectTagging",)):
+        _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:PutObject", *extra)
+        assert _denied(copier.copy_object, **request), extra
+    _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:PutObject", "s3:GetObjectTagging",
+                   "s3:PutObjectTagging")
+    copier.copy_object(**request)
+    assert owner.get_object_tagging(Bucket=src, Key="copy")["TagSet"] == [{"Key": "a", "Value": "b"}]
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_of_an_object_its_acl_opens_to_another_account(copy_across_accounts):
+    """An object ACL's READ grant allows the copy, but does not cover the object's tags."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_bucket_ownership_controls(
+        Bucket=src, OwnershipControls={"Rules": [{"ObjectOwnership": "BucketOwnerPreferred"}]})
+    reader_id = copier.list_buckets()["Owner"]["ID"]
+    for key, tagging in (("plain", ""), ("tagged", "a=b")):
+        owner.put_object(Bucket=src, Key=key, Body=b"x", Tagging=tagging)
+        _grant_object_acl(owner, src, key, [(reader_id, "READ")])
+    copier.copy_object(Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "plain"})
+    assert copier.get_object(Bucket=dst, Key="copy")["Body"].read() == b"x"
+    assert _denied(copier.copy_object, Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"})
 
 
 # ---------------------------------------------------------------------------
