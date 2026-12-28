@@ -57,7 +57,7 @@ from xml.sax.saxutils import escape as _esc
 
 from defusedxml.ElementTree import fromstring
 
-from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.arn import Arn, ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake
 from ministack.core.iam_evaluator import (
     AmbiguousAccessKeyError,
@@ -8924,15 +8924,38 @@ _INVENTORY_OPTIONAL_FIELDS = {
     "ObjectLockRetainUntilDate", "ObjectLockMode", "ObjectLockLegalHoldStatus", "ObjectLockEventHoldStatus",
     "ObjectLockEventHoldDuration", "IntelligentTieringAccessTier", "BucketKeyStatus", "ChecksumAlgorithm",
     "ObjectAccessControlList", "ObjectOwner", "LifecycleExpirationDate", "IntelligentTieringReferenceDate"}
+# The children of each element, None for text.
+_INVENTORY_SCHEMA = {
+    "Id": None, "IsEnabled": None, "Filter": {"Prefix": None},
+    "Destination": {"S3BucketDestination": {
+        "AccountId": None, "Bucket": None, "Format": None, "Prefix": None,
+        "Encryption": {"SSE-S3": {}, "SSE-KMS": {"KeyId": None}}}},
+    "Schedule": {"Frequency": None}, "IncludedObjectVersions": None, "OptionalFields": {"Field": None}}
+# Not the rule for a new bucket: AWS also accepts the names that us-east-1 once allowed.
+_INVENTORY_DESTINATION_NAME_RE = re.compile(r"[a-zA-Z0-9.\-_]{3,255}")
+
+
+def _matches_inventory_schema(el, children: dict | None) -> bool:
+    """Whether el holds only known elements of the S3 namespace, each once except Field."""
+    if children is None:
+        return len(el) == 0
+    known = {f"{{{S3_NS}}}{name}": grandchildren for name, grandchildren in children.items()}
+    tags = [child.tag for child in el]
+    text = "".join([el.text or "", *(child.tail or "" for child in el)])
+    return (not text.strip() and ("Field" in children or len(set(tags)) == len(tags))
+            and all(child.tag in known and _matches_inventory_schema(child, known[child.tag]) for child in el))
 
 
 def _parse_inventory_configuration(root) -> dict | None:
     """The configuration as stored, or None when it does not match the schema."""
+    if root.tag != f"{{{S3_NS}}}InventoryConfiguration" or not _matches_inventory_schema(root, _INVENTORY_SCHEMA):
+        return None
     destination = _child(_child(root, "Destination"), "S3BucketDestination")
     optional_fields = _child(root, "OptionalFields")
     config = {
         "Id": _child_text(root, "Id"),
-        "IsEnabled": _child_text(root, "IsEnabled"),
+        "IsEnabled": {"true": "true", "1": "true", "false": "false", "0": "false"}.get(
+            _child_text(root, "IsEnabled").strip()),
         "Destination": {name: _child_text(destination, name) for name in ("Format", "AccountId", "Bucket", "Prefix")
                         if _child(destination, name) is not None},
         "Frequency": _child_text(_child(root, "Schedule"), "Frequency"),
@@ -8941,7 +8964,7 @@ def _parse_inventory_configuration(root) -> dict | None:
     if optional_fields is not None:
         config["OptionalFields"] = [el.text for el in optional_fields]
     if (not _CONFIG_ID_RE.fullmatch(config["Id"]) or len(config["Id"]) > 64
-            or config["IsEnabled"] not in ("true", "false")
+            or config["IsEnabled"] is None
             or config["Destination"].get("Format") not in ("CSV", "ORC", "Parquet")
             or "Bucket" not in config["Destination"] or not all(config["Destination"].values())
             or config["Frequency"] not in ("Daily", "Weekly")
@@ -8962,22 +8985,45 @@ def _parse_inventory_configuration(root) -> dict | None:
     return config
 
 
-def _inventory_destination_error(config: dict) -> tuple | None:
-    arn = config["Destination"]["Bucket"].split(":", 5)
-    if len(arn) != 6 or arn[0] != "arn" or not arn[5]:
+def _parse_inventory_arn(value: str) -> Arn | None:
+    try:
+        arn = parse_arn(value)
+    except ArnParseError:
+        return None
+    return arn if arn.partition and arn.service and arn.resource else None
+
+
+def _inventory_value_error(config: dict) -> tuple | None:
+    bucket = _parse_inventory_arn(config["Destination"]["Bucket"])
+    if bucket is None:
         return _error("InvalidS3DestinationBucket", "Invalid bucket ARN.", 400)
-    if arn[2] != "s3":
+    if bucket.service != "s3":
         return _error("InvalidS3DestinationBucket", "Bucket ARN must have the s3 service.", 400)
-    if not _BUCKET_NAME_RE.match(arn[5]):
-        return _error("InvalidS3DestinationBucket", f"Invalid Bucket Name: {arn[5]}", 400)
-    if config.get("KmsKeyId") and not config["KmsKeyId"].startswith("arn:"):
-        return _error("InvalidKmskeyId", "Invalid kms key id ARN.", 400)
+    if bucket.region:
+        return _error("InvalidS3DestinationBucket", "Bucket ARN should not specify a region.", 400)
+    if not _INVENTORY_DESTINATION_NAME_RE.fullmatch(bucket.resource):
+        return _error("InvalidS3DestinationBucket", f"Invalid Bucket Name: {bucket.resource}", 400)
+    if len(config["Destination"].get("Prefix", "").encode()) > 512:
+        return _error("InvalidS3DestinationBucketPrefix",
+                      "S3BucketDestination Prefix cannot be longer than 512 bytes.", 400)
+    if len(config.get("Prefix", "").encode()) > 1024:
+        return _error("InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.", 400)
+    if config.get("KmsKeyId"):
+        key = _parse_inventory_arn(config["KmsKeyId"])
+        if key is None:
+            return _error("InvalidKmskeyId", "Invalid kms key id ARN.", 400)
+        if key.service != "kms":
+            return _error("InvalidKmskeyId", "Kms key id ARN must have the kms service.", 400)
+        if not key.region:
+            return _error("InvalidKmskeyId", "Kms key id ARN should specify a region.", 400)
     return None
 
 
 def _put_bucket_inventory(bucket_name: str, body: bytes, query_params: dict):
     if _ensure_bucket(bucket_name) is None:
         return _no_such_bucket(bucket_name)
+    if "id" not in query_params:
+        return _error("InvalidRequest", "Missing required parameter for this request: id", 400)
     try:
         root = fromstring(body)
     except Exception:
@@ -8987,9 +9033,9 @@ def _put_bucket_inventory(bucket_name: str, body: bytes, query_params: dict):
         return _error("MalformedXML", _MALFORMED_XML, 400)
     if config["Id"] != _qp(query_params, "id"):
         return _error("IdMismatch", "Document ID does not match the specified configuration ID.", 400)
-    destination_error = _inventory_destination_error(config)
-    if destination_error is not None:
-        return destination_error
+    value_error = _inventory_value_error(config)
+    if value_error is not None:
+        return value_error
     configs = {**_bucket_inventory.get(bucket_name, {}), config["Id"]: config}
     if len(configs) > _INVENTORY_MAX_PER_BUCKET:
         return _error("TooManyConfigurations", "You have attempted to create more configurations than the "
@@ -9034,13 +9080,13 @@ def _get_bucket_inventory(bucket_name: str, query_params: dict):
 def _list_bucket_inventory(bucket_name: str, query_params: dict):
     if _ensure_bucket(bucket_name) is None:
         return _no_such_bucket(bucket_name)
-    # The token is the last Id returned.
+    # The token holds the last Id returned.
     token = _qp(query_params, "continuation-token")
     try:
-        after = base64.urlsafe_b64decode(token.encode()).decode("utf-8")
+        marker, _, after = base64.urlsafe_b64decode(token.encode()).decode("utf-8").partition(":")
     except ValueError:
-        after = ""
-    if token and not _CONFIG_ID_RE.fullmatch(after):
+        marker = after = ""
+    if token and marker != "after":
         return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
     configs = _bucket_inventory.get(bucket_name, {})
     ids = sorted(config_id for config_id in configs if config_id > after)
@@ -9052,7 +9098,7 @@ def _list_bucket_inventory(bucket_name: str, query_params: dict):
     if token:
         SubElement(root, "ContinuationToken").text = token
     if len(ids) > len(page):
-        SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(page[-1].encode()).decode()
+        SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(f"after:{page[-1]}".encode()).decode()
     return 200, {}, _xml_body(root)
 
 
