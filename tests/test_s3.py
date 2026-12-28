@@ -14857,3 +14857,19 @@ def test_s3_intelligent_tiering_validation(s3):
             Bucket=bucket)["IntelligentTieringConfigurationList"]] == ["x" * 64]
     finally:
         s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_copy_replies_carry_sse_and_the_source_checksum(s3):
+    """Recorded on AWS (eu-north-1, 2026-12-28): SSE-S3 on both replies, the source's CRC32 on CopyObject."""
+    bucket = _bucket(s3)
+    s3.put_object(Bucket=bucket, Key="src", Body=b"new", ChecksumAlgorithm="CRC32")
+    copied = s3.copy_object(Bucket=bucket, Key="dst", CopySource=f"{bucket}/src")
+    assert copied["ServerSideEncryption"] == "AES256"
+    assert copied["CopyObjectResult"]["ChecksumCRC32"] == "a+NERQ=="
+    assert copied["CopyObjectResult"]["ChecksumType"] == "FULL_OBJECT"
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="mpu")["UploadId"]
+    try:
+        part = s3.upload_part_copy(Bucket=bucket, Key="mpu", UploadId=upload, PartNumber=1, CopySource=f"{bucket}/src")
+        assert part["ServerSideEncryption"] == "AES256"
+    finally:
+        s3.abort_multipart_upload(Bucket=bucket, Key="mpu", UploadId=upload)

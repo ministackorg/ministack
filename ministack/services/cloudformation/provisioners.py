@@ -9143,13 +9143,21 @@ def _ec2_sg_delete(physical_id, props):
     _ec2._tags.pop(physical_id, None)
 
 
+def _ec2_sg_id_by_name(name):
+    """A default-VPC group named in GroupName or SourceSecurityGroupName (aws-resource-ec2-securitygroupingress)."""
+    vpc_id = _ec2._DEFAULT_VPC_ID
+    group_id = next((g["GroupId"] for g in _ec2._security_groups.values()
+                     if g.get("GroupName") == name and g.get("VpcId") == vpc_id), None)
+    if group_id is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{name}' does not exist in default VPC '{vpc_id}'")
+    return group_id
+
+
 def _ec2_sg_rule_group(props):
     """The security group a standalone rule belongs to."""
-    for name in ("GroupName", "SourceSecurityGroupName"):
-        if props.get(name):
-            raise ValueError(f"Properties.{name} is not supported; use the security group ID.")
     _ec2._ensure_defaults_initialized()
-    group = _ec2._security_groups.get(props.get("GroupId"))
+    group_id = props.get("GroupId") or (_ec2_sg_id_by_name(props["GroupName"]) if props.get("GroupName") else None)
+    group = _ec2._security_groups.get(group_id)
     if group is None:
         raise ValueError(f"InvalidGroup.NotFound: The security group '{props.get('GroupId')}' does not exist")
     return group
@@ -9168,6 +9176,9 @@ def _ec2_sg_rule_create(is_egress, logical_id, props):
             "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
     group = _ec2_sg_rule_group(props)
     key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    if props.get("SourceSecurityGroupName") and not props.get("SourceSecurityGroupId"):
+        props = {**props, "SourceSecurityGroupId": _ec2_sg_id_by_name(props["SourceSecurityGroupName"])}
+        props.pop("SourceSecurityGroupName")
     perm = _ec2_sg_permissions([props])[0]
     # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
     # (inline or standalone) and answers the same sgr- id.
@@ -12623,11 +12634,18 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 # WAFv2 IPSet
 # ---------------------------------------------------------------------------
 
+# Description pattern of the resource schema (aws-resource-wafv2-ipset), narrower than the API's.
+_WAF_IP_SET_DESCRIPTION_RE = re.compile(
+    r"^[a-zA-Z0-9=:#@/\-,.][a-zA-Z0-9+=:#@/\-,.\s]+[a-zA-Z0-9+=:#@/\-,.]{1,256}$")
+
+
+def _waf_ip_set_check_description(logical_id, props):
+    if "Description" in props and not _WAF_IP_SET_DESCRIPTION_RE.search(str(props["Description"])):
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError("ValidationException", ""))
+
+
 def _waf_ip_set_error(logical_id, exc):
-    """The failure a real account reported for a refused IP set: CloudFormation
-    checks the Description pattern itself before calling the service; an
-    address the service refuses comes back as the resource handler's
-    InvalidRequest, and a duplicate name as AlreadyExists (recorded 2026-12-11)."""
+    """The stack failure for a refused IP set (captured 2026-12-11)."""
     if exc.code == "ValidationException":
         return ValueError(f"Properties validation failed for resource {logical_id} with message: "
                           "#/Description: failed validation constraint for keyword [pattern]")
@@ -12639,6 +12657,7 @@ def _waf_ip_set_error(logical_id, exc):
 
 def _waf_ip_set_create(logical_id, props, stack_name):
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
+    _waf_ip_set_check_description(logical_id, props)
     try:
         uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
     except _waf.DuplicateItemError as exc:
@@ -12657,15 +12676,7 @@ def _waf_ip_set_delete(physical_id, props):
 
 def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
                        logical_id=None):
-    """Update an IP set in place, keeping its id and ARN so a web ACL rule's
-    ``IPSetReferenceStatement`` keeps pointing at a live set. ``Addresses``,
-    ``Description`` and ``IPAddressVersion`` are "Update requires: No
-    interruption" on the resource reference
-    (https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-wafv2-ipset.html);
-    ``Name`` and ``Scope`` require replacement, which ``_update_resource``
-    performs before this runs. A real account (2026-12-11) applied a changed
-    ``Tags`` in place, and ended UPDATE_COMPLETE with the set still IPV4 when
-    only ``IPAddressVersion`` changed, since UpdateIPSet cannot carry it."""
+    """In place, keeping id and ARN; a lone IPAddressVersion change is a no-op (captured 2026-12-11)."""
     name = new_props.get("Name") or _physical_name(
         stack_name, logical_id or physical_id, max_len=128)
     _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
@@ -12678,6 +12689,7 @@ def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
     if replaced is not None:
         return replaced
 
+    _waf_ip_set_check_description(logical_id or physical_id, new_props)
     try:
         _waf.update_ip_set_record(ipset, new_props)
     except _waf.InvalidIPSetError as exc:
