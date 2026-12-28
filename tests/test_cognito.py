@@ -16269,8 +16269,17 @@ def test_cimd_refresh_token_is_bound_to_the_address_and_the_app_client(monkeypat
         assert pool.revoke(client_id, token) == 401, client_id
     assert pool.refresh(url, token, client_secret="x") == (400, {"error": "invalid_client"})
     assert pool.revoke(url, token, client_secret="x") == 401
+    # The API takes neither the token nor the address.
     assert pool.call("RevokeToken", ClientId=pool.client, Token=token) == (
         "UnauthorizedException", "Invalid client or secret")
+    assert pool.call("GetTokensFromRefreshToken", ClientId=pool.client, RefreshToken=token) == (
+        "NotAuthorizedException", "Invalid Refresh Token")
+    for action, members in (("RevokeToken", {"Token": token}), ("GetTokensFromRefreshToken", {"RefreshToken": token}),
+                            ("InitiateAuth", {"AuthFlow": "REFRESH_TOKEN_AUTH",
+                                              "AuthParameters": {"REFRESH_TOKEN": token}})):
+        assert pool.call(action, ClientId=url, **members) == ("InvalidParameterException", (
+            f"1 validation error detected: Value '{url}' at 'clientId' failed to satisfy constraint: "
+            r"Member must satisfy regular expression pattern: [\w+-]+"))
     assert pool.refresh(url, "garbage") == (400, {"error": "invalid_grant"})
     assert pool.revoke(url, "garbage") == 200
 
@@ -16483,6 +16492,15 @@ def test_cimd_document_cache(monkeypatch, metadata_site):
                          "or URL https://zz.example.com/a.json matches no CIMD policy in it."))
 
 
+def test_cimd_document_that_trickles_is_given_up(monkeypatch, metadata_site):
+    pool = _CimdPool(monkeypatch)
+    pool.policy(f"{metadata_site.base}/*")
+    monkeypatch.setattr(pool.mod, "_CIMD_FETCH_LIMIT", 0.2)
+    url = metadata_site.url("/client.json")
+    metadata_site.answer("/client.json", metadata_site.answers["/client.json"][2].decode(), **{"X-Delay": "0.7"})
+    assert pool.authorize(url)[0] == "error: invalid_request"
+
+
 def test_cimd_policy_fetches_the_documents_it_names_and_survives_unreachable_ones(monkeypatch, metadata_site):
     pool = _CimdPool(monkeypatch)
     url = metadata_site.url("/client.json")
@@ -16505,12 +16523,16 @@ def test_cimd_pool_is_the_one_whose_domain_is_asked(monkeypatch, metadata_site):
     second.id = second.call("CreateUserPool", PoolName="second")["UserPool"]["Id"]
     second.call("CreateUserPoolDomain", UserPoolId=second.id, Domain="cimd-second", ManagedLoginVersion=2)
     second.client = second.add_client(AllowedOAuthScopes=["openid"])
-    second.policy(f"{metadata_site.base}/*")
+    second.policy(metadata_site.url("/client.json"))
     url = metadata_site.url("/client.json")
     assert first.authorize(url, scope="openid email")[0] == "sign-in"
     assert "error=invalid_scope" in first.authorize(
         url, scope="openid email", host="cimd-second.auth.us-east-1.amazoncognito.com")[0]
     assert _decode_jwt_claims(first.sign_in(url)["access_token"])["iss"].endswith(first.id)
+    # A domain of the same prefix in another region is another pool's.
+    assert first.mod._find_metadata_client(url)[0] == first.id
+    first.mod._hosted_ui_host.set("cimd-second.auth.eu-west-1.amazoncognito.com")
+    assert len(first.mod._find_metadata_client(url)) == 3 and first.mod._find_metadata_client(url)[0] == second.id
 
 
 def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
@@ -16529,11 +16551,79 @@ def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
     status, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host}, {
         "client_id": url, "logout_uri": "https://base.example.com/out"})
     assert (status, urlparse(headers["Location"]).path) == (302, "/oauth2/authorize")
+    assert "Set-Cookie" not in headers
+    _, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host, "cookie": "cognito=x"}, {"client_id": url})
     assert headers["Set-Cookie"].startswith('cognito="";')
 
 
+def test_cimd_code_is_bound_to_the_app_client(monkeypatch, metadata_site):
+    """A code got before the policy moved to another app client is refused, and spent."""
+    pool = _CimdPool(monkeypatch)
+    policy = pool.policy(f"{metadata_site.base}/*")
+    form = pool.code(metadata_site.url("/client.json"))
+    for client, answer in ((pool.add_client(), {"error": "unauthorized_client", "error_description": "invalid_client"}),
+                           (pool.client, {"error": "invalid_grant"})):
+        pool.call("UpdateCIMDPolicy", UserPoolId=pool.id, CIMDPolicyId=policy, ClientId=client,
+                  URLPatterns=[f"{metadata_site.base}/*"])
+        assert pool.token(form) == (400, answer)
+
+
+def test_cimd_federated_tokens(monkeypatch, metadata_site):
+    """A sign-in through an external provider keeps the PKCE challenge, and its tokens refresh in their own pool
+    where another accepts the same address."""
+    pool = _CimdPool(monkeypatch)
+    pool.call("CreateIdentityProvider", UserPoolId=pool.id, ProviderName="Saml", ProviderType="SAML",
+              ProviderDetails={"IDPSSOEndpoint": "https://idp.example.com/sso", "MetadataURL": "https://idp.example.com/m"},
+              AttributeMapping={"email": "email"})
+    pool.policy(f"{metadata_site.base}/*", client=pool.add_client(SupportedIdentityProviders=["Saml"]))
+    url = metadata_site.url("/client.json")
+    rival = pool.call("CreateUserPool", PoolName="rival")["UserPool"]["Id"]
+    rival_client = pool.call("CreateUserPoolClient", UserPoolId=rival, ClientName="app")["UserPoolClient"]["ClientId"]
+    pool.call("CreateCIMDPolicy", UserPoolId=rival, ClientId=rival_client, PolicyName="p", URLPatterns=[url])
+
+    def code():
+        location, verifier = pool.authorize(url)
+        relay = _parse_qs(urlparse(location).query)["RelayState"][0]
+        _, headers, _ = pool.mod._saml2_idp_response(_urlencode({
+            "RelayState": relay, "SAMLResponse": _build_mock_saml_response("bob@example.com", {})}).encode(), {})
+        return {"grant_type": "authorization_code", "client_id": url, "redirect_uri": _CIMD_CALLBACK,
+                "code": _parse_qs(urlparse(headers["Location"]).query)["code"][0], "code_verifier": verifier}
+
+    assert pool.token({**code(), "code_verifier": None}) == (
+        400, {"error": "invalid_request", "error_description": "invalid_code_verifier"})
+    assert pool.token({**code(), "code_verifier": "x" * 43}) == (400, {"error": "invalid_request"})
+    status, tokens = pool.token(code())
+    assert status == 200
+    pool.host = "localhost:4566"
+    for _ in range(2):
+        status, tokens = pool.refresh(url, tokens["refresh_token"])
+        assert (status, tokens.get("expires_in")) == (200, 300)
+        assert _decode_jwt_claims(tokens["access_token"])["iss"].endswith(pool.id)
+
+
+def test_cimd_pool_with_a_deleted_app_client_gives_way(monkeypatch, metadata_site):
+    pool = _CimdPool(monkeypatch)
+    url = metadata_site.url("/client.json")
+    orphan = pool.call("CreateUserPool", PoolName="orphan")["UserPool"]["Id"]
+    gone = pool.call("CreateUserPoolClient", UserPoolId=orphan, ClientName="app")["UserPoolClient"]["ClientId"]
+    pool.call("CreateCIMDPolicy", UserPoolId=orphan, ClientId=gone, PolicyName="p", URLPatterns=[url])
+    pool.call("DeleteUserPoolClient", UserPoolId=orphan, ClientId=gone)
+    pool.policy(f"{metadata_site.base}/*")
+    assert pool.authorize(url, host="localhost:4566")[0] == "sign-in"
+
+
+def test_oauth2_refresh_checks_the_secret_of_another_pools_client(monkeypatch):
+    """A refresh token sent with a confidential client of another pool and a wrong secret is refused."""
+    pool = _CimdPool(monkeypatch)
+    token = pool.sign_in(pool.client, redirect_uri="https://base.example.com/cb")["refresh_token"]
+    other = pool.call("CreateUserPool", PoolName="other")["UserPool"]["Id"]
+    secret = pool.call("CreateUserPoolClient", UserPoolId=other, ClientName="app",
+                       GenerateSecret=True)["UserPoolClient"]["ClientId"]
+    assert pool.refresh(secret, token, client_secret="wrong")[1]["error"] == "invalid_client"
+
+
 def test_cimd_user_info_refuses_the_access_token(monkeypatch, metadata_site):
-    """AWS accepts the token everywhere but at /oauth2/userInfo."""
+    """AWS refuses the token at /oauth2/userInfo, where a plain client's is answered."""
     pool = _CimdPool(monkeypatch)
     pool.policy(f"{metadata_site.base}/*")
     token = pool.sign_in(metadata_site.url("/client.json"))["access_token"]
