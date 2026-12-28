@@ -14970,6 +14970,7 @@ def test_s3_inventory_configuration_validation(s3):
                 ("<Schedule><Frequency>Daily</Frequency></Schedule>", ""),
                 ("<Bucket>arn:aws:s3:::reports</Bucket>", ""),
                 (' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"', ""), ("2006-03-01", "other"),
+                ('2006-03-01/"', '2006-03-01/" a="b"'),
                 ("InventoryConfiguration", "Other"), ("true", "TRUE"), ("<Id>c</Id>", "<Id>c</Id><Id>d</Id>"),
                 ("<Format>CSV</Format>", "<Format>CSV</Format><Format>ORC</Format>"),
                 (end, f"<Unknown>x</Unknown>{end}"), (end, f"<Field>Size</Field>{end}"),
@@ -14986,6 +14987,7 @@ def test_s3_inventory_configuration_validation(s3):
                              ("arn:aws:sqs:us-east-1:123456789012:q", "Bucket ARN must have the s3 service."),
                              ("arn::s3:::reports", "Invalid bucket ARN."),
                              ("arn:aws:s3:us-east-1::reports", "Bucket ARN should not specify a region."),
+                             ("arn:aws:s3::123456789012:reports", "Bucket ARN should not specify a namespace."),
                              ("arn:aws:s3:::ab", "Invalid Bucket Name: ab"),
                              ("arn:aws:s3:::reports/key", "Invalid Bucket Name: reports/key")):
             assert put(_inventory_config(destination={"Bucket": arn})) == (400, "InvalidS3DestinationBucket", message)
@@ -14996,7 +14998,7 @@ def test_s3_inventory_configuration_validation(s3):
                 400, "InvalidKmskeyId", message)
         assert put(_inventory_config(destination={"Prefix": "p" * 1024})) == (
             400, "InvalidS3DestinationBucketPrefix", "S3BucketDestination Prefix cannot be longer than 512 bytes.")
-        assert put(_inventory_config(Filter={"Prefix": "p" * 1025})) == (
+        assert put(_inventory_config(destination={"Bucket": "reports"}, Filter={"Prefix": "p" * 1025})) == (
             400, "InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.")
         assert "InventoryConfigurationList" not in s3.list_bucket_inventory_configurations(Bucket=bucket)
         for config in (_inventory_config("x" * 64), _inventory_config("name", {"Bucket": "arn:aws:s3:::Re_ports"}),

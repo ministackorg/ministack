@@ -8936,7 +8936,9 @@ _INVENTORY_DESTINATION_NAME_RE = re.compile(r"[a-zA-Z0-9.\-_]{3,255}")
 
 
 def _matches_inventory_schema(el, children: dict | None) -> bool:
-    """Whether el holds only known elements of the S3 namespace, each once except Field."""
+    """Whether el holds only known elements of the S3 namespace, each once except Field, and no attribute."""
+    if el.attrib:
+        return False
     if children is None:
         return len(el) == 0
     known = {f"{{{S3_NS}}}{name}": grandchildren for name, grandchildren in children.items()}
@@ -8994,6 +8996,8 @@ def _parse_inventory_arn(value: str) -> Arn | None:
 
 
 def _inventory_value_error(config: dict) -> tuple | None:
+    if len(config.get("Prefix", "").encode()) > 1024:
+        return _error("InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.", 400)
     bucket = _parse_inventory_arn(config["Destination"]["Bucket"])
     if bucket is None:
         return _error("InvalidS3DestinationBucket", "Invalid bucket ARN.", 400)
@@ -9001,13 +9005,13 @@ def _inventory_value_error(config: dict) -> tuple | None:
         return _error("InvalidS3DestinationBucket", "Bucket ARN must have the s3 service.", 400)
     if bucket.region:
         return _error("InvalidS3DestinationBucket", "Bucket ARN should not specify a region.", 400)
+    if bucket.account_id:
+        return _error("InvalidS3DestinationBucket", "Bucket ARN should not specify a namespace.", 400)
     if not _INVENTORY_DESTINATION_NAME_RE.fullmatch(bucket.resource):
         return _error("InvalidS3DestinationBucket", f"Invalid Bucket Name: {bucket.resource}", 400)
     if len(config["Destination"].get("Prefix", "").encode()) > 512:
         return _error("InvalidS3DestinationBucketPrefix",
                       "S3BucketDestination Prefix cannot be longer than 512 bytes.", 400)
-    if len(config.get("Prefix", "").encode()) > 1024:
-        return _error("InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.", 400)
     if config.get("KmsKeyId"):
         key = _parse_inventory_arn(config["KmsKeyId"])
         if key is None:
