@@ -34,6 +34,8 @@ User Pools operations:
   AssociateSoftwareToken, VerifySoftwareToken,
   CreateCIMDPolicy, DescribeCIMDPolicy, UpdateCIMDPolicy, DeleteCIMDPolicy,
   ListCIMDPolicies, ListClientMetadataURLs, UpdateClientMetadataURLState,
+  StartWebAuthnRegistration, CompleteWebAuthnRegistration,
+  ListWebAuthnCredentials, DeleteWebAuthnCredential,
   TagResource, UntagResource, ListTagsForResource.
 
 Identity Pools operations:
@@ -70,6 +72,7 @@ import hashlib
 import hmac
 import html as html_mod
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -2758,9 +2761,11 @@ async def handle_request(method, path, headers, body, query_params):
 _UNSIGNED_IDP_ACTIONS = {
     "AssociateSoftwareToken",
     "ChangePassword",
+    "CompleteWebAuthnRegistration",
     "ConfirmForgotPassword",
     "ConfirmSignUp",
     "DeleteUser",
+    "DeleteWebAuthnCredential",
     "ForgotPassword",
     "GetTokensFromRefreshToken",
     "GetUser",
@@ -2774,6 +2779,7 @@ _UNSIGNED_IDP_ACTIONS = {
     "RevokeToken",
     "SetUserMFAPreference",
     "SignUp",
+    "StartWebAuthnRegistration",
     "UpdateAuthEventFeedback",
     "UpdateUserAttributes",
     "VerifySoftwareToken",
@@ -3067,6 +3073,9 @@ async def _dispatch_idp(action: str, data: dict):
         "GetUser": _get_user,
         "GetUserAuthFactors": _get_user_auth_factors,
         "ListWebAuthnCredentials": _list_web_authn_credentials,
+        "StartWebAuthnRegistration": _start_web_authn_registration,
+        "CompleteWebAuthnRegistration": _complete_web_authn_registration,
+        "DeleteWebAuthnCredential": _delete_web_authn_credential,
         "UpdateUserAttributes": _update_user_attributes,
         "GetUserAttributeVerificationCode": _get_user_attribute_verification_code,
         "VerifyUserAttribute": _verify_user_attribute,
@@ -7640,13 +7649,15 @@ def _get_user(data):
     return json_response(out)
 
 
-def _auth_factors_out(user):
+def _auth_factors_out(user, pool):
     # AWS lists EMAIL_OTP for any email attribute, verified or not, whatever the pool's sign-in policy.
     factors = []
     if user.get("_password"):
         factors.append("PASSWORD")
     if _attr_list_to_dict(user.get("Attributes", [])).get("email"):
         factors.append("EMAIL_OTP")
+    if _usable_passkeys(pool, user):
+        factors.append("WEB_AUTHN")
     if user.get("_totp_secret"):
         factors.append("SOFTWARE_TOKEN")
     out = {"Username": user["Username"], "ConfiguredUserAuthFactors": factors}
@@ -7661,10 +7672,10 @@ def _get_user_auth_factors(data):
     access_token = data.get("AccessToken", "")
     if not access_token:
         return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
-    user, _pool = _user_pool_for_access_token(access_token)
+    user, pool = _user_pool_for_access_token(access_token)
     if not user:
         return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
-    return json_response(_auth_factors_out(user))
+    return json_response(_auth_factors_out(user, pool))
 
 
 def _admin_get_user_auth_factors(data):
@@ -7674,17 +7685,382 @@ def _admin_get_user_auth_factors(data):
     user, err = _resolve_user(pool, data.get("Username"))
     if err:
         return err
-    return json_response(_auth_factors_out(user))
+    return json_response(_auth_factors_out(user, pool))
+
+
+# ---------------------------------------------------------------------------
+# Passkeys
+# ---------------------------------------------------------------------------
+
+# The checks of https://www.w3.org/TR/webauthn-2/ on a credential, as AWS applies them. Like AWS, they leave the
+# attestation statement unverified.
+_PASSKEY_ALGORITHMS = (-7, -257)  # ES256, RS256
+_PASSKEY_TRANSPORTS = {"ble", "cable", "hybrid", "internal", "nfc", "smart-card", "usb"}
+_PASSKEY_ATTESTATION_FORMATS = {"android-key", "android-safetynet", "apple", "fido-u2f", "none", "packed", "tpm"}
+
+_PASSKEY_USER_PRESENT = 0x01
+_PASSKEY_USER_VERIFIED = 0x04
+_PASSKEY_ATTESTED_CREDENTIAL = 0x40
+
+
+class _PasskeyError(Exception):
+    """A check that failed: malformed, type, challenge, origin, cross_origin, rp_id, presence or verification."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _unb64url(text: str) -> bytes:
+    try:
+        return base64.b64decode(text + "=" * (-len(text) % 4), altchars=b"-_", validate=True)
+    except (TypeError, ValueError) as e:
+        raise _PasskeyError("malformed") from e
+
+
+def _verify_passkey_registration(credential: dict, rp_id: str, challenges, require_verification: bool) -> dict:
+    """Check a navigator.credentials.create() result against the challenges the relying party has open.
+
+    Returns the credential's id, transports, authenticator attachment or None, public key (SubjectPublicKeyInfo),
+    signature counter, AAGUID and challenge. The id is rawId as sent, which browsers fill from the signed data.
+    """
+    import cbor2
+
+    response = _passkey_response(credential)
+    credential_id = _b64url(_unb64url(credential.get("rawId")))
+    transports, attachment = response.get("transports"), credential.get("authenticatorAttachment")
+    if (not credential_id or not isinstance(transports, list)
+            or not all(isinstance(t, str) and t in _PASSKEY_TRANSPORTS for t in transports)
+            or not isinstance(attachment, (str, type(None)))):
+        raise _PasskeyError("malformed")
+    client_data = _passkey_client_data(response, "webauthn.create")
+    if client_data["challenge"] not in challenges:
+        raise _PasskeyError("challenge")
+    _check_passkey_origin(client_data, rp_id)
+    try:
+        attestation = cbor2.loads(_unb64url(response.get("attestationObject")))
+        auth_data = attestation["authData"]
+        if attestation["fmt"] not in _PASSKEY_ATTESTATION_FORMATS or not isinstance(attestation["attStmt"], dict):
+            raise _PasskeyError("malformed")
+        flags, sign_count = _check_passkey_authenticator_data(auth_data, rp_id, require_verification)
+        if not flags & _PASSKEY_ATTESTED_CREDENTIAL:
+            raise _PasskeyError("malformed")
+        aaguid, id_length = struct.unpack_from(">16sH", auth_data, 37)
+        # Extension data may follow the key, so only the first item is decoded.
+        public_key = _passkey_public_key(cbor2.CBORDecoder(io.BytesIO(auth_data[55 + id_length:])).decode())
+    except (cbor2.CBORDecodeError, struct.error, KeyError, TypeError, ValueError) as e:
+        raise _PasskeyError("malformed") from e
+    return {"id": credential_id, "transports": sorted(set(transports)), "attachment": attachment,
+            "public_key": public_key, "sign_count": sign_count, "aaguid": aaguid.hex(),
+            "challenge": client_data["challenge"]}
+
+
+def _passkey_response(credential) -> dict:
+    response = credential.get("response") if isinstance(credential, dict) else None
+    if not isinstance(response, dict):
+        raise _PasskeyError("malformed")
+    return response
+
+
+def _passkey_client_data(response: dict, expected_type: str) -> dict:
+    try:
+        client_data = json.loads(_unb64url(response.get("clientDataJSON")))
+    except ValueError as e:
+        raise _PasskeyError("malformed") from e
+    if not isinstance(client_data, dict) or not all(
+            isinstance(client_data.get(k), str) for k in ("type", "challenge", "origin")):
+        raise _PasskeyError("malformed")
+    cross_origin = client_data.get("crossOrigin")
+    if not (cross_origin is None or isinstance(cross_origin, int) or cross_origin in ("true", "false")):
+        raise _PasskeyError("malformed")
+    if client_data["type"] != expected_type:
+        raise _PasskeyError("type")
+    return client_data
+
+
+def _check_passkey_origin(client_data: dict, rp_id: str) -> None:
+    """Accept https on the relying party's domain or below it, http or https on localhost, and Android apps."""
+    origin = client_data["origin"]
+    if not origin.startswith("android:apk-key-hash:"):
+        try:
+            url = urlparse(origin)
+            host = url.hostname or ""
+        except ValueError as e:
+            raise _PasskeyError("origin") from e
+        rp_id = rp_id.lower()
+        local = rp_id == "localhost" and host == rp_id and url.scheme in ("http", "https")
+        if not local and not (url.scheme == "https" and (host == rp_id or host.endswith("." + rp_id))):
+            raise _PasskeyError("origin")
+    if client_data.get("crossOrigin") not in (None, False, "false"):
+        raise _PasskeyError("cross_origin")
+
+
+def _check_passkey_authenticator_data(auth_data: bytes, rp_id: str, require_verification: bool) -> tuple:
+    try:
+        rp_id_hash, flags, sign_count = struct.unpack_from(">32sBI", auth_data)
+    except struct.error as e:
+        raise _PasskeyError("malformed") from e
+    if rp_id_hash != hashlib.sha256(rp_id.encode()).digest():
+        raise _PasskeyError("rp_id")
+    if not flags & _PASSKEY_USER_PRESENT:
+        raise _PasskeyError("presence")
+    if require_verification and not flags & _PASSKEY_USER_VERIFIED:
+        raise _PasskeyError("verification")
+    return flags, sign_count
+
+
+def _passkey_public_key(cose: dict) -> bytes:
+    """A COSE_Key of a supported algorithm as DER SubjectPublicKeyInfo."""
+    if not isinstance(cose, dict):
+        raise _PasskeyError("malformed")
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    if (cose[1], cose[3]) == (2, -7) and cose[-1] == 1:
+        key = ec.EllipticCurvePublicNumbers(
+            int.from_bytes(cose[-2], "big"), int.from_bytes(cose[-3], "big"), ec.SECP256R1()).public_key()
+    elif (cose[1], cose[3]) == (3, -257):
+        key = rsa.RSAPublicNumbers(int.from_bytes(cose[-2], "big"), int.from_bytes(cose[-1], "big")).public_key()
+    else:
+        raise _PasskeyError("malformed")
+    return key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+
+
+_MAX_PASSKEYS = 20
+# MiniStack's own bound: AWS still took a challenge after 320 seconds, whatever the 60 second timeout it advertises.
+_PASSKEY_CHALLENGE_TTL = 3600
+_PASSKEY_PROVIDERS = {
+    "ea9b8d664d011d213ce4b6b48cb575d4": "Google Password Manager",
+    "fbfc3007154e4ecc8c0b6e020557d7bd": "iCloud Keychain",
+}
+_PASSKEY_REGISTRATION_ERRORS = {
+    "type": ("WebAuthnCredentialNotSupportedException", "Client data type should be 'create' on registration"),
+    "challenge": ("WebAuthnChallengeNotFoundException", "The challenge does not exist or has expired"),
+    "client": ("WebAuthnClientMismatchException",
+               "Challenge is not issued by the same client as the presented access token"),
+    "origin": ("WebAuthnOriginNotAllowedException", "The origin is not allowed"),
+    "cross_origin": ("WebAuthnOriginNotAllowedException", "Cross origin is not allowed"),
+    "rp_id": ("WebAuthnRelyingPartyMismatchException",
+              "Credential's relying party id does not match with the configured value"),
+    "presence": ("WebAuthnCredentialNotSupportedException", "User presence is required"),
+    "verification": ("WebAuthnCredentialNotSupportedException", "User verification is required"),
+    "malformed": ("InvalidParameterException", "Credential data is not valid"),
+}
+
+
+# Registrations of one user can overlap: this guards what they and deletions change on the user.
+_passkeys_lock = threading.Lock()
+
+
+def _relying_party_id(pool: dict) -> str:
+    """The configured relying party ID, else the pool's domain, else ""."""
+    configured = (pool.get("WebAuthnConfiguration") or {}).get("RelyingPartyId")
+    return configured or _pool_domain_base_url(pool).removeprefix("https://")
+
+
+def _user_verification(pool: dict) -> str:
+    return (pool.get("WebAuthnConfiguration") or {}).get("UserVerification", "preferred")
+
+
+def _usable_passkeys(pool: dict, user: dict) -> list:
+    """The user's passkeys for the pool's current relying party, newest first."""
+    rp_id = _relying_party_id(pool)
+    return [c for c in _sorted_passkeys(user) if c["RelyingPartyId"] == rp_id]
+
+
+def _passkey_position(passkey: dict) -> tuple:
+    return passkey["CreatedAt"], passkey["CredentialId"]
+
+
+def _sorted_passkeys(user: dict) -> list:
+    """All the user's passkeys, newest first."""
+    return sorted(user.get("_passkeys") or [], key=_passkey_position, reverse=True)
+
+
+def _passkey_library_error():
+    """The error for an installation without the packages passkeys need, or None."""
+    try:
+        import cbor2  # noqa: F401
+        import cryptography  # noqa: F401
+    except ImportError:
+        logger.warning("Passkeys need the cbor2 and cryptography packages (pip install ministack[full])")
+        return error_response_json("InternalErrorException", "Passkeys need the cbor2 and cryptography packages (ministack[full])", 500)
+    return None
+
+
+def _passkey_request(data: dict) -> tuple:
+    """The user and pool of a passkey call's access token, as (user, pool, error)."""
+    access_token = data.get("AccessToken")
+    if not access_token:
+        return None, None, error_response_json(
+            "InvalidParameterException", "1 validation error detected: Value at 'accessToken' failed to satisfy "
+            "constraint: Member must not be null", 400)
+    user, pool = _user_pool_for_access_token(access_token)
+    if not user:
+        return None, None, error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
+    return user, pool, None
+
+
+def _passkey_registration_refused(pool: dict, user: dict):
+    """The error for a pool or user that cannot take another passkey, or None."""
+    if "WEB_AUTHN" not in _first_auth_factors(pool.get("Policies")):
+        return error_response_json("WebAuthnNotEnabledException", "WebAuthn not enabled for this pool.", 400)
+    if not _relying_party_id(pool):
+        return error_response_json("WebAuthnConfigurationMissingException",
+                                   "No relying party Id or domain configured for the user pool.", 400)
+    return _passkey_limit_error(user) or _passkey_library_error()
+
+
+def _passkey_limit_error(user: dict):
+    if len(user.get("_passkeys") or []) < _MAX_PASSKEYS:
+        return None
+    return error_response_json("LimitExceededException",
+                               f"The limit for registered WebAuthn credentials is: {_MAX_PASSKEYS}.", 400)
+
+
+def _open_passkey_challenges(user: dict) -> dict:
+    now = time.time()
+    return {c: v for c, v in (user.get("_passkey_challenges") or {}).items() if v["expires_at"] > now}
+
+
+def _start_web_authn_registration(data):
+    user, pool, err = _passkey_request(data)
+    if err:
+        return err
+    err = _passkey_registration_refused(pool, user)
+    if err:
+        return err
+    challenge = _b64url(secrets.token_bytes(16))
+    with _passkeys_lock:
+        user["_passkey_challenges"] = {**_open_passkey_challenges(user), challenge: {
+            "expires_at": time.time() + _PASSKEY_CHALLENGE_TTL,
+            "client_id": _token_claims(data["AccessToken"]).get("client_id"),
+        }}
+    attrs = _attr_list_to_dict(user.get("Attributes", []))
+    # A pool that signs in by email or phone number shows that, not the generated username.
+    name = next((attrs[a] for a in pool.get("UsernameAttributes") or [] if attrs.get(a)), user["Username"])
+    rp_id = _relying_party_id(pool)
+    return json_response({"CredentialCreationOptions": {
+        "rp": {"id": rp_id, "name": rp_id},
+        "user": {"id": _passkey_user_handle(user), "name": name, "displayName": name},
+        "challenge": challenge,
+        "pubKeyCredParams": [{"type": "public-key", "alg": alg} for alg in _PASSKEY_ALGORITHMS],
+        "timeout": 60000,
+        "excludeCredentials": [{"type": "public-key", "id": c["CredentialId"]} for c in _usable_passkeys(pool, user)],
+        "authenticatorSelection": {"requireResidentKey": True, "residentKey": "required",
+                                   "userVerification": _user_verification(pool)},
+    }})
+
+
+def _passkey_user_handle(user: dict) -> str:
+    sub = _attr_list_to_dict(user.get("Attributes", [])).get("sub") or user["Username"]
+    return _b64url(sub.encode())
+
+
+def _complete_web_authn_registration(data):
+    user, pool, err = _passkey_request(data)
+    if err:
+        return err
+    err = _passkey_registration_refused(pool, user)
+    if err:
+        return err
+    if data.get("Credential") is None:
+        return error_response_json(
+            "InvalidParameterException", "1 validation error detected: Value null at 'credential' failed to satisfy "
+            "constraint: Member must not be null", 400)
+    challenge_clients = {c["_challenge"]: c["_client_id"] for c in list(user.get("_passkeys") or [])}
+    challenge_clients.update({c: v["client_id"] for c, v in _open_passkey_challenges(user).items()})
+    client_id = _token_claims(data["AccessToken"]).get("client_id")
+    try:
+        verified = _verify_passkey_registration(
+            data["Credential"], _relying_party_id(pool), challenge_clients, _user_verification(pool) == "required")
+        if challenge_clients[verified["challenge"]] != client_id:
+            raise _PasskeyError("client")
+        with _passkeys_lock:
+            return _store_passkey(pool, user, client_id, verified)
+    except _PasskeyError as e:
+        return error_response_json(*_PASSKEY_REGISTRATION_ERRORS[e.reason], 400)
+
+
+def _store_passkey(pool: dict, user: dict, client_id: str, verified: dict):
+    """Add a verified passkey to the user, unless another request spent its challenge or stored it meanwhile."""
+    passkeys = user.setdefault("_passkeys", [])
+    existing = next((c for c in passkeys if c["_challenge"] == verified["challenge"]), None)
+    if existing:
+        # Sending a completed registration again succeeds; its challenge takes no other credential (measured).
+        if existing["CredentialId"] == verified["id"]:
+            return json_response({})
+        raise _PasskeyError("challenge")
+    if any(c["CredentialId"] == verified["id"] for u in list(pool["_users"].values()) for c in u.get("_passkeys") or []):
+        raise _PasskeyError("malformed")
+    err = _passkey_limit_error(user)
+    if err:
+        return err
+    passkey = {
+        "CredentialId": verified["id"],
+        "FriendlyCredentialName": _PASSKEY_PROVIDERS.get(verified["aaguid"]) or {
+            "platform": "Device-bound Passkey", "cross-platform": "Roaming passkey",
+        }.get(verified["attachment"], "Passkey"),
+        "RelyingPartyId": _relying_party_id(pool),
+        "CreatedAt": _now_epoch(),
+        "_challenge": verified["challenge"],
+        "_client_id": client_id,
+        "_public_key": base64.b64encode(verified["public_key"]).decode(),
+        "_sign_count": verified["sign_count"],
+    }
+    if verified["transports"]:
+        passkey["AuthenticatorTransports"] = verified["transports"]
+    if verified["attachment"] is not None:
+        passkey["AuthenticatorAttachment"] = verified["attachment"]
+    passkeys.append(passkey)
+    user["_passkey_challenges"].pop(verified["challenge"], None)
+    return json_response({})
 
 
 def _list_web_authn_credentials(data):
-    access_token = data.get("AccessToken", "")
-    if not access_token:
-        return error_response_json("NotAuthorizedException", "Access token is missing.", 400)
-    user, _pool = _user_pool_for_access_token(access_token)
-    if not user:
-        return error_response_json("NotAuthorizedException", "Invalid Access Token", 400)
-    return json_response({"Credentials": []})
+    user, _pool, err = _passkey_request(data)
+    if err:
+        return err
+    limit = data.get("MaxResults") or _MAX_PASSKEYS
+    if limit > _MAX_PASSKEYS:
+        return error_response_json(
+            "InvalidParameterException", f"1 validation error detected: Value '{limit}' at 'maxResults' failed to "
+            f"satisfy constraint: Member must have value less than or equal to {_MAX_PASSKEYS}", 400)
+    passkeys = _sorted_passkeys(user)
+    if data.get("NextToken"):
+        # The token holds a position, so it outlives the passkeys of its page. Another user's lists nothing (measured).
+        try:
+            owner, *position = json.loads(_unb64url(data["NextToken"]))
+            passkeys = [c for c in passkeys if owner == _passkey_user_handle(user) and _passkey_position(c) < tuple(position)]
+        except (_PasskeyError, TypeError, ValueError):
+            return error_response_json("InvalidParameterException", "Invalid code/session provided", 400)
+    page = passkeys[:limit]
+    out = {"Credentials": [{k: v for k, v in c.items() if not k.startswith("_")} for c in page]}
+    if limit < len(passkeys):
+        out["NextToken"] = _b64url(json.dumps([_passkey_user_handle(user), *_passkey_position(page[-1])]).encode())
+    return json_response(out)
+
+
+def _delete_web_authn_credential(data):
+    user, _pool, err = _passkey_request(data)
+    if err:
+        return err
+    credential_id = data.get("CredentialId")
+    if credential_id is None:
+        return error_response_json(
+            "InvalidParameterException", "1 validation error detected: Value null at 'credentialId' failed to satisfy "
+            "constraint: Member must not be null", 400)
+    with _passkeys_lock:
+        passkeys = user.get("_passkeys") or []
+        passkey = next((c for c in passkeys if c["CredentialId"] == credential_id), None)
+        if passkey is None:
+            return error_response_json("ResourceNotFoundException", "The credential does not exist", 400)
+        passkeys.remove(passkey)
+    return json_response({})
 
 
 def _update_user_attributes(data):
