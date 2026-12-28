@@ -7,6 +7,7 @@ CloudFormation provisioners — resource create/delete handlers for each AWS res
 import base64
 import contextvars
 import copy
+import datetime
 import hashlib
 import html
 import io
@@ -32,6 +33,7 @@ import ministack.services.appsync as _appsync
 import ministack.services.athena as _athena
 import ministack.services.autoscaling as _asg
 import ministack.services.backup as _backup
+import ministack.services.budgets as _budgets_svc
 import ministack.services.cloudfront as _cf
 import ministack.services.cloudwatch as _cw
 import ministack.services.cloudwatch_logs as _cw_logs
@@ -698,6 +700,17 @@ _CUSTOM_NAME_REPLACEMENT = {
     # name, as the replacement's CreateUserPoolDomain does.
     "AWS::Cognito::UserPoolDomain": {"name": "Domain", "exists": "Domain already exists"},
     "AWS::Events::Archive": {"name": "ArchiveName"},
+    # BudgetName sits inside the Budget property. Only NotificationsWithSubscribers
+    # can change under a kept name: Budget updates in place. Recorded from a real
+    # account (us-east-1, 2026-12-11): the replacement's create fails in the Budgets
+    # handler on the taken name, not with the custom-named-resource sentence.
+    "AWS::Budgets::Budget": {
+        "name": ["Budget", "BudgetName"],
+        "exists": ('Resource handler returned message: "A budget or resource with the same name but a '
+                   'different internalId already exists. (Service: Budgets, Status Code: 400, '
+                   'Request ID: {request_id}) (SDK Attempt Count: 1)" '
+                   "(RequestToken: {request_token}, HandlerErrorCode: AlreadyExists)"),
+    },
     "AWS::Pipes::Pipe": {
         "name": "Name",
         "requires_replacement": _requires_replacement_pipes,
@@ -820,6 +833,12 @@ _CUSTOM_NAME_REPLACEMENT = {
             old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
         ),
     },
+    "AWS::WAFv2::IPSet": {
+        "name": "Name",
+        "requires_replacement": lambda old, new: (
+            old.get("Scope", "REGIONAL") != new.get("Scope", "REGIONAL")
+        ),
+    },
     "AWS::EKS::Cluster": {
         "name": "Name",
         "requires_replacement": lambda old, new: (
@@ -891,11 +910,21 @@ def _custom_named_replacement_error(resource_type, old_props, new_props,
     return None
 
 
+def _nested_get(props, path):
+    for key in path:
+        props = props.get(key) if isinstance(props, dict) else None
+    return props
+
+
 def _kept_custom_name(resource_type, old_props, new_props):
     """The explicit name (or tuple of names) an update keeps unchanged, else None."""
     spec = _CUSTOM_NAME_REPLACEMENT.get(resource_type)
     if not spec:
         return None
+    if isinstance(spec["name"], list):
+        # The name sits inside a nested property: a path of keys.
+        old_name, new_name = (_nested_get(props, spec["name"]) for props in (old_props, new_props))
+        return old_name if old_name and old_name == new_name else None
     if isinstance(spec["name"], tuple):
         names = [old_props.get(p) for p in spec["name"]]
         kept = all(names) and names == [new_props.get(p) for p in spec["name"]]
@@ -986,7 +1015,8 @@ def _replace_resource(resource_type, physical_id, old_props, new_props,
     """Create the resource anew under a new generated name."""
     name = _kept_custom_name(resource_type, old_props, new_props)
     if name:
-        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(name=name))
+        raise ValueError(_CUSTOM_NAME_REPLACEMENT[resource_type]["exists"].format(
+            name=name, request_id=new_uuid(), request_token=new_uuid()))
     # Not reset: the caller keeps the seed on the resource record.
     _NAME_SEED.set(new_uuid()[:8])
     created = _provision_resource(resource_type, logical_id or physical_id,
@@ -4368,14 +4398,12 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
-def _scheduler_time_zone(props):
-    """The ScheduleExpressionTimezone of a schedule, or None. A name AWS refuses fails the resource."""
+def _scheduler_check(props):
+    """Fail the resource for a time zone, expression, enum value or dead-letter queue ARN that AWS refuses."""
     import ministack.services.scheduler as _sched
-    zone = props.get("ScheduleExpressionTimezone")
-    invalid = _sched._time_zone_error(zone)
+    invalid = _sched._constraint_error(props) or _sched._expression_error(props)
     if invalid:
         raise ValueError(json.loads(invalid[2])["Message"])
-    return zone
 
 
 def _scheduler_dates(props):
@@ -4399,10 +4427,11 @@ def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
     group = props.get("GroupName", "default")
+    _scheduler_check(props)
     _sched._ensure_default_group()
     body = {
         "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
-        "ScheduleExpressionTimezone": _scheduler_time_zone(props),
+        "ScheduleExpressionTimezone": props.get("ScheduleExpressionTimezone"),
         "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
         "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
         "GroupName": group,
@@ -9138,6 +9167,107 @@ def _ec2_sg_delete(physical_id, props):
     _ec2._tags.pop(physical_id, None)
 
 
+def _ec2_sg_id_by_name(name):
+    """A default-VPC group named in GroupName or SourceSecurityGroupName (aws-resource-ec2-securitygroupingress)."""
+    vpc_id = _ec2._DEFAULT_VPC_ID
+    group_id = next((g["GroupId"] for g in _ec2._security_groups.values()
+                     if g.get("GroupName") == name and g.get("VpcId") == vpc_id), None)
+    if group_id is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{name}' does not exist in default VPC '{vpc_id}'")
+    return group_id
+
+
+def _ec2_sg_rule_group(props):
+    """The security group a standalone rule belongs to."""
+    _ec2._ensure_defaults_initialized()
+    group_id = props.get("GroupId") or (_ec2_sg_id_by_name(props["GroupName"]) if props.get("GroupName") else None)
+    group = _ec2._security_groups.get(group_id)
+    if group is None:
+        raise ValueError(f"InvalidGroup.NotFound: The security group '{props.get('GroupId')}' does not exist")
+    return group
+
+
+def _ec2_sg_is_default_egress(perm):
+    return (perm["IpProtocol"] == "-1" and [r["CidrIp"] for r in perm["IpRanges"]] == ["0.0.0.0/0"]
+            and not (perm["Ipv6Ranges"] or perm["PrefixListIds"] or perm["UserIdGroupPairs"]))
+
+
+def _ec2_sg_rule_create(is_egress, logical_id, props):
+    # AWS::EC2::SecurityGroupIngress/Egress fail at create without IpProtocol; the EC2 error is the reason.
+    if not props.get("IpProtocol"):
+        raise ValueError('Resource handler returned message: "' + _sdk_error(
+            "Invalid value 'null' for protocol. VPC security group rules must specify protocols explicitly.",
+            "Ec2", 400) + f'" (RequestToken: {new_uuid()}, HandlerErrorCode: InvalidRequest)')
+    group = _ec2_sg_rule_group(props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    if props.get("SourceSecurityGroupName") and not props.get("SourceSecurityGroupId"):
+        props = {**props, "SourceSecurityGroupId": _ec2_sg_id_by_name(props["SourceSecurityGroupName"])}
+        props.pop("SourceSecurityGroupName")
+    perm = _ec2_sg_permissions([props])[0]
+    # Unlike AuthorizeSecurityGroupIngress, CloudFormation accepts a rule the group already has
+    # (inline or standalone) and answers the same sgr- id.
+    existing = next((e for e in group[key] if _ec2._rules_match(perm, e)), None)
+    if existing is not None:
+        rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, existing)
+        return rule_id, {"Id": rule_id}
+    rule_id = _ec2._sg_rule_id(group["GroupId"], is_egress, perm)
+    perm["SecurityGroupRuleId"] = rule_id
+    if is_egress:
+        # A group with an explicit egress rule no longer has the default allow-all one.
+        group[key] = [e for e in group[key] if not _ec2_sg_is_default_egress(e)]
+    group[key].append(perm)
+    return rule_id, {"Id": rule_id}
+
+
+def _ec2_sg_ingress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(False, logical_id, props)
+
+
+def _ec2_sg_egress_create(logical_id, props, stack_name):
+    return _ec2_sg_rule_create(True, logical_id, props)
+
+
+def _ec2_sg_rule_update(is_egress, physical_id, old_props, new_props):
+    """Description is the only in-place property; the engine replaces the rule for any other change."""
+    group = _ec2_sg_rule_group(new_props)
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    description = new_props.get("Description")
+    for perm in group[key]:
+        if perm.get("SecurityGroupRuleId") != physical_id:
+            continue
+        for ranges in ("IpRanges", "Ipv6Ranges", "PrefixListIds", "UserIdGroupPairs"):
+            for entry in perm[ranges]:
+                if description:
+                    entry["Description"] = description
+                else:
+                    entry.pop("Description", None)
+    return physical_id, {"Id": physical_id}
+
+
+def _ec2_sg_ingress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(False, physical_id, old_props, new_props)
+
+
+def _ec2_sg_egress_update(physical_id, old_props, new_props, stack_name):
+    return _ec2_sg_rule_update(True, physical_id, old_props, new_props)
+
+
+def _ec2_sg_rule_delete(is_egress, physical_id, props):
+    """Revoke the rule; a group already deleted took the rule with it."""
+    key = "IpPermissionsEgress" if is_egress else "IpPermissions"
+    for group in _ec2._security_groups.values():
+        group[key] = [perm for perm in group[key] if perm.get("SecurityGroupRuleId") != physical_id]
+    _ec2._tags.pop(physical_id, None)
+
+
+def _ec2_sg_ingress_delete(physical_id, props):
+    _ec2_sg_rule_delete(False, physical_id, props)
+
+
+def _ec2_sg_egress_delete(physical_id, props):
+    _ec2_sg_rule_delete(True, physical_id, props)
+
+
 def _ec2_igw_create(logical_id, props, stack_name):
     igw_id = _ec2._new_igw_id()
     _ec2._internet_gateways[igw_id] = {
@@ -12525,6 +12655,75 @@ def _waf_web_acl_update(physical_id, old_props, new_props, stack_name,
 
 
 # ---------------------------------------------------------------------------
+# WAFv2 IPSet
+# ---------------------------------------------------------------------------
+
+# Description pattern of the resource schema (aws-resource-wafv2-ipset), narrower than the API's.
+_WAF_IP_SET_DESCRIPTION_RE = re.compile(
+    r"^[a-zA-Z0-9=:#@/\-,.][a-zA-Z0-9+=:#@/\-,.\s]+[a-zA-Z0-9+=:#@/\-,.]{1,256}$")
+
+
+def _waf_ip_set_check_description(logical_id, props):
+    if "Description" in props and not _WAF_IP_SET_DESCRIPTION_RE.search(str(props["Description"])):
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError("ValidationException", ""))
+
+
+def _waf_ip_set_error(logical_id, exc):
+    """The stack failure for a refused IP set (captured 2026-12-11)."""
+    if exc.code == "ValidationException":
+        return ValueError(f"Properties validation failed for resource {logical_id} with message: "
+                          "#/Description: failed validation constraint for keyword [pattern]")
+    handler_code = "AlreadyExists" if exc.code == "WAFDuplicateItemException" else "InvalidRequest"
+    return ValueError(f'Resource handler returned message: "{exc.message} (Service: Wafv2, Status Code: 400, '
+                      f'Request ID: {new_uuid()}) (SDK Attempt Count: 1)" '
+                      f"(RequestToken: {new_uuid()}, HandlerErrorCode: {handler_code})")
+
+
+def _waf_ip_set_create(logical_id, props, stack_name):
+    name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=128)
+    _waf_ip_set_check_description(logical_id, props)
+    try:
+        uid, arn, record = _waf.create_ip_set_record(name, props.get("Scope", "REGIONAL"), props)
+    except _waf.DuplicateItemError as exc:
+        raise _waf_ip_set_error(logical_id, _waf.InvalidIPSetError(
+            "WAFDuplicateItemException", _waf._DUPLICATE_ITEM_MESSAGE)) from exc
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id, exc) from exc
+    # Ref is "name|id|scope" (aws-resource-wafv2-ipset).
+    return f"{name}|{uid}|{record['Scope']}", {"Arn": arn, "Id": uid}
+
+
+def _waf_ip_set_delete(physical_id, props):
+    _name, uid, scope = _waf_web_acl_parts(physical_id, props)
+    _waf.delete_ip_set_record(uid, scope)
+
+
+def _waf_ip_set_update(physical_id, old_props, new_props, stack_name,
+                       logical_id=None):
+    """In place, keeping id and ARN; a lone IPAddressVersion change is a no-op (captured 2026-12-11)."""
+    name = new_props.get("Name") or _physical_name(
+        stack_name, logical_id or physical_id, max_len=128)
+    _old_name, uid, scope = _waf_web_acl_parts(physical_id, old_props)
+    ipset = _waf.ip_set_record(uid, scope)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id,
+        name, ipset.get("Name") if ipset else None,
+        _waf_ip_set_create, _waf_ip_set_delete,
+    )
+    if replaced is not None:
+        return replaced
+
+    _waf_ip_set_check_description(logical_id or physical_id, new_props)
+    try:
+        _waf.update_ip_set_record(ipset, new_props)
+    except _waf.InvalidIPSetError as exc:
+        raise _waf_ip_set_error(logical_id or physical_id, exc) from exc
+    if new_props.get("Tags") != old_props.get("Tags"):
+        _waf.replace_tags(ipset["ARN"], new_props.get("Tags", []))
+    return physical_id, {"Arn": ipset["ARN"], "Id": uid}
+
+
+# ---------------------------------------------------------------------------
 # CloudFront Origin Access Identity
 # ---------------------------------------------------------------------------
 
@@ -14532,6 +14731,120 @@ def _athena_workgroup_delete(physical_id, props):
     _athena._delete_workgroup({"WorkGroup": physical_id, "RecursiveDeleteOption": bool(props.get("RecursiveDeleteOption"))})
 
 
+# --- AWS::Budgets::Budget ---
+# Calls the Budgets handlers CreateBudget (with NotificationsWithSubscribers and
+# ResourceTags), UpdateBudget and DeleteBudget reach. Ref is the budget name, and
+# the type has no Fn::GetAtt attributes. Per the template reference, Budget and
+# ResourceTags update in place, while BudgetName and NotificationsWithSubscribers
+# require replacement; a budget that keeps its BudgetName cannot be replaced, since
+# the new budget is created before the old one is deleted and the name is taken.
+# https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-budgets-budget.html
+
+
+def _budget_timestamp(value):
+    """A TimePeriod Start/End as the API's epoch seconds: the template carries epoch
+    seconds or an ISO 8601 date."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return value
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        pass
+    parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+    return parsed.timestamp()
+
+
+def _budget_spend(spend):
+    """A Spend whose Amount the API carries as a string; a template may give a number."""
+    return {**spend, "Amount": str(spend["Amount"])} if "Amount" in spend else dict(spend)
+
+
+def _budget_api_shape(budget, name):
+    """The BudgetData property as the API's Budget: names, numbers and booleans the
+    template may carry as strings or scalars are coerced to the API types."""
+    data = copy.deepcopy(budget)
+    data["BudgetName"] = name
+    if isinstance(data.get("BudgetLimit"), dict):
+        data["BudgetLimit"] = _budget_spend(data["BudgetLimit"])
+    if isinstance(data.get("PlannedBudgetLimits"), dict):
+        data["PlannedBudgetLimits"] = {str(k): _budget_spend(v) for k, v in data["PlannedBudgetLimits"].items()}
+    if isinstance(data.get("CostFilters"), dict):
+        data["CostFilters"] = {k: v if isinstance(v, list) else [v] for k, v in data["CostFilters"].items()}
+    if isinstance(data.get("CostTypes"), dict):
+        data["CostTypes"] = {k: _cfn_bool(v) for k, v in data["CostTypes"].items()}
+    if isinstance(data.get("TimePeriod"), dict):
+        data["TimePeriod"] = {k: _budget_timestamp(v) for k, v in data["TimePeriod"].items()}
+    return data
+
+
+def _budget_notification_entries(props):
+    entries = copy.deepcopy(props.get("NotificationsWithSubscribers") or [])
+    for entry in entries:
+        notification = entry.get("Notification")
+        if isinstance(notification, dict) and isinstance(notification.get("Threshold"), str):
+            notification["Threshold"] = float(notification["Threshold"])
+    return entries
+
+
+_BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _budget_name(logical_id, props, stack_name):
+    """The explicit BudgetName, else the name a real account generated (us-east-1,
+    2026-12-11): ``{LogicalId}-{region}-{12 alphanumerics}``, with no stack name. The
+    suffix is derived from the stack and logical id (and the replacement seed) so an
+    update recomputes the same name, as ``_physical_name`` does."""
+    explicit = (props.get("Budget") or {}).get("BudgetName")
+    if explicit:
+        return explicit
+    seed = _NAME_SEED.get()
+    digest = int.from_bytes(hashlib.sha256(f"{stack_name}:{logical_id}:{seed}".encode()).digest(), "big")
+    suffix = ""
+    for _ in range(12):
+        digest, index = divmod(digest, len(_BASE62))
+        suffix += _BASE62[index]
+    tail = f"-{get_region()}-{suffix}"
+    return logical_id[:100 - len(tail)] + tail
+
+
+def _budget_call(fn, data, action):
+    status, _headers, body = fn(data)
+    if status >= 400:
+        message = json.loads(body).get("message") if body else None
+        raise ValueError(f"AWS::Budgets::Budget {action} failed: {message or body.decode()}")
+
+
+def _budget_create(logical_id, props, stack_name):
+    name = _budget_name(logical_id, props, stack_name)
+    data = {"Budget": _budget_api_shape(props.get("Budget") or {}, name),
+            "NotificationsWithSubscribers": _budget_notification_entries(props)}
+    if props.get("ResourceTags"):
+        data["ResourceTags"] = copy.deepcopy(props["ResourceTags"])
+    _budget_call(_budgets_svc._create_budget, data, "create")
+    return name, {}
+
+
+def _budget_update(physical_id, old_props, new_props, stack_name, logical_id=None):
+    name = _budget_name(logical_id or physical_id, new_props, stack_name)
+    replaced = _rename_replacement(
+        physical_id, old_props, new_props, stack_name, logical_id, name,
+        physical_id if physical_id in _budgets_svc._budgets else None,
+        _budget_create, _budget_delete)
+    if replaced:
+        return replaced
+    _budget_call(_budgets_svc._update_budget,
+                 {"NewBudget": _budget_api_shape(new_props.get("Budget") or {}, name)}, "update")
+    _reconcile_tag_map(_budgets_svc._tags.setdefault(_budgets_svc._budget_arn(name), {}),
+                       old_props, new_props, "ResourceTags")
+    return name, {}
+
+
+def _budget_delete(physical_id, props):
+    _budgets_svc._delete_budget({"BudgetName": physical_id})
+
+
 def _glue_database_name(logical_id, props, stack_name):
     # DatabaseName is the schema's primary identifier, so it wins over
     # DatabaseInput.Name when both are given.
@@ -15867,9 +16180,10 @@ def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
     schedule = _sched._schedules.get(key)
     if schedule is None:
         return _scheduler_schedule_create(physical_id, new_props, stack_name)
+    _scheduler_check(new_props)
     changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
                                                   "State", "Description") if prop in new_props}
-    changes["ScheduleExpressionTimezone"] = _scheduler_time_zone(new_props) or "UTC"
+    changes["ScheduleExpressionTimezone"] = new_props.get("ScheduleExpressionTimezone") or "UTC"
     changes.update(_scheduler_dates(new_props))
     _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
     schedule.update(changes)
@@ -16059,6 +16373,13 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
     "AWS::ApplicationAutoScaling::ScalingPolicy": ("PolicyName", "ResourceId", "ScalableDimension",
                                                    "ScalingTargetId", "ServiceNamespace"),
+    # Every property but Description is "Update requires: Replacement".
+    "AWS::EC2::SecurityGroupIngress": (
+        "CidrIp", "CidrIpv6", "FromPort", "GroupId", "GroupName", "IpProtocol", "SourcePrefixListId",
+        "SourceSecurityGroupId", "SourceSecurityGroupName", "SourceSecurityGroupOwnerId", "ToPort"),
+    "AWS::EC2::SecurityGroupEgress": (
+        "CidrIp", "CidrIpv6", "DestinationPrefixListId", "DestinationSecurityGroupId", "FromPort",
+        "GroupId", "IpProtocol", "ToPort"),
     "AWS::Events::Archive": ("ArchiveName", "SourceArn"),
     "AWS::CloudFormation::StackSet": ("PermissionModel", "StackSetName"),
     "AWS::DocDB::DBCluster": ("AvailabilityZones", "DBClusterIdentifier", "DBSubnetGroupName", "KmsKeyId",
@@ -16126,6 +16447,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
         "IpAddressType",
     ),
     "AWS::WAFv2::WebACL": ("Name", "Scope"),
+    "AWS::WAFv2::IPSet": ("Name", "Scope"),
     "AWS::CertificateManager::Certificate": _ACM_REPLACEMENT_PROPERTIES,
     "AWS::CloudFront::Function": ("Name",),
     "AWS::CodeDeploy::Application": ("ApplicationName", "ComputePlatform"),
@@ -16170,6 +16492,8 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     # Table, Partition and Connection replace on nested members
     # (TableInput.Name, PartitionInput.Values, ConnectionInput.Name).
     "AWS::Athena::WorkGroup": ("Name",),
+    # BudgetName sits inside Budget: the update handler replaces on a new name.
+    "AWS::Budgets::Budget": ("NotificationsWithSubscribers",),
     "AWS::Glue::Database": ("DatabaseName",),
     "AWS::Glue::Crawler": ("Name",),
     "AWS::Glue::Job": ("Name",),
@@ -16380,6 +16704,12 @@ _RESOURCE_HANDLERS = {
         "update": _athena_workgroup_update,
         "update_with_logical_id": True,
         "delete": _athena_workgroup_delete,
+    },
+    "AWS::Budgets::Budget": {
+        "create": _budget_create,
+        "update": _budget_update,
+        "update_with_logical_id": True,
+        "delete": _budget_delete,
     },
     "AWS::Glue::Database": {
         "create": _glue_database_create,
@@ -16905,6 +17235,16 @@ _RESOURCE_HANDLERS = {
         "update_with_logical_id": True,
         "delete": _ec2_sg_delete,
     },
+    "AWS::EC2::SecurityGroupIngress": {
+        "create": _ec2_sg_ingress_create,
+        "update": _ec2_sg_ingress_update,
+        "delete": _ec2_sg_ingress_delete,
+    },
+    "AWS::EC2::SecurityGroupEgress": {
+        "create": _ec2_sg_egress_create,
+        "update": _ec2_sg_egress_update,
+        "delete": _ec2_sg_egress_delete,
+    },
     "AWS::EC2::InternetGateway": {
         "create": _ec2_igw_create,
         "update": _ec2_igw_update,
@@ -17098,6 +17438,12 @@ _RESOURCE_HANDLERS = {
         "update": _waf_web_acl_update,
         "update_with_logical_id": True,
         "delete": _waf_web_acl_delete,
+    },
+    "AWS::WAFv2::IPSet": {
+        "create": _waf_ip_set_create,
+        "update": _waf_ip_set_update,
+        "update_with_logical_id": True,
+        "delete": _waf_ip_set_delete,
     },
     "AWS::CloudFront::CloudFrontOriginAccessIdentity": {
         "create": _cf_oai_create,

@@ -638,6 +638,23 @@ def test_ec2_describe_security_groups_malformed_id(ec2):
     assert error["Message"] == 'Invalid id: "sg-0123456789abcdef0"'
 
 
+def test_ec2_describe_security_groups_by_name_in_the_default_vpc(ec2):
+    """GroupNames is [Default VPC] (botocore); the not-found text is from aws/aws-cli#3225."""
+    name = f"qa-ec2-sg-name-{_uuid_mod.uuid4().hex[:8]}"
+    sg_id = ec2.create_security_group(GroupName=name, Description="by name")["GroupId"]
+    vpc_id = ec2.describe_security_groups(GroupIds=[sg_id])["SecurityGroups"][0]["VpcId"]
+    try:
+        groups = ec2.describe_security_groups(GroupNames=[name])["SecurityGroups"]
+        assert [g["GroupId"] for g in groups] == [sg_id]
+        with pytest.raises(ClientError) as exc:
+            ec2.describe_security_groups(GroupNames=[f"{name}-missing"])
+        assert exc.value.response["Error"] == {
+            "Code": "InvalidGroup.NotFound",
+            "Message": f"The security group '{name}-missing' does not exist in default VPC '{vpc_id}'"}
+    finally:
+        ec2.delete_security_group(GroupId=sg_id)
+
+
 def test_ec2_sg_authorize_revoke_ingress(ec2):
     sg_id = ec2.create_security_group(GroupName="qa-ec2-sg-rules", Description="rules test")["GroupId"]
 

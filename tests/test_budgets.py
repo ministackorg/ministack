@@ -53,9 +53,9 @@ def test_budgets_create_and_describe(budgets):
     assert budget["BudgetName"] == name
     assert budget["BudgetType"] == "COST"
     assert budget["TimeUnit"] == "MONTHLY"
-    assert budget["BudgetLimit"] == {"Amount": "500", "Unit": "USD"}
+    assert budget["BudgetLimit"] == {"Amount": "500.0", "Unit": "USD"}
     # A brand-new budget reports zero spend, never an invented nonzero value.
-    assert budget["CalculatedSpend"]["ActualSpend"] == {"Amount": "0", "Unit": "USD"}
+    assert budget["CalculatedSpend"]["ActualSpend"] == {"Amount": "0.0", "Unit": "USD"}
     assert "ForecastedSpend" not in budget["CalculatedSpend"]
     assert "LastUpdatedTime" in budget
 
@@ -146,7 +146,7 @@ def test_budgets_update_budget(budgets):
     )
 
     resp = budgets.describe_budget(AccountId=ACCOUNT_ID, BudgetName=name)
-    assert resp["Budget"]["BudgetLimit"] == {"Amount": "999", "Unit": "USD"}
+    assert resp["Budget"]["BudgetLimit"] == {"Amount": "999.0", "Unit": "USD"}
 
 
 def test_budgets_update_budget_keeps_time_period_when_omitted(budgets):
@@ -644,3 +644,16 @@ def test_budgets_tag_resource_wrong_account_arn_not_found(budgets, real_account_
         budgets.tag_resource(ResourceARN=arn, ResourceTags=[{"Key": "env", "Value": "dev"}])
 
     assert exc_info.value.response["Error"]["Code"] == "NotFoundException"
+
+
+def test_budgets_whole_number_amounts_are_returned_with_a_decimal_point(budgets):
+    """Recorded from a real account (us-east-1, 2026-12-11): a limit created as "1" is
+    described as "1.0", and ActualSpend of a new budget is "0.0"."""
+    name = f"budget-{_uid()}"
+    budgets.create_budget(AccountId=ACCOUNT_ID, Budget=_budget(name, BudgetLimit={"Amount": "1", "Unit": "USD"}))
+    got = budgets.describe_budget(AccountId=ACCOUNT_ID, BudgetName=name)["Budget"]
+    assert got["BudgetLimit"] == {"Amount": "1.0", "Unit": "USD"}
+    assert got["CalculatedSpend"]["ActualSpend"] == {"Amount": "0.0", "Unit": "USD"}
+    budgets.update_budget(AccountId=ACCOUNT_ID, NewBudget=_budget(name, BudgetLimit={"Amount": "20", "Unit": "USD"}))
+    assert budgets.describe_budget(AccountId=ACCOUNT_ID, BudgetName=name)["Budget"]["BudgetLimit"][
+        "Amount"] == "20.0"

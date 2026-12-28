@@ -5169,7 +5169,6 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     container_env.update(execution_credentials(config))
     if image_runtime:
         container_env.update({
-            "AWS_ACCOUNT_ID": get_account_id(),
             "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
             "AWS_LAMBDA_LOG_GROUP_NAME": (config.get("LoggingConfig") or {}).get("LogGroup")
             or f"/aws/lambda/{config['FunctionName']}",
@@ -5419,8 +5418,7 @@ def _spawn_lambda_container_impl(config: dict, code_zip: bytes | None,
     runtime_api = None
     if image_runtime:
         bind_host, api_host = _runtime_api_address(client, network)
-        # Desktop forwards every container through loopback. Require a private Host
-        # alias there because the peer address no longer identifies the container.
+        # On loopback (Docker Desktop) the peer address can't identify the container: require a private Host alias.
         alias = f"runtime-{new_uuid()}" if bind_host == "127.0.0.1" else None
         if alias:
             api_host = alias

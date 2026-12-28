@@ -2747,6 +2747,7 @@ def test_s3_eventbridge_notification(s3, sqs, eb):
     assert body["detail-type"] == "Object Created"
     assert body["detail"]["bucket"]["name"] == "s3-eb-bkt"
     assert body["detail"]["object"]["key"] == "hello.txt"
+    assert "version-id" not in body["detail"]["object"]
     assert body["detail"]["reason"] == "PutObject"
 
 
@@ -2831,6 +2832,7 @@ def test_s3_eventbridge_notification_copy_reason(s3, sqs, eb):
     body = json.loads(msgs["Messages"][0]["Body"])
     assert body["detail-type"] == "Object Created"
     assert body["detail"]["object"]["key"] == "dst.txt"
+    assert "version-id" not in body["detail"]["object"]
     assert body["detail"]["reason"] == "CopyObject"
 
 
@@ -2863,6 +2865,72 @@ def test_s3_eventbridge_notification_object_deleted(s3, sqs, eb):
     assert body["detail-type"] == "Object Deleted"
     assert body["detail"]["reason"] == "DeleteObject"
     assert body["detail"]["deletion-type"] == "Permanently Deleted"
+    assert "version-id" not in body["detail"]["object"]
+
+
+def _eventbridge_bucket(s3, sqs, eb):
+    """A versioned bucket whose events reach a queue through EventBridge: (bucket, receive the next event)."""
+    bucket = _bucket(s3, versioned=True)
+    s3.put_bucket_notification_configuration(
+        Bucket=bucket,
+        NotificationConfiguration={"EventBridgeConfiguration": {}},
+    )
+    queue_url, queue_arn = _queue(sqs, bucket)
+    eb.put_rule(
+        Name=bucket,
+        EventPattern=json.dumps({"source": ["aws.s3"], "detail": {"bucket": {"name": [bucket]}}}),
+        State="ENABLED",
+    )
+    eb.put_targets(Rule=bucket, Targets=[{"Id": "t", "Arn": queue_arn}])
+
+    def next_event():
+        [msg] = sqs.receive_message(QueueUrl=queue_url, WaitTimeSeconds=5)["Messages"]
+        sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+        return json.loads(msg["Body"])
+
+    return bucket, next_event
+
+
+def test_s3_eventbridge_notification_version_id(s3, sqs, eb):
+    """``object.version-id`` is the version the request made, or the delete marker, but never ``null``."""
+    bucket, next_event = _eventbridge_bucket(s3, sqs, eb)
+    put = s3.put_object(Bucket=bucket, Key="src.txt", Body=b"x")
+    assert next_event()["detail"]["object"]["version-id"] == put["VersionId"]
+    copied = s3.copy_object(Bucket=bucket, Key="dst.txt", CopySource=f"{bucket}/src.txt")
+    assert next_event()["detail"]["object"]["version-id"] == copied["VersionId"]
+    deleted = s3.delete_object(Bucket=bucket, Key="src.txt")
+    assert next_event()["detail"]["object"]["version-id"] == deleted["VersionId"]
+
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Suspended"})
+    assert s3.delete_object(Bucket=bucket, Key="dst.txt")["VersionId"] == "null"
+    assert "version-id" not in next_event()["detail"]["object"]
+
+
+def test_s3_eventbridge_notification_annotations(s3, sqs, eb):
+    """Annotation events have a detail-type of their own and describe the annotation, not the object."""
+    bucket, next_event = _eventbridge_bucket(s3, sqs, eb)
+    version = s3.put_object(Bucket=bucket, Key="src.txt", Body=b"x")["VersionId"]
+    assert next_event()["detail-type"] == "Object Created"
+
+    s3.put_object_annotation(Bucket=bucket, Key="src.txt", AnnotationName="a", AnnotationPayload=b"abc")
+    created = next_event()
+    assert created["detail-type"] == "Object Annotation Created"
+    assert created["detail"]["reason"] == "PutObjectAnnotation"
+    assert created["detail"]["object"] == {"key": "src.txt", "version-id": version}
+    assert created["detail"]["object-annotation"] == [{"name": "a", "size": 3, "etag": hashlib.md5(b"abc").hexdigest()}]
+
+    s3.copy_object(Bucket=bucket, Key="with.txt", CopySource=f"{bucket}/src.txt")
+    assert next_event()["detail"]["object"]["has-object-annotation"] is True
+    s3.copy_object(Bucket=bucket, Key="without.txt", CopySource=f"{bucket}/src.txt", AnnotationDirective="EXCLUDE")
+    assert next_event()["detail"]["object"]["has-object-annotation"] is False
+
+    s3.delete_object_annotation(Bucket=bucket, Key="src.txt", AnnotationName="a")
+    removed = next_event()
+    assert removed["detail-type"] == "Object Annotation Removed"
+    assert removed["detail"]["reason"] == "DeleteObjectAnnotation"
+    assert removed["detail"]["object"] == {"key": "src.txt", "version-id": version}
+    assert removed["detail"]["object-annotation"] == [{"name": "a"}]
+
 
 def test_s3_list_object_versions(s3):
     s3.create_bucket(Bucket="s3-ver-bkt")
@@ -10027,6 +10095,210 @@ def test_s3_cross_region_copy_and_upload_part_copy(s3):
             client.delete_bucket(Bucket=bucket)
 
 
+@pytest.fixture
+def copy_across_accounts():
+    """A versioned source bucket in one account and a destination bucket in another: ``(owner, copier, src, dst)``."""
+    owner, copier = _s3_account("111111111111"), _s3_account("222222222222")
+    tag = _uuid_mod.uuid4().hex[:8]
+    src, dst = f"copy-xacct-src-{tag}", f"copy-xacct-dst-{tag}"
+    owner.create_bucket(Bucket=src)
+    owner.put_bucket_versioning(Bucket=src, VersioningConfiguration={"Status": "Enabled"})
+    copier.create_bucket(Bucket=dst)
+    yield owner, copier, src, dst
+    _purge_foreign(owner, src)
+    _purge_foreign(copier, dst)
+
+
+def _allow_account(client, bucket, account_id, *actions):
+    client.put_bucket_policy(Bucket=bucket, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{account_id}:root"}, "Action": list(actions),
+        "Resource": f"arn:aws:s3:::{bucket}/*"}]}))
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_object_from_another_accounts_bucket(copy_across_accounts):
+    """A source its owner's bucket policy opens is copied with its metadata and tags, the named version included."""
+    owner, copier, src, dst = copy_across_accounts
+    old = owner.put_object(Bucket=src, Key="k", Body=b"old", Metadata={"n": "1"}, Tagging="n=1")["VersionId"]
+    owner.put_object(Bucket=src, Key="k", Body=b"new", Metadata={"n": "2"}, Tagging="n=2")
+    owner.put_object_annotation(Bucket=src, Key="k", AnnotationName="note", AnnotationPayload=b"abc")
+    assert _denied(copier.copy_object, Bucket=dst, Key="current", CopySource={"Bucket": src, "Key": "k"})
+
+    _allow_account(owner, src, "222222222222", "s3:GetObject*", "s3:ListObjectAnnotations")
+    copier.copy_object(Bucket=dst, Key="current", CopySource={"Bucket": src, "Key": "k"})
+    copied = copier.copy_object(Bucket=dst, Key="named", CopySource={"Bucket": src, "Key": "k", "VersionId": old})
+    assert copied["CopySourceVersionId"] == old
+    for key, body, n in (("current", b"new", "2"), ("named", b"old", "1")):
+        copied = copier.get_object(Bucket=dst, Key=key)
+        assert (copied["Body"].read(), copied["Metadata"]) == (body, {"n": n})
+        assert copier.get_object_tagging(Bucket=dst, Key=key)["TagSet"] == [{"Key": "n", "Value": n}]
+    note = copier.get_object_annotation(Bucket=dst, Key="current", AnnotationName="note")
+    assert note["AnnotationPayload"].read() == b"abc"
+
+
+@pytest.mark.auth_contract
+def test_s3_upload_part_copy_from_another_accounts_bucket(copy_across_accounts):
+    owner, copier, src, dst = copy_across_accounts
+    old = owner.put_object(Bucket=src, Key="k", Body=b"old")["VersionId"]
+    owner.put_object(Bucket=src, Key="k", Body=b"new")
+    _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:GetObjectVersion")
+    for source, body in (({"Bucket": src, "Key": "k"}, b"new"),
+                         ({"Bucket": src, "Key": "k", "VersionId": old}, b"old")):
+        upload_id = copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]
+        part = copier.upload_part_copy(Bucket=dst, Key="multi", UploadId=upload_id, PartNumber=1, CopySource=source)
+        copier.complete_multipart_upload(Bucket=dst, Key="multi", UploadId=upload_id, MultipartUpload={
+            "Parts": [{"PartNumber": 1, "ETag": part["CopyPartResult"]["ETag"]}]})
+        assert copier.get_object(Bucket=dst, Key="multi")["Body"].read() == body
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("extra,copied", [
+    (("GetObjectTagging",), {"tagged"}),
+    (("GetObjectVersionTagging",), {"tagged version"}),
+    (("GetObjectAnnotation",), set()),
+    (("GetObjectAnnotation", "ListObjectAnnotations"), {"noted"}),
+    (("GetObjectVersionAnnotation", "ListObjectVersionAnnotations"), {"noted version"}),
+], ids=lambda value: "+".join(sorted(value)) or "none")
+def test_s3_copy_from_another_account_needs_grants_for_tags_and_annotations(copy_across_accounts, extra, copied):
+    """Reading the object is not enough when its tags or annotations come along (recorded on AWS, us-west-2)."""
+    owner, copier, src, dst = copy_across_accounts
+    tagged = owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")["VersionId"]
+    noted = owner.put_object(Bucket=src, Key="noted", Body=b"x")["VersionId"]
+    owner.put_object_annotation(Bucket=src, Key="noted", AnnotationName="note", AnnotationPayload=b"abc")
+    _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:GetObjectVersion", *(f"s3:{a}" for a in extra))
+    for name, source in (("tagged", {"Key": "tagged"}), ("tagged version", {"Key": "tagged", "VersionId": tagged}),
+                         ("noted", {"Key": "noted"}), ("noted version", {"Key": "noted", "VersionId": noted})):
+        request = {"Bucket": dst, "Key": "copy", "CopySource": {"Bucket": src, **source}}
+        if name in copied:
+            copier.copy_object(**request)
+        else:
+            assert _denied(copier.copy_object, **request), name
+    copier.copy_object(Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"}, TaggingDirective="REPLACE")
+    copier.copy_object(Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "noted"},
+                       AnnotationDirective="EXCLUDE")
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_object_into_another_accounts_bucket(copy_across_accounts):
+    """The caller's own source is found, and tags and annotations need their own grants on the destination."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_object(Bucket=src, Key="plain", Body=b"pushed")
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    owner.put_object(Bucket=src, Key="noted", Body=b"x")
+    owner.put_object_annotation(Bucket=src, Key="noted", AnnotationName="note", AnnotationPayload=b"abc")
+
+    def copy(key, client=owner, **directives):
+        return client.copy_object(Bucket=dst, Key=key, CopySource={"Bucket": src, "Key": key}, **directives)
+
+    _allow_account(copier, dst, "111111111111", "s3:PutObject")
+    copy("plain")
+    assert copier.get_object(Bucket=dst, Key="plain")["Body"].read() == b"pushed"
+    copy("tagged", TaggingDirective="REPLACE")
+    copy("noted", AnnotationDirective="EXCLUDE")
+    assert _denied(copy, key="tagged")
+    assert _denied(copy, key="plain", TaggingDirective="REPLACE", Tagging="c=d")
+    assert _denied(copy, key="noted")
+
+    _allow_account(copier, dst, "111111111111", "s3:PutObject", "s3:PutObjectTagging", "s3:PutObjectAnnotation")
+    copy("tagged")
+    copy("noted")
+    assert copier.get_object_tagging(Bucket=dst, Key="tagged")["TagSet"] == [{"Key": "a", "Value": "b"}]
+    note = copier.get_object_annotation(Bucket=dst, Key="noted", AnnotationName="note")
+    assert note["AnnotationPayload"].read() == b"abc"
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_inside_another_accounts_bucket(copy_across_accounts):
+    """Tags need the read and the write grant when both ends are in the other account's bucket."""
+    owner, copier, src, _ = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    request = {"Bucket": src, "Key": "copy", "CopySource": {"Bucket": src, "Key": "tagged"}}
+    for extra in ((), ("s3:GetObjectTagging",), ("s3:PutObjectTagging",)):
+        _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:PutObject", *extra)
+        assert _denied(copier.copy_object, **request), extra
+    _allow_account(owner, src, "222222222222", "s3:GetObject", "s3:PutObject", "s3:GetObjectTagging",
+                   "s3:PutObjectTagging")
+    copier.copy_object(**request)
+    assert owner.get_object_tagging(Bucket=src, Key="copy")["TagSet"] == [{"Key": "a", "Value": "b"}]
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_of_an_object_its_acl_opens_to_another_account(copy_across_accounts):
+    """An object ACL's READ grant allows the copy, but does not cover the object's tags."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_bucket_ownership_controls(
+        Bucket=src, OwnershipControls={"Rules": [{"ObjectOwnership": "BucketOwnerPreferred"}]})
+    reader_id = copier.list_buckets()["Owner"]["ID"]
+    for key, tagging in (("plain", ""), ("tagged", "a=b")):
+        owner.put_object(Bucket=src, Key=key, Body=b"x", Tagging=tagging)
+        _grant_object_acl(owner, src, key, [(reader_id, "READ")])
+    copier.copy_object(Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "plain"})
+    assert copier.get_object(Bucket=dst, Key="copy")["Body"].read() == b"x"
+    assert _denied(copier.copy_object, Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"})
+
+
+@pytest.mark.auth_contract
+def test_s3_upload_part_copy_into_a_deleted_bucket_does_not_read_the_source(copy_across_accounts):
+    """An upload whose bucket is gone cannot take a part from another account's private object."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_object(Bucket=src, Key="k", Body=b"secret")
+    part = {"Bucket": dst, "Key": "multi", "PartNumber": 1, "CopySource": {"Bucket": src, "Key": "k"},
+            "UploadId": copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]}
+    assert _denied(copier.upload_part_copy, **part)
+    copier.delete_bucket(Bucket=dst)
+    try:
+        with pytest.raises(ClientError) as err:
+            copier.upload_part_copy(**part)
+        assert err.value.response["Error"]["Code"] == "NoSuchBucket"
+    finally:
+        copier.create_bucket(Bucket=dst)
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_object_with_an_upload_id_still_needs_the_tag_grant(copy_across_accounts):
+    """Only partNumber and uploadId together make a part copy, which takes no tags."""
+    owner, copier, src, dst = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    _allow_account(owner, src, "222222222222", "s3:GetObject")
+
+    def add_upload_id(request, **_):
+        request.url += "?uploadId=x"
+
+    copier.meta.events.register("before-sign.s3.CopyObject", add_upload_id)
+    assert _denied(copier.copy_object, Bucket=dst, Key="copy", CopySource={"Bucket": src, "Key": "tagged"})
+
+
+@pytest.mark.auth_contract
+def test_s3_anonymous_copy_needs_the_tag_grant_on_the_destination(copy_across_accounts):
+    """A public policy without PutObjectTagging refuses an unsigned copy that writes tags, as it does a signed one."""
+    owner, _, src, _ = copy_across_accounts
+    owner.put_object(Bucket=src, Key="tagged", Body=b"x", Tagging="a=b")
+    owner.delete_public_access_block(Bucket=src)
+    owner.put_bucket_policy(Bucket=src, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": "*", "Action": ["s3:GetObject", "s3:GetObjectTagging", "s3:PutObject"],
+        "Resource": f"arn:aws:s3:::{src}/*"}]}))
+    for directive in ({}, {"x-amz-tagging-directive": "REPLACE", "x-amz-tagging": "c=d"}):
+        copied = requests.put(f"{ENDPOINT}/{src}/copy", headers={"x-amz-copy-source": f"{src}/tagged", **directive})
+        assert copied.status_code == 403, directive
+
+
+@pytest.mark.auth_contract
+def test_s3_copy_takes_the_version_its_grant_was_checked_for(copy_across_accounts):
+    """A blank versionId in front of a real one does not turn the version's grant into one for the current object."""
+    owner, copier, src, dst = copy_across_accounts
+    old = owner.put_object(Bucket=src, Key="k", Body=b"old")["VersionId"]
+    owner.put_object(Bucket=src, Key="k", Body=b"new")
+    _allow_account(owner, src, "222222222222", "s3:GetObjectVersion")
+    source = f"{src}/k?versionId=&versionId={old}"
+    copier.copy_object(Bucket=dst, Key="copy", CopySource=source)
+    upload_id = copier.create_multipart_upload(Bucket=dst, Key="multi")["UploadId"]
+    part = copier.upload_part_copy(Bucket=dst, Key="multi", UploadId=upload_id, PartNumber=1, CopySource=source)
+    copier.complete_multipart_upload(Bucket=dst, Key="multi", UploadId=upload_id, MultipartUpload={
+        "Parts": [{"PartNumber": 1, "ETag": part["CopyPartResult"]["ETag"]}]})
+    for key in ("copy", "multi"):
+        assert copier.get_object(Bucket=dst, Key=key)["Body"].read() == b"old"
+
+
 # ---------------------------------------------------------------------------
 # Cross-Region Replication (#2158)
 # ---------------------------------------------------------------------------
@@ -14585,3 +14857,19 @@ def test_s3_intelligent_tiering_validation(s3):
             Bucket=bucket)["IntelligentTieringConfigurationList"]] == ["x" * 64]
     finally:
         s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_copy_replies_carry_sse_and_the_source_checksum(s3):
+    """Recorded on AWS (eu-north-1, 2026-12-28): SSE-S3 on both replies, the source's CRC32 on CopyObject."""
+    bucket = _bucket(s3)
+    s3.put_object(Bucket=bucket, Key="src", Body=b"new", ChecksumAlgorithm="CRC32")
+    copied = s3.copy_object(Bucket=bucket, Key="dst", CopySource=f"{bucket}/src")
+    assert copied["ServerSideEncryption"] == "AES256"
+    assert copied["CopyObjectResult"]["ChecksumCRC32"] == "a+NERQ=="
+    assert copied["CopyObjectResult"]["ChecksumType"] == "FULL_OBJECT"
+    upload = s3.create_multipart_upload(Bucket=bucket, Key="mpu")["UploadId"]
+    try:
+        part = s3.upload_part_copy(Bucket=bucket, Key="mpu", UploadId=upload, PartNumber=1, CopySource=f"{bucket}/src")
+        assert part["ServerSideEncryption"] == "AES256"
+    finally:
+        s3.abort_multipart_upload(Bucket=bucket, Key="mpu", UploadId=upload)

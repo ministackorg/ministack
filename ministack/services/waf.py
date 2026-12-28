@@ -490,6 +490,11 @@ _DUPLICATE_ITEM_MESSAGE = ("AWS WAF couldn’t perform the operation because som
                           "request is a duplicate of an existing one.")
 
 
+# Both UpdateIPSet and DeleteIPSet answered with this text on a real account (2026-12-11).
+_OPTIMISTIC_LOCK_MESSAGE = ("AWS WAF couldn’t save your changes because someone changed the resource "
+                            "after you started to edit it. Reapply your changes.")
+
+
 def _create_web_acl(data):
     name = data.get("Name", "")
     if not name:
@@ -642,25 +647,106 @@ def _associated_resource_type(resource_arn):
 # IPSet
 # ---------------------------------------------------------------------------
 
+class DuplicateItemError(Exception):
+    """An IP set with this name already exists in the scope."""
+
+
+class InvalidIPSetError(Exception):
+    """A Description or address AWS WAF refuses."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# botocore EntityDescription; message captured 2026-12-11.
+_IP_SET_DESCRIPTION_PATTERN = r"^[\w+=:#@/\-,\.][\w+=:#@/\-,\.\s]+[\w+=:#@/\-,\.]$"
+_IP_SET_DESCRIPTION_RE = re.compile(_IP_SET_DESCRIPTION_PATTERN)
+
+
+def _validate_ip_set_description(description):
+    if not _IP_SET_DESCRIPTION_RE.match(description):
+        raise InvalidIPSetError(
+            "ValidationException",
+            f"1 validation error detected: Value '{description}' at 'description' failed to satisfy constraint: "
+            f"Member must satisfy regular expression pattern: {_IP_SET_DESCRIPTION_PATTERN}")
+
+
+def _validate_ip_set_input(version, props):
+    """Check the Description and that each address is of the set's IP version (captured 2026-12-11)."""
+    if "Description" in props:
+        _validate_ip_set_description(props["Description"])
+    wanted = 4 if version == "IPV4" else 6
+    for address in props.get("Addresses", []):
+        try:
+            ok = ipaddress.ip_network(address, strict=False).version == wanted
+        except ValueError:
+            ok = False
+        if not ok:
+            raise InvalidIPSetError(
+                "WAFInvalidParameterException",
+                "Error reason: The parameter contains formatting that is not valid., "
+                f"field: IP_ADDRESS, parameter: {address}")
+
+
+def create_ip_set_record(name, scope, props):
+    """Store an IP set and return ``(id, arn, record)``; shared by the API and CloudFormation."""
+    scope = _normalize_scope(scope)
+    _validate_ip_set_input(props.get("IPAddressVersion", "IPV4"), props)
+    for existing in _values_for_scope(_ip_sets, scope):
+        if existing["Name"] == name and existing.get("Scope", scope) == scope:
+            raise DuplicateItemError(name)
+    uid = new_uuid()
+    arn = _ipset_arn(name, uid, scope)
+    record = {
+        "ARN": arn, "Id": uid, "Name": name,
+        "Description": props.get("Description", ""),
+        "IPAddressVersion": props.get("IPAddressVersion", "IPV4"),
+        "Addresses": props.get("Addresses", []),
+        "LockToken": new_uuid(),
+        "Scope": scope,
+    }
+    _ip_sets.set_scoped(get_account_id(), _scope_home_region(scope), uid, record)
+    _waf_tags[arn] = props.get("Tags", [])
+    return uid, arn, record
+
+
+def ip_set_record(uid, scope):
+    """The stored IP set, or None."""
+    return _resource_from_scope(_ip_sets, uid, scope)
+
+
+def update_ip_set_record(ipset, props):
+    """UpdateIPSet: new description and addresses, new lock token; IPAddressVersion stays."""
+    _validate_ip_set_input(ipset["IPAddressVersion"], props)
+    ipset["Description"] = props.get("Description", "")
+    ipset["Addresses"] = props.get("Addresses", ipset["Addresses"])
+    ipset["LockToken"] = new_uuid()
+    return ipset
+
+
+def replace_tags(arn, tags):
+    """Set the resource's tags, as a stack update of Tags does."""
+    _waf_tags[arn] = list(tags)
+
+
+def delete_ip_set_record(uid, scope):
+    ipset = _ip_sets.pop_scoped(get_account_id(), _scope_home_region(scope), uid, None)
+    if ipset:
+        _waf_tags.pop(ipset["ARN"], None)
+
+
 def _create_ip_set(data):
     name = data.get("Name", "")
     scope = _normalize_scope(data.get("Scope", "REGIONAL"))
-    for existing in _values_for_scope(_ip_sets, scope):
-        if existing["Name"] == name and existing.get("Scope", scope) == scope:
-            return _waf_err("WAFDuplicateItemException", _DUPLICATE_ITEM_MESSAGE)
-    uid = new_uuid()
-    lock_token = new_uuid()
-    arn = _ipset_arn(name, uid, scope)
-    _ip_sets.set_scoped(get_account_id(), _scope_home_region(scope), uid, {
-        "ARN": arn, "Id": uid, "Name": name,
-        "Description": data.get("Description", ""),
-        "IPAddressVersion": data.get("IPAddressVersion", "IPV4"),
-        "Addresses": data.get("Addresses", []),
-        "LockToken": lock_token,
-        "Scope": scope,
-    })
-    _waf_tags[arn] = data.get("Tags", [])
-    return json_response({"Summary": {"ARN": arn, "Id": uid, "Name": name, "LockToken": lock_token}})
+    try:
+        uid, arn, record = create_ip_set_record(name, scope, data)
+    except DuplicateItemError:
+        return _waf_err("WAFDuplicateItemException", _DUPLICATE_ITEM_MESSAGE)
+    except InvalidIPSetError as exc:
+        return _waf_err(exc.code, exc.message)
+    return json_response({"Summary": {"ARN": arn, "Id": uid, "Name": name, "LockToken": record["LockToken"]}})
 
 
 def _get_ip_set(data):
@@ -677,20 +763,24 @@ def _update_ip_set(data):
     ipset = _resource_from_scope(_ip_sets, uid, data.get("Scope", "REGIONAL"))
     if not ipset:
         return _waf_err("WAFNonexistentItemException", f"IPSet {uid} not found")
-    ipset["Description"] = data.get("Description", "")
-    ipset["Addresses"] = data.get("Addresses", ipset["Addresses"])
-    ipset["LockToken"] = new_uuid()
+    if data.get("LockToken", "") != ipset["LockToken"]:
+        return _waf_err("WAFOptimisticLockException", _OPTIMISTIC_LOCK_MESSAGE)
+    try:
+        update_ip_set_record(ipset, data)
+    except InvalidIPSetError as exc:
+        return _waf_err(exc.code, exc.message)
     return json_response({"NextLockToken": ipset["LockToken"]})
 
 
 def _delete_ip_set(data):
     uid = data.get("Id", "")
-    ipset = _resource_from_scope(_ip_sets, uid, data.get("Scope", "REGIONAL"))
+    scope = data.get("Scope", "REGIONAL")
+    ipset = _resource_from_scope(_ip_sets, uid, scope)
     if not ipset:
         return _waf_err("WAFNonexistentItemException", f"IPSet {uid} not found")
-    arn = ipset["ARN"]
-    _ip_sets.pop_scoped(get_account_id(), _scope_home_region(data.get("Scope", "REGIONAL")), uid, None)
-    _waf_tags.pop(arn, None)
+    if data.get("LockToken", "") != ipset["LockToken"]:
+        return _waf_err("WAFOptimisticLockException", _OPTIMISTIC_LOCK_MESSAGE)
+    delete_ip_set_record(uid, scope)
     return json_response({})
 
 
@@ -1258,7 +1348,8 @@ def _transform(value, transformations):
 
 def api_rules_from_cfn(rules):
     """CloudFormation rules in the API shape: a ByteMatchStatement's plain SearchString, or its
-    SearchStringBase64, becomes the API's base64 blob (aws-properties-wafv2-webacl-bytematchstatement)."""
+    SearchStringBase64, becomes the API's base64 blob (aws-properties-wafv2-webacl-bytematchstatement), and an
+    IPSetReferenceStatement's Arn becomes ARN."""
     if isinstance(rules, list):
         return [api_rules_from_cfn(r) for r in rules]
     if not isinstance(rules, dict):
@@ -1268,6 +1359,9 @@ def api_rules_from_cfn(rules):
         match["SearchString"] = base64.b64encode(str(match["SearchString"]).encode()).decode()
     if isinstance(match, dict) and "SearchStringBase64" in match:
         match["SearchString"] = match.pop("SearchStringBase64")
+    # CloudFormation spells the member Arn, the API ARN (aws-properties-wafv2-webacl-ipsetreferencestatement).
+    if isinstance(ref := out.get("IPSetReferenceStatement"), dict) and "Arn" in ref:
+        ref["ARN"] = ref.pop("Arn")
     return out
 
 

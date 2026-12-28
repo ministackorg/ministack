@@ -2608,6 +2608,159 @@ def test_apigwv1_http_proxy_timeout_is_configurable(monkeypatch):
     assert _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0) == 30.0
 
 
+@contextlib.contextmanager
+def _slow_upstream(delay_seconds, trickle=False):
+    """An HTTP backend that answers after `delay_seconds`. With `trickle` it
+    sends the headers at once and one body byte every 0.2s for that long."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"slow": true}'
+            if trickle:
+                count = int(delay_seconds / 0.2)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(count))
+                self.end_headers()
+                try:
+                    for _ in range(count):
+                        self.wfile.write(b" ")
+                        self.wfile.flush()
+                        time.sleep(0.2)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            time.sleep(delay_seconds)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/slow"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _http_proxy_api(apigw_v1, uri, **integration_args):
+    """A REST API whose GET /slow is an HTTP_PROXY to `uri`, deployed to `test`."""
+    api_id = apigw_v1.create_rest_api(name=f"v1-proxy-timeout-{_uuid_mod.uuid4().hex[:8]}")["id"]
+    root = next(r for r in apigw_v1.get_resources(restApiId=api_id)["items"] if r["path"] == "/")
+    resource_id = apigw_v1.create_resource(restApiId=api_id, parentId=root["id"], pathPart="slow")["id"]
+    apigw_v1.put_method(restApiId=api_id, resourceId=resource_id, httpMethod="GET", authorizationType="NONE")
+    apigw_v1.put_integration(
+        restApiId=api_id, resourceId=resource_id, httpMethod="GET",
+        type=integration_args.pop("type", "HTTP_PROXY"), integrationHttpMethod="GET", uri=uri, **integration_args,
+    )
+    apigw_v1.create_deployment(restApiId=api_id, stageName="test")
+    return api_id, resource_id
+
+
+def _invoke_slow(api_id):
+    """(status, headers, body, elapsed seconds) of GET /test/slow."""
+    import urllib.error as _urlerr
+
+    host = f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}"
+    req = urllib.request.Request(f"http://{host}/test/slow", method="GET")
+    req.add_header("Host", host)
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, resp.headers, resp.read(), time.monotonic() - started
+    except _urlerr.HTTPError as e:
+        return e.code, e.headers, e.read(), time.monotonic() - started
+
+
+def test_apigwv1_http_proxy_waits_for_the_integration_timeout(apigw_v1):
+    """A backend slower than 30s still answers when timeoutInMillis allows it."""
+    with _slow_upstream(35) as uri:
+        api_id, _ = _http_proxy_api(apigw_v1, uri, timeoutInMillis=60000)
+        try:
+            status, _headers, body, elapsed = _invoke_slow(api_id)
+        finally:
+            apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == 200, body
+    assert json.loads(body) == {"slow": True}
+    assert elapsed >= 35
+
+
+def test_apigwv1_http_proxy_past_the_integration_timeout_answers_504(apigw_v1):
+    """INTEGRATION_TIMEOUT: 504 {"message": "Endpoint request timed out"}, at timeoutInMillis."""
+    with _slow_upstream(6) as uri:
+        api_id, _ = _http_proxy_api(apigw_v1, uri, timeoutInMillis=1000)
+        try:
+            status, headers, body, elapsed = _invoke_slow(api_id)
+        finally:
+            apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == 504
+    assert json.loads(body) == {"message": "Endpoint request timed out"}
+    assert headers["Content-Type"] == "application/json"
+    assert headers["x-amzn-RequestId"]
+    assert elapsed < 4
+
+
+def test_apigwv1_http_proxy_timeout_bounds_the_whole_response(apigw_v1):
+    """A backend that keeps sending bytes past timeoutInMillis still times out."""
+    with _slow_upstream(6, trickle=True) as uri:
+        api_id, _ = _http_proxy_api(apigw_v1, uri, timeoutInMillis=1000)
+        try:
+            status, _headers, body, elapsed = _invoke_slow(api_id)
+        finally:
+            apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == 504
+    assert json.loads(body) == {"message": "Endpoint request timed out"}
+    assert elapsed < 4
+
+
+def test_apigwv1_http_proxy_timeout_set_by_update_integration(apigw_v1):
+    """UpdateIntegration's string patch value is the timeout the data plane uses."""
+    with _slow_upstream(6) as uri:
+        api_id, resource_id = _http_proxy_api(apigw_v1, uri)
+        try:
+            apigw_v1.update_integration(
+                restApiId=api_id, resourceId=resource_id, httpMethod="GET",
+                patchOperations=[{"op": "replace", "path": "/timeoutInMillis", "value": "1000"}],
+            )
+            assert apigw_v1.get_integration(
+                restApiId=api_id, resourceId=resource_id, httpMethod="GET")["timeoutInMillis"] == 1000
+            apigw_v1.create_deployment(restApiId=api_id, stageName="test")
+            status, _headers, body, elapsed = _invoke_slow(api_id)
+        finally:
+            apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == 504
+    assert json.loads(body) == {"message": "Endpoint request timed out"}
+    assert elapsed < 4
+
+
+def test_apigwv1_http_proxy_unreachable_backend_is_not_a_timeout(apigw_v1):
+    """A refused connection stays API_CONFIGURATION_ERROR (500), not 504."""
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    api_id, _ = _http_proxy_api(apigw_v1, f"http://127.0.0.1:{port}/slow", timeoutInMillis=5000)
+    try:
+        status, _headers, body, _elapsed = _invoke_slow(api_id)
+    finally:
+        apigw_v1.delete_rest_api(restApiId=api_id)
+    assert status == 500
+    assert json.loads(body) == {"message": "Internal server error"}
+
+
 def test_apigwv1_no_conflict_with_v2(apigw_v1, apigw, lam):
     """v1 and v2 APIs can coexist; execute-api routes them independently."""
     import urllib.request as _urlreq
@@ -6936,3 +7089,36 @@ def test_apigwv1_execute_sns_backend_error_maps_through_responses(apigw_v1, sns)
         assert "<Code>NotFound</Code>" in text
     finally:
         apigw_v1.delete_rest_api(restApiId=api_id)
+
+
+@pytest.mark.parametrize("mode", ["HTTP_PROXY", "HTTP", "v2"])
+def test_apigw_integration_timeout_matches_aws(apigw_v1, apigw, mode):
+    """Status, body and headers captured on AWS (us-east-1, 2026-12-14) with a 1s timeout and a 5s backend."""
+    with _slow_upstream(5) as backend:
+        if mode == "v2":
+            api_id = apigw.create_api(Name="proxy-timeout", ProtocolType="HTTP")["ApiId"]
+            try:
+                integration_id = apigw.create_integration(
+                    ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="GET",
+                    IntegrationUri=backend, TimeoutInMillis=1000,
+                )["IntegrationId"]
+                apigw.create_route(ApiId=api_id, RouteKey="GET /slow", Target=f"integrations/{integration_id}")
+                apigw.create_stage(ApiId=api_id, StageName="test", AutoDeploy=True)
+                status, headers, body, elapsed = _invoke_slow(api_id)
+            finally:
+                apigw.delete_api(ApiId=api_id)
+        else:
+            api_id, _ = _http_proxy_api(apigw_v1, backend, type=mode, timeoutInMillis=1000)
+            try:
+                status, headers, body, elapsed = _invoke_slow(api_id)
+            finally:
+                apigw_v1.delete_rest_api(restApiId=api_id)
+    if mode == "v2":
+        assert (status, body) == (503, b'{"message":"Service Unavailable"}')
+        assert headers.get("x-amzn-ErrorType") is None
+    else:
+        assert (status, body) == (504, b'{"message": "Endpoint request timed out"}')
+        assert headers["x-amzn-ErrorType"] == "InternalServerErrorException"
+    assert headers["Content-Type"] == "application/json"
+    assert headers["apigw-requestid" if mode == "v2" else "x-amz-apigw-id"]
+    assert 0.8 < elapsed < 3
