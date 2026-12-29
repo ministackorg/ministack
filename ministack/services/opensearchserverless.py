@@ -43,6 +43,8 @@ from ministack.core.responses import (
     set_request_account_id,
     set_request_region,
 )
+from ministack.services.opensearch import ENGINE_DATA_DIR as _ENGINE_DATA_DIR
+from ministack.services.opensearch import wait_for_engine as _wait_for_engine
 
 logger = logging.getLogger("opensearchserverless")
 
@@ -50,8 +52,6 @@ _MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
 _ENGINE_READY_TIMEOUT = 300.0
 _PROXY_TIMEOUT = 120.0
 _CONTAINER_LABEL = "opensearchserverless"
-# OpenSearch's default data path (opensearchproject/opensearch image).
-_ENGINE_DATA_DIR = "/usr/share/opensearch/data"
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]+$")
 _COLLECTION_TYPES = ("SEARCH", "TIMESERIES", "VECTORSEARCH")
@@ -733,30 +733,9 @@ def _volume_name(cid):
 
 def _remove_volume(volume_name):
     """Best-effort teardown of a collection's persisted data volume."""
-    if not volume_name:
-        return
-    docker = _get_docker()
-    if docker is None:
-        return
-    try:
-        docker.volumes.get(volume_name).remove()
-    except Exception as e:
-        logger.warning("OpenSearch Serverless: failed to remove volume %s: %s", volume_name, e)
+    from ministack.services import opensearch
 
-
-def _wait_for_engine(host, port, deadline):
-    while time.monotonic() < deadline:
-        try:
-            conn = http.client.HTTPConnection(host, port, timeout=2)
-            conn.request("GET", "/")
-            ok = conn.getresponse().status == 200
-            conn.close()
-            if ok:
-                return True
-        except (OSError, http.client.HTTPException):
-            pass
-        time.sleep(1)
-    return False
+    opensearch._remove_volume_by_name(volume_name, _get_docker())
 
 
 def _start_provisioning(rec):

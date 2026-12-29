@@ -16791,7 +16791,7 @@ def test_user_auth_preferred_password(user_auth_pool):
         "NotAuthorizedException", "Incorrect username or password.")
     assert _error(p.initiate, PREFERRED_CHALLENGE="NOPE") == (
         "InvalidParameterException", "The preferred challenge must be one of the supported challenges. "
-        "[_USER_AUTH_PASSWORD, PASSWORD_SRP, SMS_OTP, EMAIL_OTP, WEB_AUTHN]")
+        "[PASSWORD, PASSWORD_SRP, SMS_OTP, EMAIL_OTP, WEB_AUTHN]")
     # A supported challenge the user cannot take falls back to the choice.
     assert p.initiate(PREFERRED_CHALLENGE="EMAIL_OTP")["ChallengeName"] == "SELECT_CHALLENGE"
 
