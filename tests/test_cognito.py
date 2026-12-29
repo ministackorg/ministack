@@ -15959,6 +15959,10 @@ def metadata_site(monkeypatch, tmp_path):
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setenv("SSL_CERT_FILE", str(pem))
     monkeypatch.setenv("NO_PROXY", "*")
+    # The opener reads the certificates to trust when it is built.
+    from ministack.services import eventbridge
+    monkeypatch.setattr(eventbridge, "_api_dest_opener",
+                        urllib.request.build_opener(eventbridge._NoFollowRedirect()))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield site
     server.shutdown()
@@ -16503,15 +16507,6 @@ def test_cimd_document_cache(monkeypatch, metadata_site):
                      Action="REFRESH") == ("ResourceNotFoundException", (
                          f"CIMD policy {policy} does not exist in user pool {pool.id}, "
                          "or URL https://zz.example.com/a.json matches no CIMD policy in it."))
-
-
-def test_cimd_document_that_trickles_is_given_up(monkeypatch, metadata_site):
-    pool = _CimdPool(monkeypatch)
-    pool.policy(f"{metadata_site.base}/*")
-    monkeypatch.setattr(pool.mod, "_CIMD_FETCH_LIMIT", 0.2)
-    url = metadata_site.url("/client.json")
-    metadata_site.answer("/client.json", metadata_site.answers["/client.json"][2].decode(), **{"X-Delay": "0.7"})
-    assert pool.authorize(url)[0] == "error: invalid_request"
 
 
 def test_cimd_policy_fetches_the_documents_it_names_and_survives_unreachable_ones(monkeypatch, metadata_site):

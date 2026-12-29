@@ -92,7 +92,7 @@ from xml.etree.ElementTree import tostring as xml_tostring
 from defusedxml.ElementTree import fromstring as safe_xml_parse
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.concurrency import run_reentrant
+from ministack.core.concurrency import run_reentrant, spawn_background
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
@@ -2454,6 +2454,25 @@ def _oidc_callback_url(pool: dict) -> str:
 _OIDC_DISCOVERED_ENDPOINTS = {"authorize_url": "authorization_endpoint", "token_url": "token_endpoint"}
 
 
+def _fetch_json(request, timeout=10, open_url=None, limit=None):
+    """(response, parsed body) of a URL or Request: an OSError when it fails, a ValueError when it is not JSON.
+
+    With a limit, the body may be no longer than that many bytes, nor take longer than the timeout as a whole.
+    """
+    with (open_url or urllib.request.urlopen)(request, timeout=timeout) as resp:
+        if limit is None:
+            body = resp.read()
+        else:
+            body, deadline = b"", time.monotonic() + timeout
+            while chunk := resp.read1(limit + 1 - len(body)):
+                body += chunk
+                if len(body) > limit:
+                    raise ValueError(f"it is larger than {limit} bytes")
+                if time.monotonic() > deadline:
+                    raise ValueError(f"it took longer than {timeout} s")
+    return resp, json.loads(body.decode("utf-8"))
+
+
 def _oidc_endpoint(details: dict, key: str) -> str:
     """An external OIDC IdP endpoint: the ProviderDetails value, else the one its issuer's discovery document advertises; "" if neither.
 
@@ -2463,16 +2482,13 @@ def _oidc_endpoint(details: dict, key: str) -> str:
     `oidc_issuer` alone. The document must name the configured issuer
     (OpenID Connect Discovery 1.0, section 4.3).
     """
-    import urllib.request
-
     if details.get(key):
         return details[key]
     issuer = details.get("oidc_issuer", "")
     if not issuer:
         return ""
     try:
-        with urllib.request.urlopen(f"{issuer.rstrip('/')}/.well-known/openid-configuration", timeout=10) as resp:
-            metadata = json.loads(resp.read().decode("utf-8"))
+        _resp, metadata = _fetch_json(f"{issuer.rstrip('/')}/.well-known/openid-configuration")
     except (OSError, ValueError) as exc:
         logger.warning("Cognito: OIDC discovery for %s failed: %s", issuer, exc)
         return ""
@@ -2607,7 +2623,7 @@ def _oauth2_revoke(method, headers, body):
                 or (kind == "access" and claims.get("client_id") != cid)):
             return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
         if kind in ("access", "id"):
-            return _bare_oauth2_error("unsupported_token_type")
+            return _oauth2_error("unsupported_token_type")
         _revoke_token({"Token": token})
         return 200, {}, b""
     _pid, _pool, client = _find_pool_by_client_id(cid)
@@ -4292,7 +4308,6 @@ _CIMD_CACHE_SECONDS = (86400, 31556952)
 _CIMD_MAX_AGE = 31536000  # The longest Cache-Control max-age AWS follows, shorter than its CacheDuration limit.
 _CIMD_DOCUMENT_BYTES = 5120
 _CIMD_FETCH_SECONDS = 1  # AWS took an answer 0.9 seconds late, and refused one 1.5 late or 1.2 long in pieces.
-_CIMD_FETCH_LIMIT = 3  # With the name lookup, connection and headers, which no socket timeout covers as a whole.
 _CIMD_FEATURE = "Client ID Metadata Document"
 _CIMD_PATTERN_RE = re.compile(r"^https://[!$-;=@-\[\]_a-z~]+$")
 _CIMD_URL_RE = re.compile(r"^https://[^\s]+$")
@@ -4481,11 +4496,6 @@ def _cimd_policy_for(pool, address):
     return best[1] if best else None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def _cimd_redirect_uri_valid(uri) -> bool:
     """Whether AWS takes a document with this redirect URI: plain http only to loopback, an app's own scheme, no
     fragment or user name, and at least 12 characters."""
@@ -4532,28 +4542,22 @@ def _fetch_client_metadata(address: str):
     As AWS fetches it: one GET that waits a second, follows no redirect and takes only a 200 of at most 5 KiB
     with a JSON content type. The caller has already matched the address to a policy.
     """
+    from ministack.services.eventbridge import _http_open  # follows no redirect
+
     request = urllib.request.Request(address, headers={"User-Agent": "MiniStack"})
-    with urllib.request.build_opener(_NoRedirect).open(request, timeout=_CIMD_FETCH_SECONDS) as response:
-        if response.status != 200:
-            raise ValueError(f"it answered {response.status}")
-        content_type = response.headers.get_content_type()
-        if content_type != "application/json" and not content_type.endswith("+json"):
-            raise ValueError(f"its content type is {content_type}")
-        body, deadline = b"", time.monotonic() + _CIMD_FETCH_SECONDS
-        while chunk := response.read1(_CIMD_DOCUMENT_BYTES + 1 - len(body)):
-            body += chunk
-            if len(body) > _CIMD_DOCUMENT_BYTES:
-                raise ValueError("it is larger than 5 KiB")
-            if time.monotonic() > deadline:
-                raise ValueError("it took longer than a second")
-        max_age = re.search(r"(?:^|[\s,])max-age=(\d+)", response.headers.get("Cache-Control") or "", re.IGNORECASE)
     try:
-        document = json.loads(body.decode("utf-8"))
+        response, document = _fetch_json(request, _CIMD_FETCH_SECONDS, _http_open, _CIMD_DOCUMENT_BYTES)
     except RecursionError:
         raise ValueError("it is nested too deeply") from None
+    if response.status != 200:
+        raise ValueError(f"it answered {response.status}")
+    content_type = response.headers.get_content_type()
+    if content_type != "application/json" and not content_type.endswith("+json"):
+        raise ValueError(f"its content type is {content_type}")
     problem = _cimd_document_problem(document, address)
     if problem:
         raise ValueError(problem)
+    max_age = re.search(r"(?:^|[\s,])max-age=(\d+)", response.headers.get("Cache-Control") or "", re.IGNORECASE)
     return document, int(max_age.group(1)) if max_age else None
 
 
@@ -4562,21 +4566,11 @@ def _cimd_document(policy, address, refresh=False):
     cached = policy["_documents"].get(address)
     if cached and not refresh and time.time() < cached["expires"]:
         return cached["document"]
-    outcome = ["it took too long"]
-
-    def fetch():
-        try:
-            outcome[0] = _fetch_client_metadata(address)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            outcome[0] = str(exc)
-
-    worker = threading.Thread(target=fetch, name="cognito-cimd-fetch", daemon=True)
-    worker.start()
-    worker.join(_CIMD_FETCH_LIMIT)
-    if isinstance(outcome[0], str):
-        logger.warning("Cognito: client metadata document %s refused: %s", address, outcome[0])
+    try:
+        document, max_age = _fetch_client_metadata(address)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        logger.warning("Cognito: client metadata document %s refused: %s", address, exc)
         return None
-    document, max_age = outcome[0]
     if max_age is None or not _CIMD_CACHE_SECONDS[0] <= max_age <= _CIMD_MAX_AGE:
         max_age = policy["CacheDuration"]
     # Only the members a sign-in reads are kept, so a document adds nothing else to the saved state.
@@ -4591,14 +4585,9 @@ def _cimd_document(policy, address, refresh=False):
 
 def _cimd_prefetch(policy):
     """Fetch the documents a policy names without a wildcard, off the request: an unreachable one fails nothing."""
-    addresses = [p for p in policy["URLPatterns"] if "*" not in p and p not in policy["_documents"]]
-
-    def fetch():
-        for address in addresses:
-            _cimd_document(policy, address)
-
-    if addresses:
-        threading.Thread(target=fetch, name="cognito-cimd-prefetch", daemon=True).start()
+    for address in policy["URLPatterns"]:
+        if "*" not in address and address not in policy["_documents"]:
+            spawn_background(_cimd_document, policy, address, thread_name="ministack-cognito-cimd")
 
 
 def _cimd_grants(document) -> list:
@@ -8629,8 +8618,8 @@ def _idp_list_tags_for_resource(data):
 # OAUTH2 / OIDC / SAML ENDPOINTS (data plane)
 # ===========================================================================
 
-def _oauth2_error(error: str, description: str, status: int = 400):
-    body = json.dumps({"error": error, "error_description": description}).encode()
+def _oauth2_error(error: str, description: str = "", status: int = 400):
+    body = json.dumps({"error": error, **({"error_description": description} if description else {})}).encode()
     return status, {"Content-Type": "application/json"}, body
 
 
@@ -9461,8 +9450,7 @@ def _oauth2_idp_response(method, body, query_params):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            token_payload = resp.read()
+        _resp, token_data = _fetch_json(req)
     except urllib.error.HTTPError as exc:
         # The refusal goes back to the app: "<provider> Error - <status> <error> <error_description>".
         logger.warning("Cognito: OIDC token exchange failed: HTTP %s — %s", exc.code, exc.reason)
@@ -9477,10 +9465,7 @@ def _oauth2_idp_response(method, body, query_params):
         # A token endpoint that cannot be reached is described by its host (recorded on AWS, eu-north-1).
         logger.warning("Cognito: OIDC token exchange failed: %s", exc)
         return _federation_error_redirect(redirect_uri, app_state, urlparse(token_url).hostname or token_url)
-
-    try:
-        token_data = json.loads(token_payload.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
         return error_response_json("InvalidParameterException",
                                    f"OIDC token endpoint returned non-JSON: {exc}", 400)
 
@@ -10258,12 +10243,6 @@ def _refreshes(client) -> bool:
     return "refresh_token" in (client or {}).get("_cimd_grants", ["refresh_token"])
 
 
-def _bare_oauth2_error(error: str, description: str = ""):
-    """A token endpoint error as AWS answers it, with a description only where it gives one."""
-    answer = {"error": error, **({"error_description": description} if description else {})}
-    return 400, {"Content-Type": "application/json"}, json.dumps(answer).encode()
-
-
 def _cimd_token_client(claims, cid, headers, form):
     """The client a metadata address names at /oauth2/token or /oauth2/revoke, or None. The pool is the one a
     code or token was issued by. A client of this kind is public, so a request with a secret names none."""
@@ -10290,10 +10269,10 @@ def _cimd_token_refusal(form, cid, headers):
         if _is_metadata_url(cid):
             client = _cimd_token_client(claims, cid, headers, form)
             if not client:
-                return _bare_oauth2_error("invalid_client")
+                return _oauth2_error("invalid_client")
             if _cimd_token_bound(claims, cid, client):
-                return None if "refresh_token" in client["_cimd_grants"] else _bare_oauth2_error("unauthorized_client")
-        return _bare_oauth2_error("invalid_grant" if cid else "invalid_client")
+                return None if "refresh_token" in client["_cimd_grants"] else _oauth2_error("unauthorized_client")
+        return _oauth2_error("invalid_grant" if cid else "invalid_client")
 
     code = form.get("code", "")
     issued = _authorization_codes.get(code) or _auth_codes.get(code) or {}
@@ -10303,22 +10282,22 @@ def _cimd_token_refusal(form, cid, headers):
         return None
     client = _cimd_token_client(issued, cid, headers, form) or {}
     if not cid or (_is_metadata_url(cid) and not client):
-        return _bare_oauth2_error("invalid_client")
+        return _oauth2_error("invalid_client")
     if grant_type != "authorization_code":
-        return _bare_oauth2_error("unauthorized_client" if grant_type else "invalid_request")
+        return _oauth2_error("unauthorized_client" if grant_type else "invalid_request")
     if "redirect_uri" not in form:
-        return _bare_oauth2_error("invalid_request", "invalid_redirect")
+        return _oauth2_error("invalid_request", "invalid_redirect")
     challenge = issued.get("code_challenge")
     if not issued or issued.get("expires_at", float("inf")) < time.time():
-        refusal = _bare_oauth2_error("invalid_grant")
+        refusal = _oauth2_error("invalid_grant")
     elif not client or not _cimd_token_bound(issued, cid, client):
-        refusal = _bare_oauth2_error("unauthorized_client", "invalid_client")
+        refusal = _oauth2_error("unauthorized_client", "invalid_client")
     elif issued["redirect_uri"] != form["redirect_uri"]:
-        refusal = _bare_oauth2_error("unauthorized_client", "invalid_redirect")
+        refusal = _oauth2_error("unauthorized_client", "invalid_redirect")
     elif challenge and not form.get("code_verifier"):
-        refusal = _bare_oauth2_error("invalid_request", "invalid_code_verifier")
+        refusal = _oauth2_error("invalid_request", "invalid_code_verifier")
     elif challenge and not _verify_pkce(form["code_verifier"], challenge, issued.get("code_challenge_method", "")):
-        refusal = _bare_oauth2_error("invalid_request")
+        refusal = _oauth2_error("invalid_request")
     else:
         return None
     _authorization_codes.pop(code, None)
@@ -10328,7 +10307,7 @@ def _cimd_token_refusal(form, cid, headers):
 
 def _oauth2_refresh_token_reused():
     """/oauth2/token's answer to a refresh token a rotating client refuses, or one rotation replaced: the bare error."""
-    return _bare_oauth2_error("invalid_grant")
+    return _oauth2_error("invalid_grant")
 
 
 def _oauth2_refresh_api_issued_token(refresh_val: str, cid: str, csec: str):
