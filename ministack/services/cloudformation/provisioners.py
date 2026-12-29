@@ -7664,7 +7664,8 @@ _COGNITO_USER_POOL_UPDATABLE = {
             "RequireNumbers": True,
             "RequireSymbols": True,
             "TemporaryPasswordValidityDays": 7,
-        }
+        },
+        "SignInPolicy": {"AllowedFirstAuthFactors": ["PASSWORD"]},
     },
     "DeletionProtection": "INACTIVE",
     "AutoVerifiedAttributes": [],
@@ -7728,7 +7729,7 @@ def _cognito_user_pool_create(logical_id, props, stack_name):
 
 
 def _cognito_user_pool_software_token_mfa(pid, old_props, new_props):
-    """Apply an EnabledMfas change through SetUserPoolMfaConfig. EnabledMfas
+    """Apply an EnabledMfas change. EnabledMfas
     (what CDK emits for mfaSecondFactor) maps onto the per method config
     blocks GetUserPoolMfaConfig reports. Only the software token block
     carries an Enabled flag in the API model; SMS and email configs are
@@ -7743,11 +7744,9 @@ def _cognito_user_pool_software_token_mfa(pid, old_props, new_props):
     now = "SOFTWARE_TOKEN_MFA" in (new_props.get("EnabledMfas") or [])
     if was == now:
         return
-    status, _, body = _cognito._set_user_pool_mfa_config({
-        "UserPoolId": pid, "SoftwareTokenMfaConfiguration": {"Enabled": now},
-    })
-    if status >= 400:
-        raise ValueError(f"AWS::Cognito::UserPool EnabledMfas update failed: {body!r}")
+    # Not through SetUserPoolMfaConfig: it replaces the whole MFA configuration.
+    pool = _cognito._user_pools[pid]
+    pool["SoftwareTokenMfaConfiguration"] = {"Enabled": now}
 
 
 def _declared_or_default(old_props, new_props, defaults):
@@ -7816,9 +7815,16 @@ def _cognito_user_pool_update(physical_id, old_props, new_props, stack_name,
     # A dropped UserPoolTier keeps the pool's plan, as an UpdateUserPool without it does.
     if "UserPoolTier" in new_props:
         payload["UserPoolTier"] = new_props["UserPoolTier"]
+    policies = payload.get("Policies")
+    if policies is not None and not policies.get("SignInPolicy") and (old_props.get("Policies") or {}).get("SignInPolicy"):
+        # UpdateUserPool keeps a sign-in policy the request leaves out.
+        default = _COGNITO_USER_POOL_UPDATABLE["Policies"]["SignInPolicy"]
+        payload["Policies"] = {**policies, "SignInPolicy": copy.deepcopy(default)}
     if payload:
         payload["UserPoolId"] = physical_id
-        status, _, body = _cognito._update_user_pool(payload)
+        # A template can require MFA on an existing pool, and its passkey
+        # settings are not modelled, so the API's MFA checks do not apply.
+        status, _, body = _cognito._update_user_pool(payload, check_mfa=False)
         if status >= 400:
             raise ValueError(f"AWS::Cognito::UserPool update failed: {body!r}")
 
@@ -16332,7 +16338,7 @@ def _location_tracker_delete(physical_id, props):
     _location._delete_tracker(physical_id)
 
 
-# --- Amazon Bedrock AgentCore (AWS::BedrockAgentCore::Runtime) ---
+# --- Amazon Bedrock AgentCore (AWS::BedrockAgentCore::Runtime / CodeInterpreterCustom) ---
 
 # Maps keyed by user-chosen names keep their keys' case.
 _AGENTCORE_VERBATIM_MAPS = ("EnvironmentVariables", "AdvertisedScopeMapping")
@@ -16420,6 +16426,42 @@ def _agentcore_runtime_delete(physical_id, props):
     _agentcore._delete_agent_runtime(physical_id)
 
 
+def _agentcore_code_interpreter_attrs(code_interpreter_id):
+    import ministack.services.bedrock_agentcore as _agentcore
+    rec = _agentcore._code_interpreters[code_interpreter_id]
+    return {
+        "CodeInterpreterArn": rec["codeInterpreterArn"],
+        "CodeInterpreterId": rec["codeInterpreterId"],
+        "Status": rec["status"],
+        "CreatedAt": rec["createdAt"],
+        "LastUpdatedAt": rec["lastUpdatedAt"],
+        "FailureReason": "",
+    }
+
+
+def _agentcore_code_interpreter_create(logical_id, props, stack_name):
+    import ministack.services.bedrock_agentcore as _agentcore
+    resp = _agentcore._create_code_interpreter(json.dumps(_agentcore_api_value(props)))
+    if resp[0] == 409:
+        raise ValueError("Resource handler returned message: \"Resource of type "
+                         "'AWS::BedrockAgentCore::CodeInterpreterCustom' with identifier "
+                         f"'{props['Name']}' already exists.\" "
+                         f"(RequestToken: {new_uuid()}, HandlerErrorCode: AlreadyExists)")
+    created = _agentcore_call("AWS::BedrockAgentCore::CodeInterpreterCustom", "create", resp)
+    # Ref is the code interpreter's id (AWS capture), as for a runtime.
+    return created["codeInterpreterId"], _agentcore_code_interpreter_attrs(created["codeInterpreterId"])
+
+
+def _agentcore_code_interpreter_update(physical_id, old_props, new_props, stack_name):
+    """Only a Tags change gets here, and MiniStack has no AgentCore tag operations yet."""
+    return physical_id, _agentcore_code_interpreter_attrs(physical_id)
+
+
+def _agentcore_code_interpreter_delete(physical_id, props):
+    import ministack.services.bedrock_agentcore as _agentcore
+    _agentcore._delete_code_interpreter(physical_id)
+
+
 # Per type, the create-only properties (Always): a change replaces the resource.
 _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::ApplicationAutoScaling::ScalableTarget": ("ResourceId", "ScalableDimension", "ServiceNamespace"),
@@ -16467,6 +16509,9 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::Backup::BackupVault": ("BackupVaultName", "EncryptionKeyArn"),
     "AWS::Location::Tracker": ("TrackerName", "KmsKeyId"),
     "AWS::BedrockAgentCore::Runtime": ("AgentRuntimeName",),
+    "AWS::BedrockAgentCore::CodeInterpreterCustom": (
+        "Certificates", "Description", "ExecutionRoleArn", "Name", "NetworkConfiguration",
+    ),
     "AWS::S3::MultiRegionAccessPoint": ("Name", "PublicAccessBlockConfiguration", "Regions"),
     "AWS::S3::AccessPoint": ("Bucket", "BucketAccountId", "Name", "VpcConfiguration"),
     "AWS::S3ObjectLambda::AccessPoint": ("Name",),
@@ -17708,6 +17753,11 @@ _RESOURCE_HANDLERS = {
         "create": _agentcore_runtime_create,
         "update": _agentcore_runtime_update,
         "delete": _agentcore_runtime_delete,
+    },
+    "AWS::BedrockAgentCore::CodeInterpreterCustom": {
+        "create": _agentcore_code_interpreter_create,
+        "update": _agentcore_code_interpreter_update,
+        "delete": _agentcore_code_interpreter_delete,
     },
     # EKS
     "AWS::EKS::Cluster": {

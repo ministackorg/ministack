@@ -5780,6 +5780,22 @@ _OPENSEARCH_ROUTES = {
         "/2021-01-01/opensearch/domain/{DomainName}/progress",
         {"ChangeId": "changeid"},
     ),
+    "DescribeDryRunProgress": (
+        "GET",
+        "/2021-01-01/opensearch/domain/{DomainName}/dryRun",
+        {"DryRunId": "dryRunId", "LoadDryRunConfig": "loadDryRunConfig"},
+    ),
+    "UpgradeDomain": ("POST", "/2021-01-01/opensearch/upgradeDomain", {}),
+    "GetUpgradeStatus": (
+        "GET",
+        "/2021-01-01/opensearch/upgradeDomain/{DomainName}/status",
+        {},
+    ),
+    "GetUpgradeHistory": (
+        "GET",
+        "/2021-01-01/opensearch/upgradeDomain/{DomainName}/history",
+        {"MaxResults": "maxResults", "NextToken": "nextToken"},
+    ),
     "ListVersions": (
         "GET",
         "/2021-01-01/opensearch/versions",
@@ -5810,6 +5826,7 @@ _OPENSEARCH_TIMESTAMPS = frozenset({
     "AutomatedUpdateDate",
     "AnonymousAuthDisableDate",
     "StartTime",
+    "StartTimestamp",
     "LastUpdatedTime",
     "EndTime",
     "CreationDate",

@@ -4434,10 +4434,7 @@ def _ws_refusal(path):
 
 @pytest.mark.parametrize("protocol", ["HTTP", "HTTPS"])
 def test_elbv2_dataplane_forwards_websocket_upgrade(elbv2, protocol):
-    """AWS: captured 2026-12-22, us-east-2 (fork-75 echo, https-greeting, subprotocol,
-    subprotocol-none-asked, target-close-4001, repeated-headers). The upgrade reaches the
-    target with the X-Forwarded-* fields, over TLS with a self-signed certificate too, and frames go both ways. A subprotocol the client did not ask for is
-    passed on too, and the client refuses it."""
+    """Captured on AWS (us-east-2, 2026-12-22): the upgrade reaches the target and frames go both ways."""
     from websockets.exceptions import ConnectionClosed, NegotiationError
     from websockets.sync.client import connect
 
@@ -4476,8 +4473,7 @@ def test_elbv2_dataplane_forwards_websocket_upgrade(elbv2, protocol):
 
 
 def test_elbv2_dataplane_websocket_upgrade_answered_without_a_101(elbv2):
-    """AWS: captured 2026-12-22, us-east-2 (fork-75 target-401, fixed-response). A target's refusal and a
-    fixed-response reach the client as they are; only the load balancer's own answer has its Server header."""
+    """Captured on AWS (us-east-2, 2026-12-22): a refusal or fixed-response reaches the client as it is."""
     port, _, stop = _start_ws_target()
     lb_name = "dp-alb-ws-refused"
     lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", port)
@@ -4503,8 +4499,7 @@ def test_elbv2_dataplane_websocket_upgrade_answered_without_a_101(elbv2):
                  b"HTTP/1.1 401 ", b"\r\na\r\nno session\r\n", id="refusal-chunk-cut"),
 ])
 def test_elbv2_dataplane_websocket_target_that_closes_the_connection(elbv2, answer, expected, ending):
-    """AWS: captured 2026-12-22, us-east-2 (fork-75 early-103, target-drop, refusal-chunk-cut). An interim answer
-    is not the final one, a refusal cut short has no last chunk, and the client's connection ends with the target's. AWS sends no close frame first; the 1001 is ours."""
+    """Captured on AWS (us-east-2, 2026-12-22): the client's connection ends with the target's; the 1001 is hypercorn's."""
     import socket
     import threading
     from urllib.parse import urlsplit
