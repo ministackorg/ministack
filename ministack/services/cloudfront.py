@@ -6676,9 +6676,7 @@ def _cache_key_predicates(behavior: dict):
     """(header, cookie, query string) predicates for what the cache key holds and whether cookies are in it, or None
     when nothing is cached."""
     def included(kind):
-        kind, names = kind
-        return {"all": lambda _n: True, "whitelist": lambda n: n in names,
-                "allExcept": lambda n: n not in names}.get(kind, lambda _n: False)
+        return lambda name: _combine_forward(kind, None, name)
 
     if behavior.get("cache_policy_id"):
         params = cache_policy_params(behavior["cache_policy_id"]) or {}
@@ -6700,7 +6698,7 @@ def _cache_key_predicates(behavior: dict):
 
 
 def _edge_cache_key(dist_id, behavior, method, uri, request_headers, request_cookies, accepted_encodings,
-                    raw_query_string, literal_query_string, function_touched_querystring, request_query):
+                    forward_qs):
     """The object's cache key, or None when the request is not served from the cache."""
     if method not in ("GET", "HEAD") and not (method == "OPTIONS" and "OPTIONS" in behavior["cached_methods"]):
         return None
@@ -6710,13 +6708,10 @@ def _edge_cache_key(dist_id, behavior, method, uri, request_headers, request_coo
     if predicates is None or _behavior_ttls(behavior)[2] <= 0:
         return None
     header_in, cookie_in, qs_in, cookies_in_key = predicates
-    # Query strings keep the viewer's order and case ("Caching and query string parameters").
-    if literal_query_string is not None or function_touched_querystring:
-        segments = (literal_query_string.split("&") if literal_query_string is not None else
-                    [urlencode([(n, v)], quote_via=quote) for n, values in request_query.items() for v in values])
-    else:
-        segments = raw_query_string.split("&") if raw_query_string else []
-    query = "&".join(seg for seg in segments if seg and qs_in(unquote(seg.partition("=")[0].replace("+", " "))))
+    # The cache key's query strings are among those forwarded, in their order and case ("Caching and query string
+    # parameters").
+    query = "&".join(seg for seg in (forward_qs or "").split("&")
+                     if seg and qs_in(unquote(seg.partition("=")[0].replace("+", " "))))
     return (
         get_account_id(), dist_id, "GET" if method == "HEAD" else method, uri + (f"?{query}" if query else ""),
         tuple(sorted((n, v) for n, v in request_headers.items() if header_in(n))),
@@ -6974,8 +6969,8 @@ async def _handle_viewer_request(dist: dict, method: str, path: str, raw_uri: st
             origin_headers, origin_body = _compress_response(status, origin_headers, origin_body, encoding)
         return None, (status, reason, origin_headers, origin_body, origin_status)
 
-    cache_key = _edge_cache_key(dist_id, behavior, method, request_uri, request_headers, request_cookies, accepted_encodings,
-                                raw_query_string, literal_query_string, function_touched_querystring, request_query)
+    cache_key = _edge_cache_key(dist_id, behavior, method, request_uri, request_headers, request_cookies,
+                                accepted_encodings, forward_qs)
     now = time.time()
     cached = _edge_cache_get(cache_key) if cache_key else None
     if cache_key and method == "HEAD":
