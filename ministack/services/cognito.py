@@ -5709,8 +5709,9 @@ def _initiate_user_srp_auth(pool: dict, pid: str, cid: str, auth_params: dict):
             return error_response_json("UserNotFoundException", "User does not exist.", 400)
         user_id = username
     else:
-        if not user.get("Enabled", True):
-            return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+        # A client that hides users learns this from the answer to its proof (measured).
+        if not user.get("Enabled", True) and not _hides_user_existence(pool, cid):
+            return _user_disabled()
         if user.get("UserStatus") == "UNCONFIRMED":
             return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
         err = _no_password_error(user)
@@ -5760,6 +5761,8 @@ def _respond_to_password_verifier(data: dict, cid: str):
         if user is not None and not custom:
             _record_auth_event(pool, user, data, "SignIn", "Fail", (("Password", "Failure"),))
         return denied
+    if not user.get("Enabled", True):
+        return _user_disabled()
     refused = _password_signin_refused(user)
     if refused:
         return refused
@@ -5794,24 +5797,14 @@ def _missing_parameter(name: str):
     return error_response_json("InvalidParameterException", f"Missing required parameter {name}", 400)
 
 
-def _user_owes_mfa(pool: dict, user: dict) -> bool:
-    """Whether the pool requires MFA or the user turned it on, by TOTP or SMS."""
-    mfa = pool.get("MfaConfiguration", "OFF")
-    return mfa == "ON" or (mfa == "OPTIONAL" and (
-        bool(user.get("_mfa_enabled"))
-        or bool(user.get("_totp_secret") and user.get("_totp_hosted"))))
-
-
 def _available_challenges(pool: dict, user: dict | None) -> list:
     """The first factors USER_AUTH offers this user; None is an unknown user of a client that hides them.
 
     EMAIL_OTP and SMS_OTP are left out: this flow cannot answer them yet. AWS varies the list between unknown
-    users, and lists the passwords in this order for them even where MFA is required (measured).
+    users (measured).
     """
     if user is not None and not user.get("_password"):
         return []
-    if user is not None and _user_owes_mfa(pool, user):
-        return ["PASSWORD", "PASSWORD_SRP"]  # AWS turns the order around here (measured)
     return ["PASSWORD_SRP", "PASSWORD"]
 
 
@@ -5840,14 +5833,12 @@ def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
     if user and not disabled and user.get("UserStatus") == "UNCONFIRMED":
         return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
 
-    # A client that hides users sees a disabled one as unknown until a first factor is tried (measured).
+    # A client that hides users is told of a disabled one by the first factor's answer (measured).
     available = _available_challenges(pool, None if disabled else user)
     if not available:
         return error_response_json("InvalidParameterException",
                                    "MiniStack supports none of the user's first factors in USER_AUTH.", 400)
     if preferred in available:
-        if disabled:
-            return _user_disabled()
         return _continue_user_auth(pool, pid, cid, user, username, preferred, params, data)
     token, _session = _user_auth_session(pid, cid, user, username)
     return json_response({"ChallengeName": "SELECT_CHALLENGE", "Session": token, "ChallengeParameters": {},
@@ -5908,11 +5899,11 @@ def _open_user_auth_session(pool: dict, cid: str, data: dict) -> tuple:
     if session["simulated"]:
         return (session, None, None) if responses["USERNAME"] == session["username"] else (None, None, mismatch)
     named, err = _sign_in_user(pool, responses["USERNAME"])
-    if named is None:
-        return None, None, mismatch if _hides_user_existence(pool, cid) else err
-    if named["Username"] != session["username"]:
+    if named is None and _resolve_user(pool, responses["USERNAME"])[0] is not None:  # the sub
+        return None, None, _hidden_user_error(pool, cid, err)
+    if named is None or named["Username"] != session["username"]:
         return None, None, mismatch
-    if not named.get("Enabled", True):
+    if not named.get("Enabled", True) and not _hides_user_existence(pool, cid):
         return None, None, _user_disabled()
     return session, named, None
 
@@ -5926,7 +5917,7 @@ def _respond_to_select_challenge(pool: dict, pid: str, cid: str, data: dict):
     answer = responses.get("ANSWER")
     if not answer:
         return _missing_parameter("ANSWER")
-    if answer not in _available_challenges(pool, user):
+    if answer not in _available_challenges(pool, user if user and user.get("Enabled", True) else None):
         return error_response_json("InvalidParameterException", "The selected challenge is not available.", 400)
     # An accepted choice uses the session up, even when the password that came with it is wrong or missing (measured).
     session["used"] = True

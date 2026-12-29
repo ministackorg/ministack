@@ -1,6 +1,6 @@
 """USER_AUTH (choice-based sign-in) through the Cognito user pools API.
 
-Expected messages and orders were captured from AWS (us-east-1, 2026-12-28).
+Expected answers were captured from AWS (us-east-1, 2026-12-28 and 2026-12-29).
 """
 
 import pytest
@@ -206,23 +206,56 @@ def test_user_auth_hides_unknown_users(pool):
                   ChallengeResponses=responses) == wrong
 
 
-def test_user_auth_hiding_client_and_a_disabled_or_deleted_user(pool):
+def _srp_answer(p, client, started, a, big_a, password=PASSWORD):
+    return {"ClientId": client, "ChallengeName": "PASSWORD_VERIFIER",
+            "ChallengeResponses": _srp_responses(p.id, started["ChallengeParameters"], password, a, big_a)}
+
+
+def test_user_auth_hiding_client_and_a_disabled_user(pool):
     """AWS offers a disabled user the choice, then says it is disabled."""
-    p = pool(users=("off@example.com", "gone@example.com"), UsernameAttributes=["email"])
-    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
-    answer = {"client": hiding, "ANSWER": "PASSWORD", "PASSWORD": PASSWORD}
-    before = {name: p.initiate(name, client=hiding)["Session"] for name in ("off@example.com", "gone@example.com")}
-    p.idp.admin_disable_user(UserPoolId=p.id, Username="off@example.com")
-    p.idp.admin_delete_user(UserPoolId=p.id, Username="gone@example.com")
-    disabled = ("NotAuthorizedException", "User is disabled.")
-    started = p.initiate("off@example.com", client=hiding)
+    p = pool(users=("off@example.com",), UsernameAttributes=["email"])
+    hiding = p.add_client(["ALLOW_USER_AUTH", "ALLOW_USER_SRP_AUTH"], PreventUserExistenceErrors="ENABLED")
+    name, disabled = "off@example.com", ("NotAuthorizedException", "User is disabled.")
+    before = p.initiate(name, client=hiding)["Session"]
+    p.idp.admin_disable_user(UserPoolId=p.id, Username=name)
+    started = p.initiate(name, client=hiding)
     assert started["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
-    for session in (started["Session"], before["off@example.com"]):
-        assert _error(p.respond, session=session, username="off@example.com", **answer) == disabled
-    assert _error(p.initiate, username="off@example.com", client=hiding, PREFERRED_CHALLENGE="PASSWORD",
-                  PASSWORD=PASSWORD) == disabled
-    assert _error(p.respond, session=before["gone@example.com"], username="gone@example.com", **answer) == (
-        "CodeMismatchException", "Invalid code or auth state for the user.")
+    for session in (started["Session"], before):
+        assert _error(p.respond, session=session, username=name, client=hiding, ANSWER="PASSWORD",
+                      PASSWORD=PASSWORD) == disabled
+    assert _error(p.initiate, username=name, client=hiding, PREFERRED_CHALLENGE="PASSWORD", PASSWORD=PASSWORD) == disabled
+
+    a, big_a = _srp_a()
+    srp_a = format(big_a, "x")
+    session = p.initiate(name, client=hiding)["Session"]
+    for challenge in (p.initiate(name, client=hiding, PREFERRED_CHALLENGE="PASSWORD_SRP", SRP_A=srp_a),
+                      p.respond(session, username=name, client=hiding, ANSWER="PASSWORD_SRP", SRP_A=srp_a),
+                      p.idp.initiate_auth(ClientId=hiding, AuthFlow="USER_SRP_AUTH",
+                                          AuthParameters={"USERNAME": name, "SRP_A": srp_a})):
+        assert _error(p.idp.respond_to_auth_challenge, **_srp_answer(p, hiding, challenge, a, big_a, "Wrong1!x")) == (
+            "NotAuthorizedException", "Incorrect username or password.")
+        assert _error(p.idp.respond_to_auth_challenge, **_srp_answer(p, hiding, challenge, a, big_a)) == disabled
+
+
+def test_srp_sign_in_of_a_user_disabled_meanwhile(pool):
+    p = pool()
+    a, big_a = _srp_a()
+    started = p.initiate(PREFERRED_CHALLENGE="PASSWORD_SRP", SRP_A=format(big_a, "x"))
+    p.idp.admin_disable_user(UserPoolId=p.id, Username="alice")
+    assert _error(p.idp.respond_to_auth_challenge, **_srp_answer(p, p.client, started, a, big_a)) == (
+        "NotAuthorizedException", "User is disabled.")
+
+
+def test_user_auth_answered_for_an_unknown_or_deleted_user(pool):
+    p = pool(users=("alice", "gone"))
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    sessions = {(client, name): p.initiate(name, client=client)["Session"]
+                for client in (p.client, hiding) for name in ("alice", "gone")}
+    p.idp.admin_delete_user(UserPoolId=p.id, Username="gone")
+    for (client, name), session in sessions.items():
+        assert _error(p.respond, session=session, client=client, username="gone" if name == "gone" else "ghost",
+                      ANSWER="PASSWORD", PASSWORD=PASSWORD) == (
+            "CodeMismatchException", "Invalid code or auth state for the user.")
 
 
 def test_user_auth_does_not_take_the_sub(pool):
@@ -231,7 +264,11 @@ def test_user_auth_does_not_take_the_sub(pool):
                if a["Name"] == "sub")
     unknown = ("UserNotFoundException", "User does not exist.")
     assert _error(p.initiate, username=sub) == unknown
-    assert _error(p.respond, session=p.initiate()["Session"], username=sub, ANSWER="PASSWORD", PASSWORD=PASSWORD) == unknown
+    answer = {"username": sub, "ANSWER": "PASSWORD", "PASSWORD": PASSWORD}
+    assert _error(p.respond, session=p.initiate()["Session"], **answer) == unknown
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    assert _error(p.respond, session=p.initiate(client=hiding)["Session"], client=hiding, **answer) == (
+        "NotAuthorizedException", "Incorrect username or password.")
 
 
 def test_user_without_a_password_cannot_sign_in_with_one(monkeypatch):
@@ -253,14 +290,6 @@ def test_user_without_a_password_cannot_sign_in_with_one(monkeypatch):
             "InvalidParameterException", "MiniStack supports none of the user's first factors in USER_AUTH.")
 
 
-def test_user_auth_order_for_a_user_with_sms_mfa(pool):
-    p = pool()
-    p.idp.set_user_pool_mfa_config(UserPoolId=p.id, MfaConfiguration="OPTIONAL",
-                                   SoftwareTokenMfaConfiguration={"Enabled": True})
-    p.idp.admin_set_user_mfa_preference(UserPoolId=p.id, Username="alice", SMSMfaSettings={"Enabled": True})
-    assert p.initiate()["AvailableChallenges"] == ["PASSWORD", "PASSWORD_SRP"]
-
-
 def test_user_auth_temporary_password_asks_for_a_new_one(pool):
     p = pool(users=())
     p.add_user("temp", permanent=False)
@@ -278,7 +307,7 @@ def test_user_auth_password_goes_on_to_mfa(pool):
     p.idp.verify_software_token(AccessToken=access, UserCode=_totp_code(secret))
     p.idp.set_user_mfa_preference(AccessToken=access, SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
     started = p.initiate()
-    assert started["AvailableChallenges"] == ["PASSWORD", "PASSWORD_SRP"]
+    assert started["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
     challenge = p.respond(started["Session"], ANSWER="PASSWORD", PASSWORD=PASSWORD)
     assert challenge["ChallengeName"] == "SOFTWARE_TOKEN_MFA"
     done = p.respond(challenge["Session"], challenge="SOFTWARE_TOKEN_MFA", SOFTWARE_TOKEN_MFA_CODE=_totp_code(secret))
