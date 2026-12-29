@@ -15925,14 +15925,19 @@ def metadata_site(monkeypatch, tmp_path):
         def do_GET(self):
             site.fetched.append(self.path)
             status, headers, body = site.answers.get(self.path, (404, {}, b""))
-            time.sleep(float(headers.get("X-Delay", 0)))
+            pieces = int(headers.get("X-Pieces", 1))
+            if pieces == 1:
+                time.sleep(float(headers.get("X-Delay", 0)))
             self.send_response(status)
             for header, value in headers.items():
                 self.send_header(header, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            size = len(body) // pieces + 1
             with contextlib.suppress(OSError):
-                self.wfile.write(body)
+                for i in range(pieces):
+                    time.sleep(float(headers.get("X-Delay", 0)) if i else 0)
+                    self.wfile.write(body[i * size:(i + 1) * size])
 
         def log_message(self, *args):
             pass
@@ -16237,6 +16242,13 @@ def test_cimd_sign_in_refresh_and_revoke(monkeypatch, metadata_site):
     assert pool.revoke(url, refreshed["refresh_token"]) == 200
     assert pool.refresh(url, refreshed["refresh_token"]) == (400, {"error": "invalid_grant"})
 
+    # Only a refresh token can be revoked, and its session outlives the attempt.
+    again = pool.sign_in(url)
+    for token, client_id, answer in ((again["access_token"], url, 400), (again["id_token"], url, 400),
+                                     (again["access_token"], pool.client, 401)):
+        assert pool.revoke(client_id, token) == answer
+    assert pool.refresh(url, again["refresh_token"])[0] == 200
+
     # Without a scope, all the app client's scopes are granted.
     every = pool.sign_in(url, scope=None)
     assert set(_decode_jwt_claims(every["access_token"])["scope"].split()) == {
@@ -16441,6 +16453,7 @@ def test_cimd_document_without_the_refresh_grant_gets_no_refresh_token(monkeypat
 @pytest.mark.parametrize("answer, accepted", [
     ({"pad": 5120}, True), ({"pad": 5121}, False), ({"status": 201}, False), ({"status": 404}, False),
     ({"status": 302, "Location": "/client.json"}, False), ({"X-Delay": "1.5"}, False), ({"body": "<html>"}, False),
+    ({"X-Delay": "0.3", "X-Pieces": "2"}, True), ({"X-Delay": "0.6", "X-Pieces": "3"}, False),
     ({"body": "[]"}, False), ({"Content-Type": "text/plain"}, False), ({"Content-Type": "text/json"}, False),
     ({"Content-Type": "application/json; charset=utf-8"}, True), ({"Content-Type": "image/foo+json"}, True),
 ])
@@ -16517,22 +16530,20 @@ def test_cimd_policy_fetches_the_documents_it_names_and_survives_unreachable_one
 def test_cimd_pool_is_the_one_whose_domain_is_asked(monkeypatch, metadata_site):
     """Two pools may accept the same address; the domain in the request says which signs in."""
     first = _CimdPool(monkeypatch)
-    first.policy(f"{metadata_site.base}/*")
+    url = metadata_site.url("/client.json")
+    first.policy(url)
     second = _CimdPool.__new__(_CimdPool)
     second.mod, second.call = first.mod, first.call
     second.id = second.call("CreateUserPool", PoolName="second")["UserPool"]["Id"]
     second.call("CreateUserPoolDomain", UserPoolId=second.id, Domain="cimd-second", ManagedLoginVersion=2)
     second.client = second.add_client(AllowedOAuthScopes=["openid"])
-    second.policy(metadata_site.url("/client.json"))
-    url = metadata_site.url("/client.json")
+    second.policy(f"{metadata_site.base}/*")
     assert first.authorize(url, scope="openid email")[0] == "sign-in"
     assert "error=invalid_scope" in first.authorize(
         url, scope="openid email", host="cimd-second.auth.us-east-1.amazoncognito.com")[0]
     assert _decode_jwt_claims(first.sign_in(url)["access_token"])["iss"].endswith(first.id)
-    # A domain of the same prefix in another region is another pool's.
-    assert first.mod._find_metadata_client(url)[0] == first.id
-    first.mod._hosted_ui_host.set("cimd-second.auth.eu-west-1.amazoncognito.com")
-    assert len(first.mod._find_metadata_client(url)) == 3 and first.mod._find_metadata_client(url)[0] == second.id
+    # The same prefix in another region names neither pool, so the closest match signs in.
+    assert first.authorize(url, scope="openid email", host="cimd-second.auth.eu-west-1.amazoncognito.com")[0] == "sign-in"
 
 
 def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
@@ -16547,7 +16558,7 @@ def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
     assert pool.authorize(url)[0].startswith("https://idp.example.com/authorize?")
     assert pool.authorize(url, redirect_uri="https://bad.example.com/x")[0] == "error: redirect_mismatch"
 
-    # A logout_uri is not followed for these clients: AWS answers its sign-in page.
+    # A logout_uri is not followed for these clients: AWS redirects to its own /login.
     status, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host}, {
         "client_id": url, "logout_uri": "https://base.example.com/out"})
     assert (status, urlparse(headers["Location"]).path) == (302, "/oauth2/authorize")
@@ -16556,8 +16567,26 @@ def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
     assert headers["Set-Cookie"].startswith('cognito="";')
 
 
+def test_cimd_logout_ends_the_session_beside_an_unparsable_cookie(monkeypatch, metadata_site):
+    pool = _CimdPool(monkeypatch)
+    pool.policy(f"{metadata_site.base}/*")
+    url = metadata_site.url("/client.json")
+    pool.authorize(url)
+    _, headers, _ = pool.mod.handle_login_submit("POST", "/login", {"host": pool.host}, _urlencode(
+        {**pool.query, "username": "alice", "password": "Passw0rd!"}).encode(), {})
+    cookie = 'prefs={"a":1}; ' + headers["Set-Cookie"].split(";")[0]
+
+    def authorize():
+        return pool.mod.handle_oauth2_authorize("GET", "/oauth2/authorize", {"host": pool.host, "cookie": cookie}, pool.query)[0]
+
+    assert authorize() == 302
+    _, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host, "cookie": cookie}, {"client_id": url})
+    assert headers["Set-Cookie"].startswith('cognito="";')
+    assert authorize() == 200
+
+
 def test_cimd_code_is_bound_to_the_app_client(monkeypatch, metadata_site):
-    """A code got before the policy moved to another app client is refused, and spent."""
+    """A code got before the policy moved to another app client is refused, also once it moved back."""
     pool = _CimdPool(monkeypatch)
     policy = pool.policy(f"{metadata_site.base}/*")
     form = pool.code(metadata_site.url("/client.json"))

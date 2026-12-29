@@ -2602,8 +2602,12 @@ def _oauth2_revoke(method, headers, body):
     claims = _token_claims(token)
     if _is_metadata_url(cid) or _is_metadata_url(claims.get("client_id")):
         client = _cimd_token_client(claims, cid, headers, form)
-        if not client or (claims.get("token_use") == "refresh" and not _cimd_token_bound(claims, cid, client)):
+        kind = claims.get("token_use")
+        if (not client or (kind == "refresh" and not _cimd_token_bound(claims, cid, client))
+                or (kind == "access" and claims.get("client_id") != cid)):
             return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
+        if kind in ("access", "id"):
+            return _bare_oauth2_error("unsupported_token_type")
         _revoke_token({"Token": token})
         return 200, {}, b""
     _pid, _pool, client = _find_pool_by_client_id(cid)
@@ -4287,8 +4291,8 @@ _CIMD_MAX_POLICIES = 10
 _CIMD_CACHE_SECONDS = (86400, 31556952)
 _CIMD_MAX_AGE = 31536000  # The longest Cache-Control max-age AWS follows, shorter than its CacheDuration limit.
 _CIMD_DOCUMENT_BYTES = 5120
-_CIMD_FETCH_SECONDS = 1  # AWS took a document after 0.9 seconds and refused one after 1.5.
-_CIMD_FETCH_LIMIT = 3  # For all of it, as a socket timeout covers neither the name lookup nor a trickle of headers.
+_CIMD_FETCH_SECONDS = 1  # AWS took an answer 0.9 seconds long and refused one of 1.2, late or in pieces.
+_CIMD_FETCH_LIMIT = 3  # With the name lookup, connection and headers, which no socket timeout covers as a whole.
 _CIMD_FEATURE = "Client ID Metadata Document"
 _CIMD_PATTERN_RE = re.compile(r"^https://[!$-;=@-\[\]_a-z~]+$")
 _CIMD_URL_RE = re.compile(r"^https://[^\s]+$")
@@ -4535,11 +4539,13 @@ def _fetch_client_metadata(address: str):
         content_type = response.headers.get_content_type()
         if content_type != "application/json" and not content_type.endswith("+json"):
             raise ValueError(f"its content type is {content_type}")
-        body = b""
+        body, deadline = b"", time.monotonic() + _CIMD_FETCH_SECONDS
         while chunk := response.read1(_CIMD_DOCUMENT_BYTES + 1 - len(body)):
             body += chunk
             if len(body) > _CIMD_DOCUMENT_BYTES:
                 raise ValueError("it is larger than 5 KiB")
+            if time.monotonic() > deadline:
+                raise ValueError("it took longer than a second")
         max_age = re.search(r"(?:^|[\s,])max-age=(\d+)", response.headers.get("Cache-Control") or "", re.IGNORECASE)
     try:
         document = json.loads(body.decode("utf-8"))
@@ -4647,7 +4653,7 @@ def _find_metadata_client(address):
         return None, None, None
     _closeness, (account_id, region, pid), pool = max(found, key=lambda f: f[0])
     if len(found) > 1:
-        logger.info("Cognito: %d pools accept %s; %s signs it in, as the host names none", len(found), address, pid)
+        logger.info("Cognito: %d pools accept %s at this host; %s signs it in", len(found), address, pid)
     client = _pool_client(pool, address)
     if client is None:
         return None, None, None
@@ -9859,14 +9865,10 @@ def _cookie_domain(response, headers):
 
 
 def _session_token(headers):
-    from http.cookies import CookieError, SimpleCookie
-
-    jar = SimpleCookie()
-    try:
-        jar.load((headers or {}).get("cookie", ""))
-    except CookieError:
-        return ""
-    return jar["cognito"].value if "cognito" in jar else ""
+    """The value of the request's `cognito` cookie, or "". SimpleCookie would drop it with another site's cookie it
+    can't parse, and leave a browser signed in after /logout."""
+    cookie = re.search(r'(?:^|;)\s*cognito="?([^;"]*)', (headers or {}).get("cookie") or "")
+    return cookie.group(1).strip() if cookie else ""
 
 
 def _hosted_session_user(headers, pool_id):
