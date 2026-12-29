@@ -1049,7 +1049,7 @@ def test_opensearch_cold_image_publishes_the_real_endpoint(fake_docker, monkeypa
     monkeypatch.setattr(os_, "_image_is_local", lambda *_a: False, raising=False)
     monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True, raising=False)
     monkeypatch.setattr(os_, "_spawn_dataplane",
-                        lambda name, ver: ("localhost", 19200, "cid-os", None, None))
+                        lambda name, ver, *_a: ("localhost", 19200, "cid-os", None, None))
 
     done = threading.Event()
     orig = os_.spawn_background
@@ -1084,7 +1084,7 @@ def test_opensearch_cold_image_vpc_endpoint_and_dry_run_while_creating(fake_dock
     release = threading.Event()
     done = threading.Event()
 
-    def blocked_spawn(name, ver):
+    def blocked_spawn(name, ver, *_a):
         release.wait(timeout=10)
         return ("localhost", 19201, "cid-vpc-os", None, None)
 
@@ -1156,7 +1156,7 @@ def test_cfn_opensearch_domain_endpoint_waits_for_a_cold_image_start(fake_docker
     monkeypatch.setattr(os_, "_image_is_local", lambda *_a: False, raising=False)
     monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True, raising=False)
 
-    def slow_spawn(name, ver):
+    def slow_spawn(name, ver, *_a):
         time.sleep(0.5)
         return "172.18.0.9", 9200, "cid-os", None, None
     monkeypatch.setattr(os_, "_spawn_dataplane", slow_spawn)
@@ -1207,3 +1207,496 @@ def test_opensearch_reaper_spares_the_exited_engine_of_a_live_domain(fake_docker
     assert container_reaper.reap_abandoned(fake_docker) == 0
     assert os_._container_name(name) in fake_docker.live()
     os_._domains.pop(name)
+
+
+def test_opensearch_compatible_versions_forward_only_and_missing_domain(os_client):
+    """GetCompatibleVersions returns AWS's forward-only major-stepping matrix and 404 on missing domain."""
+    matrix = {
+        entry["SourceVersion"]: entry["TargetVersions"]
+        for entry in os_client.get_compatible_versions()["CompatibleVersions"]
+    }
+    assert "OpenSearch_3.9" not in matrix
+    assert "Elasticsearch_1.5" not in matrix
+    assert matrix["OpenSearch_2.19"] == [
+        "OpenSearch_3.1", "OpenSearch_3.3", "OpenSearch_3.5", "OpenSearch_3.7", "OpenSearch_3.9",
+    ]
+    assert matrix["OpenSearch_1.3"] == [
+        "OpenSearch_2.3", "OpenSearch_2.5", "OpenSearch_2.7", "OpenSearch_2.9",
+        "OpenSearch_2.11", "OpenSearch_2.13", "OpenSearch_2.15", "OpenSearch_2.17",
+        "OpenSearch_2.19",
+    ]
+    assert "OpenSearch_2.11" not in matrix["OpenSearch_2.13"]
+    assert "OpenSearch_3.1" not in matrix["OpenSearch_2.17"]
+    assert "OpenSearch_1.0" in matrix["Elasticsearch_7.10"]
+    assert "Elasticsearch_7.10" in matrix["Elasticsearch_6.8"]
+
+    name = f"compat-latest-{_uid()}"
+    os_client.create_domain(DomainName=name, EngineVersion="OpenSearch_3.9")
+    try:
+        assert os_client.get_compatible_versions(DomainName=name)["CompatibleVersions"] == []
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+    with pytest.raises(ClientError) as exc:
+        os_client.get_compatible_versions(DomainName=f"missing-{_uid()}")
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+    assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+
+def test_opensearch_upgrade_domain_check_only_and_real_upgrade(os_client):
+    """UpgradeDomain supports PerformCheckOnly (with history collapsing) and real upgrades."""
+    name = f"upg-{_uid()}"
+    os_client.create_domain(DomainName=name, EngineVersion="OpenSearch_2.11")
+    try:
+        assert os_client.get_upgrade_history(DomainName=name)["UpgradeHistories"] == []
+
+        check1 = os_client.upgrade_domain(
+            DomainName=name, TargetVersion="OpenSearch_2.13", PerformCheckOnly=True
+        )
+        assert check1["PerformCheckOnly"] is True
+        assert check1["TargetVersion"] == "OpenSearch_2.13"
+        assert os_client.describe_domain(DomainName=name)["DomainStatus"]["EngineVersion"] == "OpenSearch_2.11"
+        status1 = os_client.get_upgrade_status(DomainName=name)
+        assert status1["UpgradeStep"] == "PRE_UPGRADE_CHECK"
+        assert status1["StepStatus"] == "SUCCEEDED"
+
+        # Consecutive PerformCheckOnly calls collapse into the first history entry (AWS behavior).
+        os_client.upgrade_domain(
+            DomainName=name, TargetVersion="OpenSearch_2.15", PerformCheckOnly=True
+        )
+        hist_after_checks = os_client.get_upgrade_history(DomainName=name)["UpgradeHistories"]
+        assert len(hist_after_checks) == 1
+        assert hist_after_checks[0]["UpgradeStatus"] == "SUCCEEDED"
+        assert hist_after_checks[0]["StepsList"][0]["UpgradeStep"] == "PRE_UPGRADE_CHECK"
+
+        upg = os_client.upgrade_domain(
+            DomainName=name,
+            TargetVersion="OpenSearch_2.15",
+            AdvancedOptions={"indices.fielddata.cache.size": "25"},
+        )
+        assert upg["PerformCheckOnly"] is False
+        assert upg["ChangeProgressDetails"]["ChangeId"]
+
+        dom = os_client.describe_domain(DomainName=name)["DomainStatus"]
+        assert dom["EngineVersion"] == "OpenSearch_2.15"
+        assert dom["DomainProcessingStatus"] == "Active"
+        assert dom["ServiceSoftwareOptions"]["CurrentVersion"] == "OpenSearch_2.15"
+        assert dom["AdvancedOptions"]["indices.fielddata.cache.size"] == "25"
+
+        status2 = os_client.get_upgrade_status(DomainName=name)
+        assert status2["UpgradeStep"] == "UPGRADE"
+        assert status2["StepStatus"] == "SUCCEEDED"
+
+        # Follow-up upgrade + history pagination
+        os_client.upgrade_domain(DomainName=name, TargetVersion="OpenSearch_2.19")
+        page1 = os_client.get_upgrade_history(DomainName=name, MaxResults=2)
+        assert len(page1["UpgradeHistories"]) == 2
+        assert page1["NextToken"]
+        page2 = os_client.get_upgrade_history(
+            DomainName=name, MaxResults=2, NextToken=page1["NextToken"]
+        )
+        assert len(page2["UpgradeHistories"]) == 1
+        assert "NextToken" not in page2
+        steps = [s["UpgradeStep"] for s in page2["UpgradeHistories"][0]["StepsList"]]
+        assert steps == ["PRE_UPGRADE_CHECK", "SNAPSHOT", "UPGRADE"]
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def test_opensearch_upgrade_domain_rejects_incompatible_and_missing_domain(os_client):
+    """UpgradeDomain rejects missing domains with 404 and unsupported target paths with BaseException."""
+    missing = f"missing-upg-{_uid()}"
+    for fn in (
+        lambda: os_client.upgrade_domain(DomainName=missing, TargetVersion="OpenSearch_2.15"),
+        lambda: os_client.get_upgrade_status(DomainName=missing),
+        lambda: os_client.get_upgrade_history(DomainName=missing),
+    ):
+        with pytest.raises(ClientError) as exc:
+            fn()
+        assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 404
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+
+    name = f"upg-err-{_uid()}"
+    os_client.create_domain(DomainName=name, EngineVersion="OpenSearch_2.11")
+    try:
+        for target, expected_target_label in (
+            ("OpenSearch_2.11", "OpenSearch_2.11"),
+            ("OpenSearch_1.0", "OpenSearch_1.0"),
+            ("OpenSearch_3.1", "OpenSearch_3.1"),
+            ("Elasticsearch_7.10", "7.10"),
+        ):
+            with pytest.raises(ClientError) as exc:
+                os_client.upgrade_domain(DomainName=name, TargetVersion=target)
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Code"] == "BaseException"
+            assert exc.value.response["Error"]["Message"] == (
+                f"Failed to submit upgrade. Upgrade from OpenSearch_2.11 to {expected_target_label} not supported."
+            )
+    finally:
+        os_client.delete_domain(DomainName=name)
+
+
+def _wait_upgrade_done(os_, name: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while os_._domains[name]["Processing"] and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert os_._domains[name]["Processing"] is False
+
+
+def test_opensearch_image_for_engine_version_and_dataplane_upgrade(fake_docker, monkeypatch):
+    """_image_for_engine_version maps OpenSearch_X.Y tags and dataplane upgrades run asynchronously
+    using a cloned target data volume."""
+    import json
+
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    assert os_._image_for_engine_version("OpenSearch_2.15") == "opensearchproject/opensearch:2.15.0"
+    assert os_._image_for_engine_version("OpenSearch_3.5") == "opensearchproject/opensearch:3.5.0"
+    assert os_._image_for_engine_version("Elasticsearch_7.10") == os_.DEFAULT_IMAGE
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "custom/opensearch:pinned")
+    monkeypatch.setattr(os_, "DEFAULT_IMAGE", "custom/opensearch:pinned")
+    assert os_._image_for_engine_version("OpenSearch_3.5") == "custom/opensearch:pinned"
+
+    monkeypatch.setattr(os_, "_OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE", "")
+    assert os_._dashboards_image_for_engine_version("OpenSearch_3.5") == "opensearchproject/opensearch-dashboards:3.5.0"
+    assert os_._dashboards_image_for_engine_version("Elasticsearch_7.10") == os_.DASHBOARDS_IMAGE
+    monkeypatch.setattr(os_, "_OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE", "custom/dashboards:pinned")
+    monkeypatch.setattr(os_, "DASHBOARDS_IMAGE", "custom/dashboards:pinned")
+    assert os_._dashboards_image_for_engine_version("OpenSearch_3.5") == "custom/dashboards:pinned"
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker)
+    monkeypatch.setattr(os_, "_image_is_local", lambda *_a: True)
+    monkeypatch.setattr(os_, "wait_for_engine", lambda *_a: True)
+
+    removed_cids, removed_vols, copied, spawned = [], [], [], []
+    monkeypatch.setattr(os_, "_remove_container_by_id", lambda cid: removed_cids.append(cid) if cid else None)
+    monkeypatch.setattr(os_, "_remove_volume_by_name", lambda vol: removed_vols.append(vol) if vol else None)
+    monkeypatch.setattr(
+        os_, "_copy_data_volume", lambda _d, src, dst, img: (copied.append((src, dst, img)), True)[1]
+    )
+
+    def fake_spawn(domain_name, engine_version, volume_name="", host_port=None, dash_port=None):
+        spawned.append((engine_version, volume_name, host_port))
+        return "127.0.0.1", host_port or 19255, f"cid-{engine_version}", None, None
+
+    monkeypatch.setattr(os_, "_spawn_dataplane", fake_spawn)
+
+    name = f"dp-upg-{_uid()}"
+    os_._create_domain({"DomainName": name, "EngineVersion": "OpenSearch_2.15"})
+    try:
+        initial_vol = os_._domains[name]["_DataVolumeName"]
+        assert os_._domains[name]["_ContainerId"] == "cid-OpenSearch_2.15"
+        status, _, body = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert status == 200
+        # Even with a cached engine image, real dataplane upgrades execute asynchronously.
+        assert json.loads(body)["ChangeProgressDetails"]["ConfigChangeStatus"] == "Pending"
+        _wait_upgrade_done(os_, name)
+
+        assert "cid-OpenSearch_2.15" in removed_cids
+        assert [v for v, _, _ in spawned] == ["OpenSearch_2.15", "OpenSearch_2.17"]
+        target_vol = spawned[1][1]
+        assert spawned[1][2] == 19255  # Preserves the existing published host port.
+        assert target_vol != initial_vol
+        assert copied == [(initial_vol, target_vol, "opensearchproject/opensearch:2.17.0")]
+        assert initial_vol in removed_vols
+        assert os_._domains[name]["_DataVolumeName"] == target_vol
+        assert os_._domains[name]["_ContainerId"] == "cid-OpenSearch_2.17"
+        assert os_._domains[name]["Endpoint"] == "127.0.0.1:19255"
+        assert os_._domains[name]["EngineVersion"] == "OpenSearch_2.17"
+    finally:
+        os_.delete_domain_record(name, missing_ok=True)
+
+
+def test_opensearch_dataplane_upgrade_deferred_when_target_image_not_local(fake_docker, monkeypatch):
+    """When the target image is not local, UpgradeDomain completes in background, retains its
+    ChangeId from PENDING -> COMPLETED, and clears UpgradeProcessing."""
+    import json
+    import threading
+
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker)
+    monkeypatch.setattr(os_, "_remove_container_by_id", lambda *_a: None)
+
+    gate = threading.Event()
+    local_images = {"opensearchproject/opensearch:2.15.0"}
+    monkeypatch.setattr(os_, "_image_is_local", lambda _dc, img: img in local_images)
+    monkeypatch.setattr(os_, "_ensure_image_local", lambda _dc, _img: (gate.wait(timeout=5), True)[1])
+    monkeypatch.setattr(os_, "wait_for_engine", lambda *_a: True)
+
+    def fake_spawn(domain_name, engine_version, *_a):
+        return "127.0.0.1", 19256, f"cid-{engine_version}", None, None
+
+    monkeypatch.setattr(os_, "_spawn_dataplane", fake_spawn)
+
+    name = f"dp-cold-upg-{_uid()}"
+    os_._create_domain({"DomainName": name, "EngineVersion": "OpenSearch_2.15"})
+    try:
+        status, _, body = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert status == 200
+        pending_change_id = json.loads(body)["ChangeProgressDetails"]["ChangeId"]
+        assert os_._domains[name]["Processing"] is True
+        assert os_._domains[name]["UpgradeProcessing"] is True
+        assert os_._domains[name]["DomainProcessingStatus"] == "UpgradingEngineVersion"
+        assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "IN_PROGRESS"
+
+        # Polling DescribeDomainChangeProgress with the returned ChangeId reports PENDING.
+        prog_status, _, prog_body = os_._describe_domain_change_progress(name, {"changeid": [pending_change_id]})
+        assert prog_status == 200
+        pending_prog = json.loads(prog_body)["ChangeProgressStatus"]
+        assert pending_prog["ChangeId"] == pending_change_id
+        assert pending_prog["Status"] == "PENDING"
+
+        # Concurrent upgrade while UpgradeProcessing is True: AWS validates target
+        # compatibility before checking background tasks, and rejects valid targets
+        # with exact BaseException message (no trailing period).
+        bad_status, _, bad_body = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_1.0"})
+        assert bad_status == 400
+        assert json.loads(bad_body)["Message"] == (
+            "Failed to submit upgrade. Upgrade from OpenSearch_2.15 to OpenSearch_1.0 not supported."
+        )
+
+        err_status, _, err_body = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.19"})
+        assert err_status == 400
+        assert json.loads(err_body)["Message"] == "Upgrade failed. Domain has background tasks in progress"
+
+        gate.set()
+        _wait_upgrade_done(os_, name)
+
+        assert os_._domains[name]["UpgradeProcessing"] is False
+        assert os_._domains[name]["EngineVersion"] == "OpenSearch_2.17"
+        assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "SUCCEEDED"
+        assert os_._domains[name]["_UpgradeHistory"][-1]["UpgradeStatus"] == "SUCCEEDED"
+
+        # Completion updates the same ChangeId to COMPLETED.
+        assert os_._domains[name]["ChangeProgressDetails"]["ChangeId"] == pending_change_id
+        done_status, _, done_body = os_._describe_domain_change_progress(name, {"changeid": [pending_change_id]})
+        assert done_status == 200
+        done_prog = json.loads(done_body)["ChangeProgressStatus"]
+        assert done_prog["ChangeId"] == pending_change_id
+        assert done_prog["Status"] == "COMPLETED"
+    finally:
+        gate.set()
+        os_.delete_domain_record(name, missing_ok=True)
+
+
+def test_opensearch_dataplane_uses_labelled_data_volume_and_reaps_when_unpersisted(fake_docker, monkeypatch):
+    """Dataplane volumes carry container_reaper labels, reap without PERSIST_STATE, and
+    use fresh volume names per unpersisted domain while reusing deterministic names when persisted."""
+    from ministack.core import container_reaper, persistence
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    class _FakeVol:
+        def __init__(self, store, vol_name, labels):
+            self._store, self.name, self.labels = store, vol_name, dict(labels)
+
+        def remove(self):
+            self._store.pop(self.name, None)
+
+    class _FakeVolumes:
+        def __init__(self):
+            self._vols = {}
+
+        def get(self, vol_name):
+            if vol_name not in self._vols:
+                raise RuntimeError("not found")
+            return self._vols[vol_name]
+
+        def create(self, name, labels=None):
+            self._vols[name] = _FakeVol(self._vols, name, labels or {})
+            return self._vols[name]
+
+        def list(self, filters=None):
+            want = (filters or {}).get("label") or []
+            return [
+                v for v in self._vols.values()
+                if all(v.labels.get(s.split("=", 1)[0]) == s.split("=", 1)[1] for s in want if "=" in s)
+            ]
+
+    fake_docker.volumes = _FakeVolumes()
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker)
+
+    specs = []
+
+    def fake_start(_docker, _name, _labels, _host_port=None, volumes=None, image=None):
+        specs.append(volumes)
+        return f"cid-{len(specs)}", "127.0.0.1", 19257
+
+    monkeypatch.setattr(os_, "start_engine_container", fake_start)
+
+    name = f"dp-vol-{_uid()}"
+    monkeypatch.setattr(persistence, "PERSIST_STATE", False)
+    v1 = os_._initial_data_volume_name(name)
+    v2 = os_._initial_data_volume_name(name)
+    assert v1 != v2  # Fresh unpersisted domains cannot inherit stale volume data.
+
+    os_._spawn_dataplane(name, "OpenSearch_2.15", volume_name=v1)
+    assert specs[0] == {v1: {"bind": "/usr/share/opensearch/data", "mode": "rw"}}
+    assert v1 in fake_docker.volumes._vols
+    assert fake_docker.volumes._vols[v1].labels["ministack"] == "opensearch"
+    assert container_reaper.reap_volumes(fake_docker, "opensearch") == 1
+    assert v1 not in fake_docker.volumes._vols
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    persisted_vol = os_._initial_data_volume_name(name)
+    assert persisted_vol == os_._data_volume_name(name)
+    os_._spawn_dataplane(name, "OpenSearch_2.15", volume_name=persisted_vol)
+    os_._domains[name] = {
+        "DomainName": name,
+        "ARN": os_._arn(name),
+        "_ContainerId": "cid-2",
+        "_DataVolumeName": persisted_vol,
+    }
+    os_.delete_domain_record(name)
+    assert persisted_vol not in fake_docker.volumes._vols
+
+
+def test_opensearch_dataplane_upgrade_failure_rolls_back_on_untouched_volume(fake_docker, monkeypatch):
+    """Pull failure keeps the running container untouched; spawn/readiness failure deletes the
+    cloned target volume and rolls back onto the untouched source volume with readiness verification."""
+    import json
+
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker)
+    monkeypatch.setattr(os_, "_image_is_local", lambda *_a: True)
+
+    removed_cids, removed_vols, spawn_calls = [], [], []
+    monkeypatch.setattr(os_, "_remove_container_by_id", lambda cid: removed_cids.append(cid) if cid else None)
+    monkeypatch.setattr(os_, "_remove_volume_by_name", lambda vol: removed_vols.append(vol) if vol else None)
+    monkeypatch.setattr(os_, "_copy_data_volume", lambda *_a: True)
+
+    def fake_spawn(domain_name, engine_version, vol="", *_a):
+        spawn_calls.append((engine_version, vol))
+        if engine_version == "OpenSearch_2.17":
+            return f"{domain_name}.us-east-1.ministack.local", 9200, None, None, None
+        return "127.0.0.1", 19258, f"cid-{engine_version}-{len(spawn_calls)}", None, None
+
+    monkeypatch.setattr(os_, "_spawn_dataplane", fake_spawn)
+    monkeypatch.setattr(os_, "wait_for_engine", lambda *_a: True)
+
+    name = f"dp-fail-{_uid()}"
+    os_._create_domain({"DomainName": name, "EngineVersion": "OpenSearch_2.15"})
+    try:
+        src_vol = os_._domains[name]["_DataVolumeName"]
+
+        # 1. Pull failure: old container is never removed, EngineVersion stays 2.15, status is FAILED.
+        monkeypatch.setattr(os_, "_ensure_image_local", lambda *_a: False)
+        st1, _, body1 = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert st1 == 200
+        cid1 = json.loads(body1)["ChangeProgressDetails"]["ChangeId"]
+        _wait_upgrade_done(os_, name)
+        assert removed_cids == []
+        assert os_._domains[name]["EngineVersion"] == "OpenSearch_2.15"
+        assert os_._domains[name]["_ContainerId"] == "cid-OpenSearch_2.15-1"
+        assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "FAILED"
+        assert os_._domains[name]["_Changes"][cid1]["Status"] == "FAILED"
+
+        # 2. Target spawn failure: target clone volume is removed, rollback uses untouched source volume.
+        monkeypatch.setattr(os_, "_ensure_image_local", lambda *_a: True)
+        st2, _, body2 = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert st2 == 200
+        cid2 = json.loads(body2)["ChangeProgressDetails"]["ChangeId"]
+        _wait_upgrade_done(os_, name)
+        assert "cid-OpenSearch_2.15-1" in removed_cids
+        target_vol2 = spawn_calls[-2][1]
+        assert target_vol2 != src_vol
+        assert target_vol2 in removed_vols
+        assert spawn_calls[-1] == ("OpenSearch_2.15", src_vol)
+        assert os_._domains[name]["_DataVolumeName"] == src_vol
+        assert os_._domains[name]["_ContainerId"].startswith("cid-OpenSearch_2.15-")
+        assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "FAILED"
+        assert os_._domains[name]["_Changes"][cid2]["Status"] == "FAILED"
+    finally:
+        os_.delete_domain_record(name, missing_ok=True)
+
+
+def test_opensearch_dataplane_upgrade_readiness_and_rollback_readiness_failures(fake_docker, monkeypatch):
+    """Target readiness failure rolls back onto the untouched source volume; rollback readiness failure
+    removes the unhealthy rollback container instead of leaving it attached."""
+    import json
+
+    from ministack.core.responses import set_request_account_id, set_request_region
+    from ministack.services import opensearch as os_
+
+    set_request_account_id("000000000000")
+    set_request_region("us-east-1")
+    monkeypatch.setattr(os_, "_OPENSEARCH_IMAGE_OVERRIDE", "")
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", True)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(os_, "_get_docker", lambda: fake_docker)
+    monkeypatch.setattr(os_, "_image_is_local", lambda *_a: True)
+    monkeypatch.setattr(os_, "_ensure_image_local", lambda *_a: True)
+    monkeypatch.setattr(os_, "_copy_data_volume", lambda *_a: True)
+
+    removed_cids, removed_vols, spawn_calls = [], [], []
+    monkeypatch.setattr(os_, "_remove_container_by_id", lambda cid: removed_cids.append(cid) if cid else None)
+    monkeypatch.setattr(os_, "_remove_volume_by_name", lambda vol: removed_vols.append(vol) if vol else None)
+
+    def fake_spawn(domain_name, engine_version, volume_name="", host_port=None, dash_port=None):
+        spawn_calls.append((engine_version, volume_name, host_port))
+        return f"{engine_version}.local", host_port or 19259, f"cid-{engine_version}-{len(spawn_calls)}", None, None
+
+    monkeypatch.setattr(os_, "_spawn_dataplane", fake_spawn)
+
+    name = f"dp-rdy-{_uid()}"
+    os_._create_domain({"DomainName": name, "EngineVersion": "OpenSearch_2.15"})
+    try:
+        src_vol = os_._domains[name]["_DataVolumeName"]
+
+        # 1. Target readiness fails & rollback succeeds on untouched source volume + preserved port.
+        monkeypatch.setattr(os_, "wait_for_engine", lambda host, *_a: "OpenSearch_2.15" in host)
+        st1, _, body1 = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert st1 == 200
+        cid1 = json.loads(body1)["ChangeProgressDetails"]["ChangeId"]
+        _wait_upgrade_done(os_, name)
+        assert spawn_calls[-2][1] in removed_vols
+        assert spawn_calls[-1] == ("OpenSearch_2.15", src_vol, 19259)
+        assert any(cid.startswith("cid-OpenSearch_2.17-") for cid in removed_cids)
+        assert os_._domains[name]["_ContainerId"].startswith("cid-OpenSearch_2.15-")
+        assert os_._domains[name]["_Changes"][cid1]["Status"] == "FAILED"
+
+        # 2. Both target and rollback fail readiness: unhealthy rollback container is removed.
+        monkeypatch.setattr(os_, "wait_for_engine", lambda *_a: False)
+        st2, _, body2 = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert st2 == 200
+        cid2 = json.loads(body2)["ChangeProgressDetails"]["ChangeId"]
+        _wait_upgrade_done(os_, name)
+        assert os_._domains[name]["_ContainerId"] is None
+        assert "rollback engine failed readiness" in os_._domains[name]["_UpgradeHistory"][-1]["StepsList"][-1]["Issues"][0]
+        assert os_._domains[name]["_Changes"][cid2]["Status"] == "FAILED"
+
+        # 3. Retrying after a failed rollback (_ContainerId=None) still runs the real dataplane path
+        # rather than falsely reporting stub-mode SUCCEEDED without starting a container.
+        st3, _, _ = os_._upgrade_domain({"DomainName": name, "TargetVersion": "OpenSearch_2.17"})
+        assert st3 == 200
+        _wait_upgrade_done(os_, name)
+        assert os_._domains[name]["EngineVersion"] == "OpenSearch_2.15"
+        assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "FAILED"
+    finally:
+        os_.delete_domain_record(name, missing_ok=True)

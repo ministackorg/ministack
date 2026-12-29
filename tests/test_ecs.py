@@ -757,6 +757,40 @@ def test_ecs_firelens_config_applies_the_options_ecs_reads_itself():
     assert config.endswith("[OUTPUT]\n    Match app-firelens*\n    Name stdout\n")
 
 
+def test_ecs_firelens_router_stops_after_the_containers_that_log_through_it(monkeypatch):
+    from types import SimpleNamespace
+
+    from ministack.services import ecs as ecs_mod
+
+    td = {"containerDefinitions": [{"name": "router", "firelensConfiguration": {"type": "fluentbit"}}, {"name": "app"}]}
+    monkeypatch.setattr(ecs_mod, "_task_defs", {"f:1": td})
+    monkeypatch.setattr(ecs_mod, "_resolve_td_key", lambda ref: "f:1")
+    stopped = []
+    handles = {cid: SimpleNamespace(stop=lambda timeout, cid=cid: stopped.append(cid), reload=lambda: None,
+                                    attrs={"State": {"ExitCode": 0}}) for cid in ("rid", "aid")}
+    client = SimpleNamespace(containers=SimpleNamespace(get=handles.__getitem__))
+    task = {"taskArn": "t", "taskDefinitionArn": "f:1", "_docker_ids": ["rid", "aid"],
+            "containers": [{"name": "router"}, {"name": "app"}]}
+    ecs_mod._record_stop_exit_codes(task, client)
+    assert stopped == ["aid", "rid"]
+
+
+def test_ecs_registry_refusing_the_pull_is_a_cannot_pull_container_error():
+    from types import SimpleNamespace
+
+    from docker.errors import APIError
+
+    from ministack.services.ecs import _is_pull_failure
+
+    url = "http+docker://localhost/v1.54/images/create?tag=stable&fromImage=public.ecr.aws%2Fx%2Fy"
+    refused = APIError("500 Server Error", response=SimpleNamespace(url=url, status_code=500, reason="x"),
+                       explanation="error from registry: Data limit exceeded")
+    assert _is_pull_failure(refused)
+    started = APIError("500 Server Error", response=SimpleNamespace(
+        url="http+docker://localhost/v1.54/containers/abc/start", status_code=500, reason="x"))
+    assert not _is_pull_failure(started)
+
+
 @pytest.mark.parametrize("has_services", [False, True])
 def test_ecs_central_restore_reconciles_after_loading_state(monkeypatch, tmp_path, has_services):
     """Boot restores tasks and attributes before scheduling service relaunch."""

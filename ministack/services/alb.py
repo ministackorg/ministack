@@ -3285,6 +3285,22 @@ async def _await_http_disconnect(receive) -> None:
 websocket_upgrade = contextvars.ContextVar("alb_websocket_upgrade", default=None)
 
 
+def _target_connect_error(host, port, error):
+    return (502, {"Content-Type": "application/json"},
+            json.dumps({"message": f"Target {host}:{port} connect error: {error}"}).encode())
+
+
+def _target_response_headers(fields, dropped=()):
+    """A target's response headers by lowercase name, a repeated one as a list, with the load balancer's own Date."""
+    out = {}
+    for name, value in fields:
+        if (name := name.lower()) not in dropped:
+            out.setdefault(name, []).append(value)
+    out = {name: values[0] if len(values) == 1 else values for name, values in out.items()}
+    out["date"] = formatdate(usegmt=True)
+    return out
+
+
 async def _open_websocket_target(host, port, context, target_path, headers):
     """Send a WebSocket upgrade to an instance/ip target and return its answer, a 101 with the session to relay."""
     import h11
@@ -3313,16 +3329,11 @@ async def _open_websocket_target(host, port, context, target_path, headers):
             writer.close()
         if not isinstance(e, Exception):
             raise
-        return (502, {"Content-Type": "application/json"},
-                json.dumps({"message": f"Target {host}:{port} connect error: {e}"}).encode())
+        return _target_connect_error(host, port, e)
 
     dropped = {"connection", "transfer-encoding"} | ({"upgrade", "sec-websocket-accept"} if status == 101 else set())
-    out_headers = {}
-    for name, value in answer.headers:
-        if (name := name.decode("latin-1")) not in dropped:
-            out_headers.setdefault(name, []).append(value.decode("latin-1"))
-    out_headers = {name: values[0] if len(values) == 1 else values for name, values in out_headers.items()}
-    out_headers["date"] = formatdate(usegmt=True)
+    out_headers = _target_response_headers(
+        ((name.decode("latin-1"), value.decode("latin-1")) for name, value in answer.headers), dropped)
     if status == 101:
         return status, out_headers, StreamingResponse(
             functools.partial(_relay_websocket, reader, writer, conn.trailing_data[0]))
@@ -3477,18 +3488,10 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
         opening.add_done_callback(lambda _: conn.close())
         raise
     if resp is None:
-        return (502, {"Content-Type": "application/json"},
-                json.dumps({"message": f"Target {host}:{port} connect error: {err}"}).encode())
+        return _target_connect_error(host, port, err)
 
-    # Header names are case-insensitive; repeated fields must reach ASGI as
-    # separate values, especially Set-Cookie whose Expires can contain commas.
-    out_headers = {}
-    for name, value in resp.getheaders():
-        out_headers.setdefault(name.lower(), []).append(value)
-    out_headers = {name: values[0] if len(values) == 1 else values
-                   for name, values in out_headers.items()}
-    # The load balancer writes its own Date in place of the target's.
-    out_headers["date"] = formatdate(usegmt=True)
+    # Repeated fields reach ASGI as separate values, especially Set-Cookie whose Expires can contain commas.
+    out_headers = _target_response_headers(resp.getheaders())
     status = resp.status
 
     async def _stream(send, receive):

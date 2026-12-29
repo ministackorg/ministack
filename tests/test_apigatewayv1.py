@@ -2512,7 +2512,6 @@ def test_apigwv1_http_proxy_substitutes_path_params_and_forwards_query(monkeypat
     """HTTP_PROXY uses the substituted integration URI as the upstream URL."""
     import asyncio
 
-    from ministack.services import apigateway as apigw_mod
     from ministack.services import apigateway_v1 as apigw_v1_mod
 
     captured = {}
@@ -2521,7 +2520,7 @@ def test_apigwv1_http_proxy_substitutes_path_params_and_forwards_query(monkeypat
         captured["url"] = req.full_url
         return 200, {"Content-Type": "application/json"}, b'{"ok": true}'
 
-    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _capture)
+    monkeypatch.setattr(apigw_v1_mod, "_open_http_proxy", _capture)
 
     status, _headers, body = apigw_v1_mod._create_rest_api({"name": "qa-v1-httpproxy-subst"})
     assert status == 201
@@ -2759,6 +2758,174 @@ def test_apigwv1_http_proxy_unreachable_backend_is_not_a_timeout(apigw_v1):
         apigw_v1.delete_rest_api(restApiId=api_id)
     assert status == 500
     assert json.loads(body) == {"message": "Internal server error"}
+
+
+@contextlib.contextmanager
+def _echo_upstream(chunked=False, extra=()):
+    """An HTTP/1.1 backend answering /<status> with the request headers it received. Its own
+    response headers are the ones a Lambda function URL sent API Gateway on AWS."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            status = int(self.path.strip("/"))
+            body = json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
+            self.send_response_only(status)
+            self.send_header("Date", "Mon, 14 Dec 2026 20:09:09 GMT")
+            self.send_header("Content-Type", "text/plain")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            elif status != 204:
+                self.send_header("Content-Length", str(len(body)))
+            for name, value in [
+                ("Connection", "keep-alive"), ("x-amzn-RequestId", "backend-request-id"),
+                ("X-Amzn-Trace-Id", "Root=1-backend"), ("x-probe", "echo"), ("location", "https://example.com/"),
+                ("apigw-requestid", "mine"), ("x-amz-apigw-id", "mine"), ("x-amzn-Remapped-server", "probe"),
+                ("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "b=2"), *extra,
+            ]:
+                self.send_header(name, value)
+            self.end_headers()
+            if status != 204:
+                self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body) if chunked else body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _get_through_http_proxy(apigw_v1, uri, headers=None, **integration_args):
+    """(API id, status, headers, body) of GET /test/slow on an HTTP_PROXY to `uri`. Unlike urllib,
+    http.client follows no redirect and sends no User-Agent of its own."""
+    import http.client
+
+    api_id, _ = _http_proxy_api(apigw_v1, uri, **integration_args)
+    conn = http.client.HTTPConnection("localhost", _EXECUTE_PORT, timeout=10)
+    try:
+        conn.request("GET", "/test/slow", headers={
+            "Host": f"{api_id}.execute-api.localhost:{_EXECUTE_PORT}", **(headers or {})})
+        resp = conn.getresponse()
+        return api_id, resp.status, resp.headers, resp.read()
+    finally:
+        conn.close()
+        apigw_v1.delete_rest_api(restApiId=api_id)
+
+
+@pytest.mark.parametrize("backend_status", [200, 201, 204, 302, 400, 404, 500, 503])
+def test_apigwv1_http_proxy_returns_the_backend_status_and_headers(apigw_v1, backend_status):
+    """Captured on AWS (us-east-1, 2026-12-29): every backend status comes back with its headers and
+    no redirect is followed. Those the gateway sets itself are renamed to x-amzn-Remapped-*."""
+    with _echo_upstream() as uri:
+        _, status, headers, body = _get_through_http_proxy(apigw_v1, f"{uri}/{backend_status}")
+    assert status == backend_status
+    assert headers["Content-Type"] == "text/plain"
+    assert headers["x-probe"] == "echo"
+    assert headers["location"] == "https://example.com/"
+    assert headers["apigw-requestid"] == "mine"
+    assert headers["X-Amzn-Trace-Id"] == "Root=1-backend"
+    assert headers.get_all("Set-Cookie") == ["a=1; Path=/", "b=2"]
+    assert headers["x-amzn-Remapped-Date"] == "Mon, 14 Dec 2026 20:09:09 GMT"
+    assert headers["x-amzn-Remapped-Connection"] == "keep-alive"
+    assert headers["x-amzn-Remapped-Content-Length"] == (None if backend_status == 204 else str(len(body)))
+    assert headers["x-amzn-Remapped-x-amzn-RequestId"] == "backend-request-id"
+    assert headers["x-amzn-Remapped-x-amzn-Remapped-server"] == "probe"
+    assert headers["x-amzn-Remapped-server"] is None
+    assert len(headers.get_all("Date")) == 1
+    assert len(headers.get_all("x-amzn-RequestId")) == 1
+    assert headers["x-amzn-RequestId"] != "backend-request-id"
+    assert len(headers.get_all("x-amz-apigw-id")) == 1
+    assert re.fullmatch(r"[A-Za-z0-9+/]{15}=", headers["x-amz-apigw-id"])
+    assert headers["x-amz-request-id"] is None
+
+
+def test_apigwv1_http_proxy_remaps_and_drops_headers_as_the_aws_header_table(apigw_v1):
+    """AWS's header table for REST APIs, HTTP_PROXY response column, and the capture (eu-north-1, 2026-12-29):
+    these come back remapped, as they are, or not at all."""
+    remapped = ["Authorization", "Content-MD5", "Max-Forwards", "Server", "User-Agent", "WWW-Authenticate"]
+    dropped = ["Proxy-Authenticate", "TE"]
+    kept = ["Via", "Accept", "Age", "Content-Encoding"]
+    with _echo_upstream(extra=[(name, f"v-{name}") for name in remapped + dropped + kept]) as uri:
+        _, status, headers, _ = _get_through_http_proxy(apigw_v1, f"{uri}/401")
+    assert status == 401
+    for name in kept:
+        assert headers[name] == f"v-{name}"
+    for name in remapped:
+        assert headers[f"x-amzn-Remapped-{name}"] == f"v-{name}"
+        assert headers[name] != f"v-{name}"
+    for name in dropped:
+        assert headers[name] is None
+        assert headers[f"x-amzn-Remapped-{name}"] is None
+
+
+def test_apigwv1_http_proxy_drops_request_headers_as_the_aws_header_table(apigw_v1):
+    """AWS's header table for REST APIs, HTTP_PROXY request column: these never reach the backend."""
+    dropped = {"Content-MD5": "x", "Expect": "x", "Max-Forwards": "3", "Proxy-Authenticate": "x", "Server": "x",
+               "Via": "1.1 x", "WWW-Authenticate": "x", "Authorization": "AWS4-HMAC-SHA256 Credential=x"}
+    with _echo_upstream() as uri:
+        _, _, _, body = _get_through_http_proxy(apigw_v1, f"{uri}/200", {**dropped, "X-Kept": "k"})
+    received = json.loads(body)
+    assert received["x-kept"] == "k"
+    for name in dropped:
+        assert name.lower() not in received
+
+
+def test_apigwv1_http_proxy_chunked_backend_gets_a_content_length(apigw_v1):
+    """Captured on AWS (us-east-1, 2026-12-14): a chunked backend response is returned with the
+    gateway's Content-Length, and there is no Content-Length to remap."""
+    with _echo_upstream(chunked=True) as uri:
+        _, status, headers, body = _get_through_http_proxy(apigw_v1, f"{uri}/201")
+    assert status == 201
+    assert headers["Content-Length"] == str(len(body))
+    assert headers["x-probe"] == "echo"
+    assert headers["x-amzn-Remapped-Content-Length"] is None
+    assert headers["Transfer-Encoding"] is None
+    assert headers["x-amzn-Remapped-Transfer-Encoding"] is None
+
+
+def test_apigwv1_http_proxy_adds_request_headers(apigw_v1):
+    """Captured on AWS (us-east-1, 2026-12-29): the backend also gets the API id, a trace root and
+    a default User-Agent."""
+    with _echo_upstream() as uri:
+        api_id, _, _, body = _get_through_http_proxy(apigw_v1, f"{uri}/200", {"X-Custom": "abc"})
+    received = json.loads(body)
+    assert received["x-amzn-apigateway-api-id"] == api_id
+    assert received["user-agent"] == f"AmazonAPIGateway_{api_id}"
+    assert re.fullmatch(r"Root=1-[0-9a-f]{8}-[0-9a-f]{24}", received["x-amzn-trace-id"])
+    assert received["x-custom"] == "abc"
+
+
+def test_apigwv1_http_proxy_keeps_the_callers_request_headers(apigw_v1):
+    """Captured on AWS (us-east-1, 2026-12-29): a caller's own User-Agent and trace root win."""
+    sent = {"User-Agent": "probe/1", "X-Amzn-Trace-Id": "Root=1-67891233-abcdef012345678912345678"}
+    with _echo_upstream() as uri:
+        api_id, _, _, body = _get_through_http_proxy(apigw_v1, f"{uri}/200", sent)
+    received = json.loads(body)
+    assert received["x-amzn-apigateway-api-id"] == api_id
+    assert received["user-agent"] == "probe/1"
+    assert received["x-amzn-trace-id"] == "Root=1-67891233-abcdef012345678912345678"
+
+
+def test_apigwv1_http_proxy_maps_fixed_request_headers(apigw_v1):
+    """Captured on AWS (us-east-1, 2026-12-29): fixed integration.request.header values reach the
+    backend, a User-Agent instead of the default one."""
+    with _echo_upstream() as uri:
+        _, _, _, body = _get_through_http_proxy(apigw_v1, f"{uri}/200", requestParameters={
+            "integration.request.header.x-added": "'yes'",
+            "integration.request.header.user-agent": "'mapped'",
+        })
+    received = json.loads(body)
+    assert received["x-added"] == "yes"
+    assert received["user-agent"] == "mapped"
 
 
 def test_apigwv1_no_conflict_with_v2(apigw_v1, apigw, lam):

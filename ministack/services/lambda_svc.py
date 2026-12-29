@@ -7982,7 +7982,8 @@ def _logging_config(name: str, sent) -> dict:
 
 
 def _fn_config_out(config: dict) -> dict:
-    return to_output_shape("lambda", "FunctionConfiguration", config)
+    # A copy: the state-transition thread pops keys from the live config.
+    return to_output_shape("lambda", "FunctionConfiguration", dict(config))
 
 
 def _esm_response(esm: dict, state: str | None = None, modified_now: bool = False) -> dict:
