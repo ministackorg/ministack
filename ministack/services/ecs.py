@@ -2234,6 +2234,13 @@ def _firelens_router(td):
     return None
 
 
+def _firelens_router_index(task):
+    """The router's container index in *task*: it stops after the containers that log through it."""
+    td = _task_defs.get(_resolve_td_key(task.get("taskDefinitionArn", "")) or "") or {}
+    router = _firelens_router(td)
+    return td["containerDefinitions"].index(router) if router else None
+
+
 def _firelens_containers(td):
     return [c for c in td.get("containerDefinitions", [])
             if (c.get("logConfiguration") or {}).get("logDriver") == "awsfirelens"]
@@ -2442,7 +2449,10 @@ def _cleanup_task_resources(task, docker_client, extra_container=None):
         if extra_id:
             seen.add(extra_id)
         _remove_docker_container(docker_client, extra_container)
-    for docker_id in docker_ids:
+    router = _firelens_router_index(task)
+    containers = task.get("containers") or []
+    router_id = containers[router].get("runtimeId") if router is not None and router < len(containers) else None
+    for docker_id in sorted(docker_ids, key=lambda cid: bool(router_id) and cid.startswith(router_id)):
         if docker_id not in seen:
             _remove_docker_container(docker_client, docker_id)
     if pause_id:
@@ -2718,7 +2728,9 @@ def _is_pull_failure(exc):
     """Whether a container start failed fetching the image rather than running it."""
     from docker.errors import ImageNotFound
     text = str(exc).lower()
-    return isinstance(exc, (_ImagePullError, ImageNotFound)) or any(
+    # Docker's pull endpoint is /images/create; any error there is the registry refusing the image.
+    url = getattr(getattr(exc, "response", None), "url", "") or ""
+    return isinstance(exc, (_ImagePullError, ImageNotFound)) or "/images/create" in url or any(
         marker in text for marker in ("pull access denied", "no basic auth credentials", "manifest unknown",
                                       "unauthorized", "repository does not exist"))
 
@@ -3036,6 +3048,10 @@ def _run_task_worker(task, td, container_overrides, docker_client, account_id, r
             logger.warning("ECS: image pull failed for %s: %s", task["taskArn"], exc)
             _fail_task_start(task, docker_client, "CannotPullContainerError: " + str(exc))
         except Exception as exc:
+            if _is_pull_failure(exc):
+                logger.warning("ECS: image pull failed for %s: %s", task["taskArn"], exc)
+                _fail_task_start(task, docker_client, "CannotPullContainerError: " + str(exc))
+                return
             logger.warning("ECS: Docker start failed for %s: %s", task["taskArn"], exc)
             _fail_task_start(
                 task, docker_client,
@@ -3262,7 +3278,8 @@ def _record_stop_exit_codes(task, docker_client):
     with resource_lock("ecs-task", task_arn):
         docker_ids = list(task.get("_docker_ids") or [])
         timeouts = list(task.get("_container_stop_timeouts") or [])
-    for index, container in enumerate(task.get("containers", [])):
+    router = _firelens_router_index(task)
+    for index, container in sorted(enumerate(task.get("containers", [])), key=lambda item: item[0] == router):
         code = 0
         if docker_client and index < len(docker_ids):
             try:

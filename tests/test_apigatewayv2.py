@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import contextlib
+import http.client
 import io
 import json
 import os
@@ -2315,7 +2317,7 @@ def test_apigw_http_proxy_does_not_block_parallel_ddb(monkeypatch):
         time.sleep(0.4)
         return 200, {"Content-Type": "application/json"}, b"{}"
 
-    monkeypatch.setattr(apigw_mod, "_urlopen_sync", _slow_urlopen)
+    monkeypatch.setattr(apigw_mod, "_open_http_proxy", _slow_urlopen)
 
     async def _run():
         slow_call = asyncio.create_task(
@@ -2365,10 +2367,10 @@ def test_apigw_http_proxy_returns_503_for_asyncio_timeout(monkeypatch):
 
         monkeypatch.setattr(asyncio, "TimeoutError", AsyncioTimeoutError)
 
-    async def _timed_out(*_args):
+    def _timed_out(*_args):
         raise asyncio.TimeoutError
 
-    monkeypatch.setattr(_apigw, "_urlopen_async", _timed_out)
+    monkeypatch.setattr(_apigw, "_open_http_proxy", _timed_out)
     status, headers, body = asyncio.run(_apigw._invoke_http_proxy(
         {"integrationUri": "http://example.test"}, "/", "GET", {}, b"", {},
     ))
@@ -2376,6 +2378,174 @@ def test_apigw_http_proxy_returns_503_for_asyncio_timeout(monkeypatch):
     assert (status, headers["Content-Type"], body) == (
         503, "application/json", b'{"message":"Service Unavailable"}',
     )
+
+
+@contextlib.contextmanager
+def _http_proxy_api(apigw, route_key, uri_path="", status=200, headers=(), body=b"", stage="$default",
+                    request_parameters=None, **api_args):
+    """An HTTP API whose one route proxies to a backend answering ``status``, ``headers`` and ``body``.
+    Yields ``(call, received)``: a request to the API that follows no redirect, and the backend's (target, headers)."""
+    received = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append((self.path, self.headers))
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            if status != 204:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    api_id = apigw.create_api(
+        Name=f"http-proxy-{_uuid_mod.uuid4().hex[:8]}", ProtocolType="HTTP", **api_args)["ApiId"]
+
+    def call(target, **request_headers):
+        conn = http.client.HTTPConnection("127.0.0.1", _EXECUTE_PORT, timeout=10)
+        try:
+            conn.request("GET", target, headers={"Host": f"{api_id}.execute-api.localhost", **request_headers})
+            response = conn.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            conn.close()
+
+    try:
+        integration_id = apigw.create_integration(
+            ApiId=api_id, IntegrationType="HTTP_PROXY", IntegrationMethod="ANY", PayloadFormatVersion="1.0",
+            IntegrationUri=f"http://127.0.0.1:{server.server_port}{uri_path}",
+            RequestParameters=request_parameters or {},
+        )["IntegrationId"]
+        apigw.create_route(ApiId=api_id, RouteKey=route_key, Target=f"integrations/{integration_id}")
+        apigw.create_stage(ApiId=api_id, StageName=stage, AutoDeploy=True)
+        yield call, received
+    finally:
+        apigw.delete_api(ApiId=api_id)
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("route_key, uri_path, request_target, expected", [
+    ("ANY /fixed", "/base", "/fixed?a=1&b=2&a=3", "/base?a=1&b=2&a=3"),
+    ("ANY /fixed", "/base", "/fixed?u=https%3A%2F%2Fexample.com%2F", "/base?u=https%3A%2F%2Fexample.com%2F"),
+    ("ANY /fixed", "/base/", "/fixed", "/base/"),
+    ("ANY /fixed", "", "/fixed", "/"),
+    ("GET /fixed", "/base?fixed=1", "/fixed?a=1", "/base?fixed=1&a=1"),
+    ("GET /fixed", "/base?fixed=1", "/fixed?fixed=2", "/base?fixed=1&fixed=2"),
+    ("GET /fixed", "/base?fixed=1", "/fixed", "/base?fixed=1"),
+    ("ANY /p/{proxy+}", "/base/{proxy}", "/p/x/y?a=1", "/base/x/y?a=1"),
+    ("ANY /p/{proxy+}", "/base/{proxy}", "/p/x%20y/z", "/base/x%20y/z"),
+    ("ANY /g/{proxy+}", "/base", "/g/x/y", "/base"),
+    ("GET /n/{id}/t", "/item/{id}/end", "/n/42/t", "/item/42/end"),
+    ("GET /n/{id}/t", "/item/{id}/end", "/n/a%20b/t", "/item/a%20b/end"),
+    ("GET /m/{id}/t", "/item", "/m/42/t", "/item"),
+    ("$default", "", "/foo/bar?a=1", "/foo/bar?a=1"),
+    ("$default", "", "/", "/"),
+])
+def test_apigw_http_proxy_backend_target(apigw, route_key, uri_path, request_target, expected):
+    """Only $default appends the request path; any other route sends what the integration URI says."""
+    with _http_proxy_api(apigw, route_key, uri_path) as (call, received):
+        assert call(request_target)[0] == 200
+        assert [target for target, _headers in received] == [expected]
+
+
+@pytest.mark.parametrize("request_target, expected", [
+    ("/v1/foo/bar?a=1", "/base/foo/bar?a=1"),
+    ("/v1", "/base"),
+])
+def test_apigw_http_proxy_default_route_leaves_out_the_stage(apigw, request_target, expected):
+    with _http_proxy_api(apigw, "$default", "/base", stage="v1") as (call, received):
+        assert call(request_target)[0] == 200
+        assert [target for target, _headers in received] == [expected]
+
+
+@pytest.mark.parametrize("route_key, uri_path, request_parameters, request_target, expected", [
+    ("GET /over", "/base", {"overwrite:path": "/over/ridden"}, "/over", "/over/ridden"),
+    ("GET /over/{id}", "/base/{id}", {"overwrite:path": "/o/$request.path.id"}, "/over/7", "/o/7"),
+    ("GET /hdr", "/base", {"append:header.x-added": "yes", "overwrite:querystring.q2": "z"}, "/hdr?a=1",
+     "/base?a=1&q2=z"),
+])
+def test_apigw_http_proxy_request_mappings(
+        apigw, route_key, uri_path, request_parameters, request_target, expected):
+    with _http_proxy_api(apigw, route_key, uri_path, request_parameters=request_parameters) as (call, received):
+        assert call(request_target)[0] == 200
+        [(target, headers)] = received
+        assert target == expected
+        assert headers["x-added"] == request_parameters.get("append:header.x-added")
+
+
+@pytest.mark.parametrize("key, value, expected_target, expected_header", [
+    ("overwrite:header.x-m", "$request.header.h1", "/base/ID7?q=QV", "H1V"),
+    ("overwrite:header.x-m", "pre-$request.header.h1", "/base/ID7?q=QV", "pre-H1V"),
+    ("overwrite:header.x-m", "pre-${request.header.h1}", "/base/ID7?q=QV", "pre-H1V"),
+    ("overwrite:header.x-m", "$request.header.h1-post", "/base/ID7?q=QV", None),
+    ("overwrite:header.x-m", "$request.header.h1 $request.header.h2", "/base/ID7?q=QV", "H1V H2V"),
+    ("overwrite:header.x-m", "pre-$request.querystring.q", "/base/ID7?q=QV", "pre-QV"),
+    ("overwrite:header.x-m", "pre-$request.path.id", "/base/ID7?q=QV", "pre-ID7"),
+    ("overwrite:header.x-m", "pre-$context.stage", "/base/ID7?q=QV", "pre-$default"),
+    ("overwrite:querystring.m", "pre-$request.header.h1", "/base/ID7?q=QV&m=pre-H1V", None),
+    ("overwrite:querystring.m", "pre-$context.stage", "/base/ID7?q=QV&m=pre-$default", None),
+    ("overwrite:path", "/o/$request.path.id", "/o/ID7?q=QV", None),
+    ("overwrite:path", "/o/$request.path.id/x", "/c/ID7?q=QV", None),
+    ("overwrite:path", "/o/$request.header.h1", "/o/H1V?q=QV", None),
+    ("overwrite:path", "/o/$request.querystring.q", "/o/QV?q=QV", None),
+])
+def test_apigw_http_proxy_unbraced_mapping_variables(apigw, key, value, expected_target, expected_header):
+    """Captured on AWS (eu-north-1, 2026-12-29): an unbraced variable resolves after literal text and runs to the
+    next whitespace; one that doesn't resolve drops the mapping."""
+    with _http_proxy_api(apigw, "GET /c/{id}", "/base/{id}", request_parameters={key: value}) as (call, received):
+        assert call("/c/ID7?q=QV", h1="H1V", h2="H2V")[0] == 200
+        [(target, headers)] = received
+        assert (target, headers.get("x-m")) == (expected_target, expected_header)
+
+
+def test_apigw_http_proxy_request_headers(apigw):
+    with _http_proxy_api(apigw, "GET /fixed") as (call, received):
+        call("/fixed", Via="1.1 caller")
+        [(_target, headers)] = received
+        assert headers.get_all("Via") == ["HTTP/1.1 AmazonAPIGateway"]
+        assert headers.get_all("Content-Length") == ["0"]
+
+
+@pytest.mark.parametrize("status", [200, 201, 204, 302, 400, 404, 500, 503])
+def test_apigw_http_proxy_returns_backend_status_and_headers(apigw, status):
+    """Every status reaches the caller with the backend's headers and body, and a redirect is not followed."""
+    passed = {
+        "Content-Type": "text/plain", "x-probe": "echo", "location": "/elsewhere", "etag": '"v1"',
+        "cache-control": "no-store", "via": "1.1 probe", "access-control-allow-origin": "https://example.com",
+        "x-amzn-RequestId": "11111111-2222-3333-4444-555555555555", "x-amzn-errortype": "Probe",
+        "x-amz-apigw-id": "mine",
+    }
+    body = b"" if status == 204 else b"hello"
+    with _http_proxy_api(apigw, "GET /fixed", status=status, body=body,
+                         headers=[*passed.items(), ("apigw-requestid", "mine")]) as (call, received):
+        got_status, headers, got_body = call("/fixed")
+    assert (got_status, got_body) == (status, body)
+    assert {name: headers.get_all(name) for name in passed} == {name: [value] for name, value in passed.items()}
+    assert len(headers.get_all("apigw-requestid")) == 1
+    assert headers["apigw-requestid"] != "mine"
+    assert len(received) == 1
+
+
+def test_apigw_http_proxy_returns_every_backend_cookie(apigw):
+    with _http_proxy_api(apigw, "GET /fixed", headers=[("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "b=2")]) as (
+            call, _received):
+        assert call("/fixed")[1].get_all("Set-Cookie") == ["a=1; Path=/", "b=2"]
+
+
+@pytest.mark.parametrize("origin, expected", [
+    ("https://example.com", ["https://example.com"]),
+    ("https://other.com", None),
+])
+def test_apigw_http_proxy_cors_configuration_replaces_the_backend_header(apigw, origin, expected):
+    with _http_proxy_api(apigw, "GET /fixed", headers=[("access-control-allow-origin", "https://example.com")],
+                         CorsConfiguration={"AllowOrigins": ["https://example.com"]}) as (call, _received):
+        assert call("/fixed", Origin=origin)[1].get_all("Access-Control-Allow-Origin") == expected
 
 
 def test_apigw_routekey_in_lambda_event(apigw, lam):
@@ -5315,8 +5485,8 @@ def test_apigwv2_custom_domain_routes_to_http_api(apigw):
         req.add_header("Host", name)
         with urllib.request.urlopen(req, timeout=10) as resp:
             assert resp.status == 200
-        # The mapping key is stripped; the API sees /hello.
-        assert captured["path"].endswith("/hello") and "/v1" not in captured["path"]
+        # The mapping key is stripped, so /v1/hello matched GET /hello; the integration URI has its own path.
+        assert captured["path"] == "/backend"
     finally:
         apigw.delete_domain_name(DomainName=name)
         apigw.delete_api(ApiId=api_id)
