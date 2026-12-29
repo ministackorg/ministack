@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Cognito — client ID metadata documents** — a `client_id` that is the https address of a metadata document, as MCP clients such as Claude send, now signs in through managed login and gets, refreshes and revokes tokens. `CreateCIMDPolicy`, the other six CIMD operations and `AWS::Cognito::CIMDPolicy` name the addresses a pool accepts and the app client they use. The discovery document now lists `none`. Contributed by @toby6578.
 - **Cognito — `USER_AUTH`** — `InitiateAuth` and `AdminInitiateAuth` refused the flow. They now offer `PASSWORD` and `PASSWORD_SRP` in a `SELECT_CHALLENGE` or start the `PREFERRED_CHALLENGE`, with the errors and one-time sessions of AWS (us-east-1, 2026-12-28). `EMAIL_OTP` and `SMS_OTP` are not offered. Contributed by @davidarnarsson.
 
 ### Fixed
