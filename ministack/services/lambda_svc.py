@@ -4057,6 +4057,16 @@ def _kinesis_record_for_match(rec: dict) -> dict:
     return flat
 
 
+def _filter_criteria_error(data: dict):
+    """AWS refuses a filter EventBridge would refuse (eu-north-1 capture)."""
+    from ministack.services import eventbridge as _eb
+
+    for f in (data.get("FilterCriteria") or {}).get("Filters") or []:
+        if isinstance(f, dict) and _eb._event_pattern_error(f.get("Pattern")):
+            return error_response_json("InvalidParameterValueException", "Invalid filter pattern definition.", 400)
+    return None
+
+
 def _apply_filter_criteria(records: list[dict], esm: dict) -> list[dict]:
     """Return the records that match at least one of the ESM's filters, or all
     of them without filters. Lambda filters use the EventBridge pattern syntax
@@ -8120,7 +8130,8 @@ def _sqs_visibility_error(source_arn, func_name, qualifier):
 
 
 def _create_esm(data: dict):
-    err = _validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
+    err = (_validate_esm_batch_size(data) or _validate_scaling_config(data, data.get("EventSourceArn", ""))
+           or _filter_criteria_error(data))
     if err:
         return err
     # As captured on AWS: an SQS mapping over 10 records needs a batching window.
@@ -8261,7 +8272,7 @@ def _update_esm(esm_id: str, data: dict):
             f"Event source mapping not found: {esm_id}",
             404,
         )
-    err = (_validate_scaling_config(data, esm.get("EventSourceArn", ""))
+    err = (_validate_scaling_config(data, esm.get("EventSourceArn", "")) or _filter_criteria_error(data)
            or _sqs_visibility_error(esm.get("EventSourceArn"), esm["FunctionName"], esm.get("Qualifier")))
     if err:
         return err
