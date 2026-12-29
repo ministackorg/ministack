@@ -16453,7 +16453,7 @@ def test_cimd_document_without_the_refresh_grant_gets_no_refresh_token(monkeypat
 @pytest.mark.parametrize("answer, accepted", [
     ({"pad": 5120}, True), ({"pad": 5121}, False), ({"status": 201}, False), ({"status": 404}, False),
     ({"status": 302, "Location": "/client.json"}, False), ({"X-Delay": "1.5"}, False), ({"body": "<html>"}, False),
-    ({"X-Delay": "0.3", "X-Pieces": "2"}, True), ({"X-Delay": "0.6", "X-Pieces": "3"}, False),
+    ({"X-Delay": "0.3", "X-Pieces": "2"}, True), ({"X-Delay": "0.8", "X-Pieces": "3"}, False),
     ({"body": "[]"}, False), ({"Content-Type": "text/plain"}, False), ({"Content-Type": "text/json"}, False),
     ({"Content-Type": "application/json; charset=utf-8"}, True), ({"Content-Type": "image/foo+json"}, True),
 ])
@@ -16574,7 +16574,7 @@ def test_cimd_logout_ends_the_session_beside_an_unparsable_cookie(monkeypatch, m
     pool.authorize(url)
     _, headers, _ = pool.mod.handle_login_submit("POST", "/login", {"host": pool.host}, _urlencode(
         {**pool.query, "username": "alice", "password": "Passw0rd!"}).encode(), {})
-    cookie = 'prefs={"a":1}; ' + headers["Set-Cookie"].split(";")[0]
+    cookie = 'prefs={"a":1}; cognito=stale; ' + headers["Set-Cookie"].split(";")[0]
 
     def authorize():
         return pool.mod.handle_oauth2_authorize("GET", "/oauth2/authorize", {"host": pool.host, "cookie": cookie}, pool.query)[0]

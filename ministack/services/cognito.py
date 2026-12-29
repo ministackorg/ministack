@@ -4291,7 +4291,7 @@ _CIMD_MAX_POLICIES = 10
 _CIMD_CACHE_SECONDS = (86400, 31556952)
 _CIMD_MAX_AGE = 31536000  # The longest Cache-Control max-age AWS follows, shorter than its CacheDuration limit.
 _CIMD_DOCUMENT_BYTES = 5120
-_CIMD_FETCH_SECONDS = 1  # AWS took an answer 0.9 seconds long and refused one of 1.2, late or in pieces.
+_CIMD_FETCH_SECONDS = 1  # AWS took an answer 0.9 seconds late, and refused one 1.5 late or 1.2 long in pieces.
 _CIMD_FETCH_LIMIT = 3  # With the name lookup, connection and headers, which no socket timeout covers as a whole.
 _CIMD_FEATURE = "Client ID Metadata Document"
 _CIMD_PATTERN_RE = re.compile(r"^https://[!$-;=@-\[\]_a-z~]+$")
@@ -9865,10 +9865,10 @@ def _cookie_domain(response, headers):
 
 
 def _session_token(headers):
-    """The value of the request's `cognito` cookie, or "". SimpleCookie would drop it with another site's cookie it
+    """The value of the request's last `cognito` cookie, or "". SimpleCookie would drop it with another site's cookie it
     can't parse, and leave a browser signed in after /logout."""
-    cookie = re.search(r'(?:^|;)\s*cognito="?([^;"]*)', (headers or {}).get("cookie") or "")
-    return cookie.group(1).strip() if cookie else ""
+    cookies = re.findall(r'(?:^|;)\s*cognito="?([^;"]*)', (headers or {}).get("cookie") or "")
+    return cookies[-1].strip() if cookies else ""
 
 
 def _hosted_session_user(headers, pool_id):
