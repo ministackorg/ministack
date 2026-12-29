@@ -4187,7 +4187,7 @@ def _branding_client_pool(data):
 
 
 def _branding_pool(data):
-    """_resolve_pool, with the message the calls naming a branding answer, which has no full stop."""
+    """_resolve_pool, with the message the managed login branding and CIMD policy calls answer, which has no full stop."""
     if not data.get("UserPoolId"):
         return None, _branding_invalid("UserPoolId must not be null")
     pid = data["UserPoolId"]
@@ -4524,8 +4524,8 @@ def _cimd_document_problem(document, address):
 def _fetch_client_metadata(address: str):
     """(document, Cache-Control max-age or None) from a metadata address, or a ValueError or OSError.
 
-    As AWS fetches it: one GET that waits a second, follows no redirect and takes only a 200 of at most 5 KiB
-    with a JSON content type. The caller has already matched the address to a policy.
+    As AWS fetches it: one GET that waits a second for each read, follows no redirect and takes only a 200 of at
+    most 5 KiB with a JSON content type. The caller has already matched the address to a policy.
     """
     from ministack.services.eventbridge import _http_open  # follows no redirect
 

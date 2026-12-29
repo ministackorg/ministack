@@ -2328,7 +2328,7 @@ def _idp_in_process(monkeypatch, auth):
         status, _, body = asyncio.run(mod._dispatch_idp(action, data))
         result = json.loads(body) if body else {}
         if status != 200:
-            return result["__type"].split("#")[-1], result["message"]
+            return result["__type"].split("#")[-1], result.get("message") or result["Message"]
         return result
 
     return mod, call
@@ -16645,6 +16645,17 @@ def test_cimd_user_info_refuses_the_access_token(monkeypatch, metadata_site):
     status, _, body = pool.mod.handle_oauth2_userinfo("GET", "/oauth2/userInfo", {"authorization": f"Bearer {token}"}, b"", {})
     assert (status, json.loads(body)) == (
         401, {"error": "invalid_token", "error_description": "Access token format is not valid"})
+
+
+@pytest.mark.parametrize("value, message", [
+    ("86400", "STRING_VALUE can not be converted to an Integer"),
+    (True, "TRUE_VALUE can not be converted to an Integer"),
+])
+def test_cimd_policy_cache_duration_of_the_wrong_type(monkeypatch, value, message):
+    pool = _CimdPool(monkeypatch)
+    assert pool.call("CreateCIMDPolicy", UserPoolId=pool.id, ClientId=pool.client, PolicyName="p",
+                     URLPatterns=["https://x.example.com/a.json"], CacheDuration=value) == (
+                         "SerializationException", message)
 
 
 def test_cimd_state_survives_a_restart(_enable_persistence, monkeypatch, metadata_site):
