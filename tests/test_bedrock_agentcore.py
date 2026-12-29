@@ -1647,3 +1647,218 @@ def test_cfn_agentcore_runtime_failure_reason_and_timestamps():
             assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z", out[key]), out[key]
     finally:
         _cfn_delete(cfn, stack_name)
+
+
+# ---------------------------------------------------------------------------
+# Code interpreter control plane and AWS::BedrockAgentCore::CodeInterpreterCustom
+# ---------------------------------------------------------------------------
+
+def _agentcore_error(operation, **request):
+    with pytest.raises(ClientError) as exc:
+        operation(**request)
+    response = exc.value.response
+    return response["ResponseMetadata"]["HTTPStatusCode"], response["Error"]["Code"], response["Error"]["Message"]
+
+
+def test_agentcore_code_interpreter_lifecycle():
+    ctl = _client("bedrock-agentcore-control")
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    created = ctl.create_code_interpreter(name=name, networkConfiguration={"networkMode": "SANDBOX"})
+    cid = created["codeInterpreterId"]
+    assert re.fullmatch(rf"{name}-[a-zA-Z0-9]{{10}}", cid)
+    assert created["ResponseMetadata"]["HTTPStatusCode"] == 202
+    arn = f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}"
+    del created["ResponseMetadata"]
+    assert created == {"codeInterpreterArn": arn, "codeInterpreterId": cid,
+                       "createdAt": created["createdAt"], "status": "READY"}
+
+    got = ctl.get_code_interpreter(codeInterpreterId=cid)
+    del got["ResponseMetadata"]
+    assert got == {**created, "lastUpdatedAt": created["createdAt"], "name": name,
+                   "networkConfiguration": {"networkMode": "SANDBOX"}}
+
+    deleted = ctl.delete_code_interpreter(codeInterpreterId=cid)
+    assert deleted["ResponseMetadata"]["HTTPStatusCode"] == 202
+    del deleted["ResponseMetadata"]
+    assert deleted == {"codeInterpreterId": cid, "lastUpdatedAt": deleted["lastUpdatedAt"], "status": "DELETED"}
+    for operation in (ctl.get_code_interpreter, ctl.delete_code_interpreter):
+        assert _agentcore_error(operation, codeInterpreterId=cid) == (
+            404, "ResourceNotFoundException", f"Code interpreter with ID {cid} does not exist")
+
+
+def test_agentcore_code_interpreter_name_and_client_token_conflicts():
+    ctl = _client("bedrock-agentcore-control")
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    request = dict(name=name, networkConfiguration=_NET, clientToken=f"token-{_uuid_mod.uuid4()}")
+    created = ctl.create_code_interpreter(**request)
+    cid = created["codeInterpreterId"]
+    try:
+        again = ctl.create_code_interpreter(**request)
+        assert again["ResponseMetadata"]["HTTPStatusCode"] == 202
+        assert {**again, "ResponseMetadata": None} == {**created, "ResponseMetadata": None}
+        assert _agentcore_error(ctl.create_code_interpreter, **request, description="x") == (
+            409, "ConflictException",
+            f"Same client token used with different request parameters for resource id: {cid}")
+        assert _agentcore_error(ctl.create_code_interpreter, name=name, networkConfiguration=_NET) == (
+            409, "ConflictException", f"CodeInterpreter with name '{name}' already exists in this account")
+    finally:
+        ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+@pytest.mark.parametrize("request_body,message", [
+    ({"name": "ci_bad"},
+     "1 validation error detected: Value null at 'networkConfiguration' failed to satisfy constraint: "
+     "Member must not be null"),
+    ({"name": "ci_bad", "networkConfiguration": {"networkMode": "NOPE"}},
+     "1 validation error detected: Value 'NOPE' at 'networkConfiguration.networkMode' failed to satisfy "
+     "constraint: Member must satisfy enum value set: [SANDBOX, VPC, PUBLIC, ISOLATED]"),
+    ({"name": "ci-bad", "networkConfiguration": {"networkMode": "SANDBOX"}},
+     "1 validation error detected: Value 'ci-bad' at 'name' failed to satisfy constraint: "
+     "Member must satisfy regular expression pattern: [a-zA-Z][a-zA-Z0-9_]{0,47}"),
+    ({"name": "ci_bad", "networkConfiguration": {"networkMode": "VPC"}},
+     "VpcConfig is required for VPC mode"),
+], ids=["no-network", "bad-mode", "bad-name", "vpc-without-config"])
+def test_agentcore_code_interpreter_validation(request_body, message):
+    ctl = boto3.client(
+        "bedrock-agentcore-control", endpoint_url=ENDPOINT, region_name="us-east-1",
+        aws_access_key_id="test", aws_secret_access_key="test", config=Config(parameter_validation=False))
+    assert _agentcore_error(ctl.create_code_interpreter, **request_body) == (400, "ValidationException", message)
+
+
+def test_agentcore_code_interpreter_list_and_built_in():
+    # An account of its own, so no other test's interpreters are listed.
+    ctl = _client("bedrock-agentcore-control", access_key="333333333333")
+    prefix = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    plain = ctl.create_code_interpreter(name=prefix, networkConfiguration=_NET)
+    described = ctl.create_code_interpreter(name=f"{prefix}_d", description="d", networkConfiguration=_NET)
+    ids = [plain["codeInterpreterId"], described["codeInterpreterId"]]
+    try:
+        summaries = ctl.list_code_interpreters()["codeInterpreterSummaries"]
+        assert summaries == ctl.list_code_interpreters(type="CUSTOM")["codeInterpreterSummaries"]
+        by_id = {summary["codeInterpreterId"]: summary for summary in summaries}
+        assert sorted(by_id) == sorted(ids)
+        common = {"codeInterpreterArn", "codeInterpreterId", "createdAt", "lastUpdatedAt", "name", "status"}
+        assert by_id[ids[0]].keys() == common
+        assert by_id[ids[1]].keys() == common | {"description"}
+        assert _collect_pages(ctl.list_code_interpreters, "codeInterpreterSummaries", maxResults=1) == summaries
+
+        built_in = {
+            "codeInterpreterArn": "arn:aws:bedrock-agentcore:us-east-1:aws:code-interpreter/aws.codeinterpreter.v1",
+            "codeInterpreterId": "aws.codeinterpreter.v1",
+            "description": "AWS built-in code interpreter sandbox for secure code execution",
+            "name": "AgentCore Code Interpreter",
+            "status": "READY",
+        }
+        assert ctl.list_code_interpreters(type="SYSTEM")["codeInterpreterSummaries"] == [built_in]
+        got = ctl.get_code_interpreter(codeInterpreterId="aws.codeinterpreter.v1")
+        del got["ResponseMetadata"]
+        assert got == built_in
+    finally:
+        for cid in ids:
+            ctl.delete_code_interpreter(codeInterpreterId=cid)
+
+
+def test_agentcore_code_interpreter_state_is_scoped_and_persisted():
+    from ministack.core.responses import request_scope
+
+    def get(account_id, region, cid):
+        with request_scope(account_id, region):
+            status, _headers, body = agentcore._get_code_interpreter(cid)
+        return status, json.loads(body)
+
+    saved = agentcore.get_state()
+    try:
+        ids = {}
+        for scope in (("111111111111", "us-east-1"), ("222222222222", "eu-west-1")):
+            with request_scope(*scope):
+                _status, _headers, body = agentcore._create_code_interpreter(
+                    json.dumps({"name": "ci", "description": "kept", "networkConfiguration": _NET}))
+            ids[scope] = json.loads(body)["codeInterpreterId"]
+        state = agentcore.get_state()
+        agentcore.reset()
+        for scope, cid in ids.items():
+            assert get(*scope, cid)[0] == 404
+        agentcore.load_persisted_state(state)
+        for scope, cid in ids.items():
+            status, record = get(*scope, cid)
+            assert status == 200
+            assert record["description"] == "kept"
+            assert record["codeInterpreterArn"] == (
+                f"arn:aws:bedrock-agentcore:{scope[1]}:{scope[0]}:code-interpreter-custom/{cid}")
+            for key in ("createdAt", "lastUpdatedAt"):
+                assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{9}Z", record[key]), record[key]
+        assert get("222222222222", "eu-west-1", ids[("111111111111", "us-east-1")])[0] == 404
+    finally:
+        agentcore.reset()
+        agentcore.load_persisted_state(saved)
+
+
+_CODE_INTERPRETER_OUTPUTS = {
+    "Ref": {"Ref": "Ci"},
+    "Arn": {"Fn::GetAtt": ["Ci", "CodeInterpreterArn"]},
+    "Id": {"Fn::GetAtt": ["Ci", "CodeInterpreterId"]},
+    "Status": {"Fn::GetAtt": ["Ci", "Status"]},
+    "CreatedAt": {"Fn::GetAtt": ["Ci", "CreatedAt"]},
+    "LastUpdatedAt": {"Fn::GetAtt": ["Ci", "LastUpdatedAt"]},
+}
+
+
+def _code_interpreter_resource(name, **props):
+    return {"Type": "AWS::BedrockAgentCore::CodeInterpreterCustom", "Properties": {
+        "Name": name, "NetworkConfiguration": {"NetworkMode": "PUBLIC"}, **props}}
+
+
+def test_cfn_agentcore_code_interpreter_create_delete():
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-ci-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+    stack, out = _cfn_stack(cfn, stack_name, {"Ci": _code_interpreter_resource(name)}, _CODE_INTERPRETER_OUTPUTS)
+    try:
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        cid = out["Ref"]
+        assert re.fullmatch(rf"{name}-[a-zA-Z0-9]{{10}}", cid)
+        assert out["Arn"] == f"arn:aws:bedrock-agentcore:us-east-1:000000000000:code-interpreter-custom/{cid}"
+        got = ctl.get_code_interpreter(codeInterpreterId=cid)
+        assert got["name"] == name
+        assert got["networkConfiguration"] == {"networkMode": "PUBLIC"}
+        assert "executionRoleArn" not in got
+        assert (out["Id"], out["Status"]) == (cid, "READY")
+        assert parse_timestamp(out["CreatedAt"]) == got["createdAt"]
+        assert parse_timestamp(out["LastUpdatedAt"]) == got["lastUpdatedAt"]
+    finally:
+        _cfn_delete(cfn, stack_name)
+    assert _agentcore_error(ctl.get_code_interpreter, codeInterpreterId=cid)[1] == "ResourceNotFoundException"
+
+
+def test_cfn_agentcore_code_interpreter_update():
+    """The API has no update operation: a changed property replaces the interpreter, changed Tags keep it."""
+    cfn = _client("cloudformation")
+    ctl = _client("bedrock-agentcore-control")
+    stack_name = f"cfn-ci-{_uuid_mod.uuid4().hex[:8]}"
+    name = f"ci_{_uuid_mod.uuid4().hex[:8]}"
+
+    def deploy(action, status, **props):
+        stack, out = _cfn_stack(cfn, stack_name, {"Ci": _code_interpreter_resource(**props)},
+                                _CODE_INTERPRETER_OUTPUTS, action=action)
+        assert stack["StackStatus"] == status, stack.get("StackStatusReason")
+        return out
+
+    try:
+        first = deploy("create", "CREATE_COMPLETE", name=name, Description="one", Tags={"env": "a"})
+        assert deploy("update", "UPDATE_COMPLETE", name=name, Description="one", Tags={"env": "b"}) == first
+
+        # The replacement is created first, so under a kept name it meets the old interpreter's name.
+        assert deploy("update", "UPDATE_ROLLBACK_COMPLETE", name=name, Description="two") == first
+        assert "already exists in this account" in _failed_stack_reason(cfn, stack_name)
+        assert ctl.get_code_interpreter(codeInterpreterId=first["Ref"])["description"] == "one"
+
+        renamed = deploy("update", "UPDATE_COMPLETE", name=f"{name}x", Description="two")
+        assert renamed["Ref"].startswith(f"{name}x-")
+        assert ctl.get_code_interpreter(codeInterpreterId=renamed["Ref"])["description"] == "two"
+        assert _agentcore_error(ctl.get_code_interpreter, codeInterpreterId=first["Ref"])[1] == (
+            "ResourceNotFoundException")
+    finally:
+        _cfn_delete(cfn, stack_name)
+    names = [s["name"] for s in ctl.list_code_interpreters(maxResults=100)["codeInterpreterSummaries"]]
+    assert not [n for n in names if n.startswith(name)]

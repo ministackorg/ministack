@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **CloudFormation — `AWS::BedrockAgentCore::CodeInterpreterCustom`** — stacks can now create, update and delete AgentCore code interpreters, through the new `CreateCodeInterpreter`, `GetCodeInterpreter`, `ListCodeInterpreters` and `DeleteCodeInterpreter`. `Ref` returns the code interpreter ID, and sessions are not emulated. Contributed by @hiddengearz.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
