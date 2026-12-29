@@ -10,7 +10,8 @@ Covers the two AgentCore services, which both sign as ``bedrock-agentcore``:
     CreateAgentRuntimeEndpoint, GetAgentRuntimeEndpoint,
     ListAgentRuntimeEndpoints, UpdateAgentRuntimeEndpoint,
     DeleteAgentRuntimeEndpoint, PutResourcePolicy, GetResourcePolicy,
-    DeleteResourcePolicy.
+    DeleteResourcePolicy, CreateCodeInterpreter, GetCodeInterpreter,
+    ListCodeInterpreters, DeleteCodeInterpreter.
   * ``bedrock-agentcore`` (rest-json) — data plane: InvokeAgentRuntime and
     the short-term/long-term Memory data plane: CreateEvent, GetEvent,
     ListEvents, DeleteEvent, ListActors, ListSessions,
@@ -74,6 +75,7 @@ logger = logging.getLogger("bedrock_agentcore")
 _runtimes = AccountRegionScopedDict()    # agentRuntimeId -> runtime record
 _endpoints = AccountRegionScopedDict()   # agentRuntimeId -> {endpointName -> endpoint record}
 _resource_policies = AccountRegionScopedDict()  # resource ARN -> policy string
+_code_interpreters = AccountRegionScopedDict()  # codeInterpreterId -> code interpreter record
 _memories = AccountRegionScopedDict()    # memoryId -> memory record
 _memory_events = AccountRegionScopedDict()   # memoryId -> {actorId -> {sessionId -> session}}
 _memory_records = AccountRegionScopedDict()  # memoryId -> {memoryRecordId -> record}
@@ -98,6 +100,7 @@ def get_state():
         "runtimes": _runtimes,
         "endpoints": _endpoints,
         "resourcePolicies": _resource_policies,
+        "codeInterpreters": _code_interpreters,
         "memories": _memories,
         "memoryEvents": _memory_events,
         "memoryRecords": _memory_records,
@@ -114,12 +117,14 @@ def _restore_state(data):
     _runtimes.clear()
     _endpoints.clear()
     _resource_policies.clear()
+    _code_interpreters.clear()
     _memories.clear()
     _memory_events.clear()
     _memory_records.clear()
     _runtimes.update(data.get("runtimes", {}))
     _endpoints.update(data.get("endpoints", {}))
     _resource_policies.update(data.get("resourcePolicies", {}))
+    _code_interpreters.update(data.get("codeInterpreters", {}))
     _memories.update(data.get("memories", {}))
     _memory_events.update(data.get("memoryEvents", {}))
     _memory_records.update(data.get("memoryRecords", {}))
@@ -162,6 +167,7 @@ def reset():
     _runtimes.clear()
     _endpoints.clear()
     _resource_policies.clear()
+    _code_interpreters.clear()
     _memories.clear()
     _memory_events.clear()
     _memory_records.clear()
@@ -1496,6 +1502,135 @@ def _delete_agent_runtime(runtime_id):
 
 
 # ---------------------------------------------------------------------------
+# Control plane — CodeInterpreter
+# ---------------------------------------------------------------------------
+
+_CODE_INTERPRETER_NAME = "[a-zA-Z][a-zA-Z0-9_]{0,47}"
+_CODE_INTERPRETER_NETWORK_MODES = ("SANDBOX", "VPC", "PUBLIC", "ISOLATED")
+
+
+def _system_code_interpreter():
+    """AWS's built-in interpreter, which has no timestamps or network configuration (AWS capture)."""
+    return {
+        "codeInterpreterArn": f"arn:aws:bedrock-agentcore:{get_region()}:aws:code-interpreter/aws.codeinterpreter.v1",
+        "codeInterpreterId": "aws.codeinterpreter.v1",
+        "description": "AWS built-in code interpreter sandbox for secure code execution",
+        "name": "AgentCore Code Interpreter",
+        "status": "READY",
+    }
+
+
+def _code_interpreter_now():
+    """Timestamps with nanoseconds (AWS capture)."""
+    seconds, nanos = divmod(time.time_ns(), 1_000_000_000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{nanos:09d}Z"
+
+
+def _code_interpreter_not_found(code_interpreter_id):
+    return _not_found(f"Code interpreter with ID {code_interpreter_id} does not exist")
+
+
+def _code_interpreter_constraint(field, value, constraint):
+    shown = f"'{value}'"
+    if value is None:
+        shown, constraint = "null", "not be null"
+    return _validation(f"1 validation error detected: Value {shown} at '{field}' failed to satisfy constraint: "
+                       f"Member must {constraint}")
+
+
+def _code_interpreter_invalid(data):
+    """The ValidationException for a CreateCodeInterpreter request, or None."""
+    name, network = data.get("name"), data.get("networkConfiguration")
+    if not isinstance(name, str) or not re.fullmatch(_CODE_INTERPRETER_NAME, name):
+        return _code_interpreter_constraint(
+            "name", name, f"satisfy regular expression pattern: {_CODE_INTERPRETER_NAME}")
+    if not isinstance(network, dict):
+        return _code_interpreter_constraint("networkConfiguration", None, "")
+    mode = network.get("networkMode")
+    if mode not in _CODE_INTERPRETER_NETWORK_MODES:
+        return _code_interpreter_constraint(
+            "networkConfiguration.networkMode", mode,
+            f"satisfy enum value set: [{', '.join(_CODE_INTERPRETER_NETWORK_MODES)}]")
+    if mode == "VPC" and not network.get("vpcConfig"):
+        return _validation("VpcConfig is required for VPC mode")
+    return None
+
+
+def _create_code_interpreter(body):
+    data = _parse_body(body)
+    error = _code_interpreter_invalid(data)
+    if error:
+        return error
+    name = data["name"]
+    token = data.get("clientToken")
+    record = next((r for r in _code_interpreters.values()
+                   if token and r["_request"].get("clientToken") == token), None)
+    if record and record["_request"] != data:
+        return _conflict("Same client token used with different request parameters for resource id: "
+                         f"{record['codeInterpreterId']}")
+    if record is None:
+        if any(r["name"] == name for r in _code_interpreters.values()):
+            return _conflict(f"CodeInterpreter with name '{name}' already exists in this account")
+        code_interpreter_id = _resource_id(name)
+        now = _code_interpreter_now()
+        record = {
+            "codeInterpreterArn": (f"arn:aws:bedrock-agentcore:{get_region()}:{get_account_id()}:"
+                                   f"code-interpreter-custom/{code_interpreter_id}"),
+            "codeInterpreterId": code_interpreter_id,
+            "createdAt": now,
+            "lastUpdatedAt": now,
+            "name": name,
+            "networkConfiguration": data["networkConfiguration"],
+            "status": "READY",
+            "_request": data,
+        }
+        for opt in ("description", "executionRoleArn"):
+            if opt in data:
+                record[opt] = data[opt]
+        _code_interpreters[code_interpreter_id] = record
+    return json_response({key: record[key] for key in (
+        "codeInterpreterArn", "codeInterpreterId", "createdAt", "status")}, 202)
+
+
+def _get_code_interpreter(code_interpreter_id):
+    if code_interpreter_id == "aws.codeinterpreter.v1":
+        return json_response(_system_code_interpreter())
+    record = _code_interpreters.get(code_interpreter_id)
+    if record is None:
+        return _code_interpreter_not_found(code_interpreter_id)
+    return json_response({key: value for key, value in record.items() if not key.startswith("_")})
+
+
+def _list_code_interpreters(query_params):
+    if _agentcore_query_value(query_params, "type") == "SYSTEM":
+        summaries = [_system_code_interpreter()]
+    else:
+        # The built-in interpreter is listed only when asked for (AWS capture).
+        summaries = [
+            {key: record[key] for key in ("codeInterpreterArn", "codeInterpreterId", "createdAt", "description",
+                                          "lastUpdatedAt", "name", "status") if key in record}
+            for record in _code_interpreters.values()
+        ]
+    page, error = _paginate_agentcore_results(summaries, query_params)
+    if error:
+        return error
+    return json_response({
+        "codeInterpreterSummaries": page["items"],
+        **({"nextToken": page["nextToken"]} if "nextToken" in page else {}),
+    })
+
+
+def _delete_code_interpreter(code_interpreter_id):
+    if _code_interpreters.pop(code_interpreter_id, None) is None:
+        return _code_interpreter_not_found(code_interpreter_id)
+    return json_response({
+        "codeInterpreterId": code_interpreter_id,
+        "lastUpdatedAt": _code_interpreter_now(),
+        "status": "DELETED",
+    }, 202)
+
+
+# ---------------------------------------------------------------------------
 # Control plane — AgentRuntimeEndpoint
 # ---------------------------------------------------------------------------
 
@@ -2074,6 +2209,16 @@ async def handle_request(method, path, headers, body, query_params):
         )
 
     parts = [p for p in inner.split("/") if p]
+    if parts == ["code-interpreters"]:
+        if method == "PUT":
+            return _create_code_interpreter(body)
+        if method == "POST":
+            return _list_code_interpreters(query_params)
+    if len(parts) == 2 and parts[0] == "code-interpreters":
+        if method == "GET":
+            return _get_code_interpreter(unquote(parts[1]))
+        if method == "DELETE":
+            return _delete_code_interpreter(unquote(parts[1]))
     # All remaining AgentCore paths are rooted at /runtimes.
     if not parts or parts[0] != "runtimes":
         return error_response_json("InvalidAction",

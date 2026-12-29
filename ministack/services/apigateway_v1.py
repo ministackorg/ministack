@@ -126,6 +126,7 @@ from ministack.services.apigateway import (
     _urlopen_async,
     _verify_rs256_signature,
 )
+from ministack.services.apigateway import _http_backend as _open_http_proxy
 
 
 def _now_unix():
@@ -2766,7 +2767,8 @@ async def _execute_in_scope(
         )
     elif int_type in ("HTTP_PROXY", "HTTP"):
         return await _invoke_http_proxy_v1(
-            integration, path, method, headers, body, query_params, path_params
+            integration, path, method, headers, body, query_params, path_params,
+            api_id=api_id, request_id=request["request_id"],
         )
     elif int_type == "MOCK":
         return _invoke_mock_v1(integration)
@@ -3664,8 +3666,39 @@ async def _invoke_sns_v1(
         integration, backend_status, backend_text, accept, params_map, vtl_context)
 
 
-async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
+# Backend response headers the gateway renames to x-amzn-Remapped-*.
+_REMAPPED_PROXY_HEADERS = {"authorization", "connection", "content-length", "content-md5", "date", "max-forwards",
+                           "server", "user-agent", "www-authenticate", "x-amzn-requestid"}
+# Client request headers the gateway does not send to an HTTP backend.
+_DROPPED_REQUEST_HEADERS = {"content-length", "content-md5", "expect", "host", "max-forwards", "proxy-authenticate",
+                            "server", "te", "trailer", "transfer-encoding", "upgrade", "via", "www-authenticate"}
+# Backend response headers the gateway drops, or answers with its own.
+_DROPPED_PROXY_HEADERS = {"expect", "host", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding",
+                          "upgrade", "x-amz-apigw-id"}
+
+
+def _http_proxy_response_headers(backend_headers, request_id):
+    """The client's response headers for an HTTP_PROXY integration's backend response."""
+    out = {
+        "Content-Type": "application/json",
+        "x-amzn-requestid": request_id,
+        "x-amz-apigw-id": base64.b64encode(secrets.token_bytes(11)).decode(),
+    }
+    for name, value in backend_headers.items():
+        lower_name = name.lower()
+        if lower_name in _REMAPPED_PROXY_HEADERS or lower_name.startswith("x-amzn-remapped-"):
+            out[f"x-amzn-Remapped-{name}"] = value
+        elif lower_name == "content-type":
+            out["Content-Type"] = value
+        elif lower_name not in _DROPPED_PROXY_HEADERS:
+            out[name] = value
+    return out
+
+
+async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None,
+                                *, api_id=None, request_id=None):
     """Forward a request to an HTTP backend."""
+    is_proxy = integration.get("type") == "HTTP_PROXY"
     uri = integration.get("uri", "")
     req_params = integration.get("requestParameters", {})
     path_params = path_params or {}
@@ -3700,11 +3733,28 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
 
     req = urllib.request.Request(uri, data=body or None, method=method)
     for k, v in headers.items():
-        if k.lower() not in ("host", "content-length"):
+        lower = k.lower()
+        # A SigV4 Authorization is the gateway's own and stays with it.
+        if lower not in _DROPPED_REQUEST_HEADERS and not (
+                lower == "authorization" and str(v).startswith("AWS4-HMAC-SHA256")):
             req.add_header(k, v)
+    if is_proxy:
+        for dest, src in req_params.items():
+            if dest.startswith("integration.request.header.") and re.fullmatch(r"'.*'", str(src)):
+                req.add_header(dest[len("integration.request.header."):], src[1:-1])
+        req.add_header("x-amzn-apigateway-api-id", api_id)
+        # Request stores its header names capitalized.
+        if not req.has_header("User-agent"):
+            req.add_header("User-Agent", f"AmazonAPIGateway_{api_id}")
+        if not req.has_header("X-amzn-trace-id"):
+            req.add_header("X-Amzn-Trace-Id", f"Root=1-{int(time.time()):08x}-{secrets.token_hex(12)}")
     # timeoutInMillis bounds the whole call, not each read.
     timeout_seconds = _integration_timeout_seconds(integration)
     try:
+        if is_proxy:
+            status, resp_headers_raw, resp_body = await asyncio.wait_for(
+                asyncio.to_thread(_open_http_proxy, req, timeout_seconds), timeout_seconds)
+            return status, _http_proxy_response_headers(resp_headers_raw, request_id), resp_body
         status, resp_headers_raw, resp_body = await asyncio.wait_for(
             _urlopen_async(req, timeout_seconds), timeout_seconds)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}

@@ -2715,7 +2715,7 @@ def _with_data_plane_headers(response, request_id: str, include_s3_id: bool = Fa
     status, headers, body = response
     if wildcard_cors and "Access-Control-Allow-Origin" not in headers:
         headers["Access-Control-Allow-Origin"] = "*"
-    if "apigw-requestid" in headers:
+    if "apigw-requestid" in headers or "x-amz-apigw-id" in headers:
         return status, headers, body
     # An API Gateway gateway response already carries the id it rendered.
     request_id = headers.setdefault("x-amzn-requestid", request_id)
@@ -3708,6 +3708,15 @@ def _with_date_header(send):
     return send_with_date
 
 
+def _scope_headers(scope) -> dict:
+    """Request headers by lowercase name; a repeated field joins into one value (RFC 9110 5.2), Cookie with "; "."""
+    headers = {}
+    for name, value in scope.get("headers", []):
+        key, decoded = name.decode("latin-1").lower(), decode_header_value(value)
+        headers[key] = f"{headers[key]}{'; ' if key == 'cookie' else ', '}{decoded}" if key in headers else decoded
+    return headers
+
+
 async def app(scope, receive, send):
     """ASGI application entry point."""
     if scope["type"] in ("http", "websocket"):
@@ -3720,10 +3729,7 @@ async def app(scope, receive, send):
         # WebSocket APIs are reachable two ways:
         #   ws://{apiId}.execute-api.{host}[:port]/{stage}[/...]           (Host-based)
         #   ws://<host>[:port]/_aws/execute-api/{apiId}/{stage}[/...]      (LocalStack-compat path)
-        ws_headers = {}
-        for name, value in scope.get("headers", []):
-            key, text = name.decode("latin-1").lower(), decode_header_value(value)
-            ws_headers[key] = f"{ws_headers[key]}{'; ' if key == 'cookie' else ', '}{text}" if key in ws_headers else text
+        ws_headers = _scope_headers(scope)
         # WebSocket connect URLs are SigV4-presigned (credentials in query
         # params, not the header). Set the request's tenant scope so
         # account/region-scoped lookups resolve under the caller rather than the
@@ -3813,20 +3819,7 @@ async def app(scope, receive, send):
     query_string = scope.get("query_string", b"").decode("utf-8")
     query_params = parse_qs(query_string, keep_blank_values=True)
 
-    headers = {}
-    for name, value in scope.get("headers", []):
-        key = name.decode("latin-1").lower()
-        decoded = decode_header_value(value)
-        if key in headers:
-            # A field repeated across lines carries the same meaning as one
-            # comma-joined value (RFC 9110 5.2), and dropping either line
-            # loses data: the AWS SDK for Java v2 sends the caller's
-            # Content-Encoding and aws-chunked on separate lines, so keeping
-            # only the last one strips the caller's encoding along with the
-            # chunking marker. Cookie rejoins with "; " (RFC 9113 8.2.3).
-            headers[key] += ("; " if key == "cookie" else ", ") + decoded
-        else:
-            headers[key] = decoded
+    headers = _scope_headers(scope)
 
     # USE_SSL terminates TLS here, so no proxy sets the header; fill it in.
     if scope.get("scheme") == "https":
@@ -4199,7 +4192,7 @@ def _stop_docker_containers(include_unlabelled: bool = False):
         return
     container_reaper.reap_all(client, include_unlabelled=include_unlabelled)
     # *_PERSIST=0 keeps no data across a restart, so that service's named volumes go too.
-    for service, flag in (("rds", "RDS_PERSIST"), ("mwaa", "MWAA_PERSIST"), ("dsql", "DSQL_PERSIST")):
+    for service, flag in (("rds", "RDS_PERSIST"), ("mwaa", "MWAA_PERSIST"), ("dsql", "DSQL_PERSIST"), ("opensearch", "PERSIST_STATE")):
         if os.environ.get(flag, "0").lower() not in ("1", "true", "yes"):
             container_reaper.reap_volumes(client, service)
 
