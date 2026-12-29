@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — HTTP API proxy requests and responses** — an `HTTP_PROXY` integration appended the request path to every `IntegrationUri` and returned only the backend's `Content-Type`. The URI is now called as it is, with its `{proxy}` and other path variables filled in, and only `$default` appends the path. The backend's status, headers, cookies and redirects reach the caller. Contributed by @hiddengearz.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
