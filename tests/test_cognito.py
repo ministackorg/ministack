@@ -15904,22 +15904,14 @@ def metadata_site(monkeypatch, tmp_path):
     import ssl
     import threading
 
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
+    from ministack.core.x509_utils import generate_ca, sign_leaf_certificate
 
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "docs.example.com")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-            .serial_number(1).not_valid_before(now - datetime.timedelta(days=1))
-            .not_valid_after(now + datetime.timedelta(days=1))
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName("docs.example.com")]), critical=False)
-            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-            .sign(key, hashes.SHA256()))
-    pem = tmp_path / "site.pem"
-    pem.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    ca_pem, ca_key_pem = generate_ca()
+    cert_pem, key_pem = sign_leaf_certificate(ca_pem, ca_key_pem, common_name="docs.example.com",
+                                              san_dns=["docs.example.com"])[:2]
+    ca, pem = tmp_path / "ca.pem", tmp_path / "site.pem"
+    ca.write_text(ca_pem)
+    pem.write_text(cert_pem + key_pem)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
@@ -15957,7 +15949,7 @@ def metadata_site(monkeypatch, tmp_path):
         return real_getaddrinfo(host, port, *args, **kwargs)
 
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setenv("SSL_CERT_FILE", str(pem))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
     monkeypatch.setenv("NO_PROXY", "*")
     # The opener reads the certificates to trust when it is built.
     from ministack.services import eventbridge
@@ -16003,8 +15995,7 @@ class _CimdPool:
         """(outcome, code verifier): "sign-in", "error: <the error page's text>", or the redirect's address."""
         verifier = secrets.token_urlsafe(48)
         query = {"response_type": "code", "client_id": client_id, "redirect_uri": _CIMD_CALLBACK, "scope": "openid",
-                 "state": "st", "code_challenge": base64.urlsafe_b64encode(
-                     hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode(),
+                 "state": "st", "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
                  "code_challenge_method": "S256", **extra}
         self.query = {k: v for k, v in query.items() if v is not None}
         status, headers, body = self.mod.handle_oauth2_authorize(
@@ -16656,14 +16647,11 @@ def test_cimd_user_info_refuses_the_access_token(monkeypatch, metadata_site):
         401, {"error": "invalid_token", "error_description": "Access token format is not valid"})
 
 
-def test_cimd_state_survives_a_restart(monkeypatch, metadata_site):
+def test_cimd_state_survives_a_restart(_enable_persistence, monkeypatch, metadata_site):
     pool = _CimdPool(monkeypatch)
     pool.policy(f"{metadata_site.base}/*")
     url = metadata_site.url("/client.json")
     token = pool.sign_in(url)["refresh_token"]
-    saved = pool.mod.get_state()
-    pool.mod._user_pools.clear()
-    pool.mod._refresh_tokens.clear()
-    pool.mod.load_persisted_state(saved)
+    _cognito_round_trip(pool.mod)
     metadata_site.answers.clear()
     assert pool.refresh(url, token)[0] == 200

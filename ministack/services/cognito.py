@@ -2958,7 +2958,7 @@ def _auth_flow_error(action: str, data: dict):
 
 def _run_idp_handler(handler, action: str, data: dict):
     if action in ("InitiateAuth", "GetTokensFromRefreshToken", "RevokeToken") and _is_metadata_url(data.get("ClientId")):
-        return _cimd_invalid(
+        return _branding_invalid(
             f"1 validation error detected: Value '{data['ClientId']}' at 'clientId' failed to satisfy constraint: "
             f"Member must satisfy regular expression pattern: {_CIMD_CLIENT_ID_RE.pattern}")
     if action in _UNSIGNED_IDP_ACTIONS:
@@ -3510,8 +3510,7 @@ def _refresh_token_rotation(rotation, explicit_auth_flows):
         errors.append(f"Value '{grace}' at 'refreshTokenRotation.retryGracePeriodSeconds' "
                       "failed to satisfy constraint: Member must have value greater than or equal to 0")
     if errors:
-        count = f"{len(errors)} validation error{'s' if len(errors) > 1 else ''} detected: "
-        return None, error_response_json("InvalidParameterException", count + "; ".join(errors), 400)
+        return None, _validation_errors(errors)
     if feature == "ENABLED" and "ALLOW_REFRESH_TOKEN_AUTH" in (explicit_auth_flows or []):
         return None, error_response_json("InvalidParameterException", (
             "ALLOW_REFRESH_TOKEN_AUTH is not a permitted ExplicitAuthFlow when refresh token rotation is enabled."), 400)
@@ -3975,6 +3974,11 @@ def _branding_invalid(message):
     return error_response_json("InvalidParameterException", message, 400)
 
 
+def _validation_errors(problems):
+    count = f"{len(problems)} validation error{'s' if len(problems) > 1 else ''} detected"
+    return _branding_invalid(f"{count}: {'; '.join(problems)}")
+
+
 def _branding_serialization_error(value, structure=False):
     """The deserialization error AWS's JSON protocol answers for a member of the wrong JSON type."""
     if isinstance(value, list):
@@ -4045,10 +4049,7 @@ def _branding_request_error(data, requires_id=False):
             if asset.get(key) not in allowed:
                 problems.append(f"Value '{asset.get(key)}' at 'assets.{i}.member.{member}' failed to satisfy "
                                 f"constraint: Member must satisfy enum value set: [{', '.join(allowed)}]")
-    if problems:
-        count = f"{len(problems)} validation error{'s' if len(problems) > 1 else ''} detected"
-        return _branding_invalid(f"{count}: {'; '.join(problems)}")
-    return None
+    return _validation_errors(problems) if problems else None
 
 
 def _branding_values_error(data):
@@ -4325,10 +4326,6 @@ def _is_metadata_url(client_id) -> bool:
     return isinstance(client_id, str) and "://" in client_id
 
 
-def _cimd_invalid(message):
-    return error_response_json("InvalidParameterException", message, 400)
-
-
 def _cimd_tier_error(pool):
     if _user_pool_tier(pool) != "LITE":
         return None
@@ -4347,13 +4344,7 @@ def _cimd_type_error(data):
     for value in patterns or []:
         if value is not None and not isinstance(value, str):
             return _branding_serialization_error(value)
-    for value in (data.get("CacheDuration"), data.get("MaxResults")):
-        if value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)):
-            continue
-        kind = f"{'TRUE' if value else 'FALSE'}_VALUE" if isinstance(value, bool) else "STRING_VALUE"
-        return error_response_json("SerializationException", f"{kind} can not be converted to an Integer", 400,
-                                   message_key="Message")
-    return None
+    return _integer_type_error(data.get("CacheDuration")) or _integer_type_error(data.get("MaxResults"))
 
 
 def _cimd_request_error(data, *required):
@@ -4362,7 +4353,7 @@ def _cimd_request_error(data, *required):
     if err:
         return err
     if not data.get("UserPoolId"):
-        return _cimd_invalid("UserPoolId must not be null")
+        return _branding_invalid("UserPoolId must not be null")
     problems = []
 
     def fail(member, value, rule):
@@ -4413,10 +4404,7 @@ def _cimd_request_error(data, *required):
         fail("action", "null", "not be null")
     elif data.get("Action") not in (None, "INVALIDATE", "REFRESH"):
         fail("action", data["Action"], "satisfy enum value set: [INVALIDATE, REFRESH]")
-    if problems:
-        count = f"{len(problems)} validation error{'s' if len(problems) > 1 else ''} detected"
-        return _cimd_invalid(f"{count}: {'; '.join(problems)}")
-    return None
+    return _validation_errors(problems) if problems else None
 
 
 def _cimd_split(address: str, wildcard: bool = False):
@@ -4511,10 +4499,7 @@ def _cimd_redirect_uri_valid(uri) -> bool:
         host = parsed.hostname
     except ValueError:
         return False
-    return bool(host) and "@" not in parsed.netloc and (parsed.scheme == "https" or host in _LOOPBACK_HOSTS)
-
-
-_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+    return bool(host) and "@" not in parsed.netloc and (parsed.scheme == "https" or host in ("localhost", "127.0.0.1", "::1"))
 
 
 def _cimd_document_problem(document, address):
@@ -4679,20 +4664,12 @@ def _cimd_policy_out(policy, pool, patterns=None):
     return out
 
 
-def _cimd_pool(data):
-    pid = data["UserPoolId"]
-    pool = _user_pools.get(pid)
-    if not pool:
-        return None, error_response_json("ResourceNotFoundException", f"User pool {pid} does not exist", 400)
-    return pool, None
-
-
-def _find_cimd_policy(data, *required):
+def _find_cimd_policy(data):
     """The pool and policy a call names."""
-    err = _cimd_request_error(data, "CIMDPolicyId", *required)
+    err = _cimd_request_error(data, "CIMDPolicyId")
     if err:
         return None, None, err
-    pool, err = _cimd_pool(data)
+    pool, err = _branding_pool(data)
     if err:
         return None, None, err
     policy = pool.get("_cimd_policies", {}).get(data["CIMDPolicyId"])
@@ -4719,7 +4696,7 @@ def _cimd_client_error(data):
         return None, error_response_json(
             "ResourceNotFoundException", f"User pool client {cid} does not exist{where}.", 400)
     if pool["_clients"][cid].get("ClientSecret"):
-        return None, _cimd_invalid(
+        return None, _branding_invalid(
             f"User pool client {cid} has a client secret. A CIMD policy can only be assigned to a public client.")
     return pool, None
 
@@ -4727,9 +4704,9 @@ def _cimd_client_error(data):
 def _cimd_patterns_error(patterns):
     for pattern in patterns:
         if _cimd_split(pattern, wildcard=True) is None:
-            return _cimd_invalid(f"'{'null' if pattern is None else pattern}' is not a valid CIMD policy URL pattern")
+            return _branding_invalid(f"'{'null' if pattern is None else pattern}' is not a valid CIMD policy URL pattern")
     repeated = next((p for i, p in enumerate(patterns) if p in patterns[:i]), None)
-    return _cimd_invalid(f"Duplicate URL pattern in request: '{repeated}'") if repeated else None
+    return _branding_invalid(f"Duplicate URL pattern in request: '{repeated}'") if repeated else None
 
 
 def _cimd_pattern_owner(pool, patterns, but=None):
@@ -4754,7 +4731,7 @@ def _create_cimd_policy(data):
         return error_response_json("LimitExceededException",
                                    f"The limit for cimd-policies is: {_CIMD_MAX_POLICIES}.", 400)
     if _cimd_pattern_owner(pool, data["URLPatterns"]):
-        return _cimd_invalid(_CIMD_PATTERN_TAKEN)
+        return _branding_invalid(_CIMD_PATTERN_TAKEN)
     now = _now_epoch()
     policy = {
         "UserPoolId": pool["Id"],
@@ -4794,7 +4771,7 @@ def _update_cimd_policy(data):
     if err:
         return err
     if _cimd_pattern_owner(pool, data["URLPatterns"], but=policy["CIMDPolicyId"]):
-        return _cimd_invalid(_CIMD_PATTERN_TAKEN)
+        return _branding_invalid(_CIMD_PATTERN_TAKEN)
     policy.update({
         "ClientId": data["ClientId"],
         "PolicyName": data.get("PolicyName") or policy["PolicyName"],
@@ -4823,7 +4800,7 @@ def _cimd_page(data, items, key, name):
         except ValueError:
             after = ""
         if not after.startswith(f"{name}:"):
-            return _cimd_invalid("Invalid pagination token provided")
+            return _branding_invalid("Invalid pagination token provided")
         items = [item for item in items if item[key] > after.partition(":")[2]]
     size = int(data.get("MaxResults") or 60)
     out = {name: items[:size]}
@@ -4836,7 +4813,7 @@ def _list_cimd_policies(data):
     err = _cimd_request_error(data)
     if err:
         return err
-    pool, err = _cimd_pool(data)
+    pool, err = _branding_pool(data)
     if err:
         return err
     policies = [{k: v for k, v in _cimd_policy_out(p, pool).items() if k not in ("UserPoolId", "URLPatterns")}
@@ -4881,7 +4858,7 @@ def _update_client_metadata_url_state(data):
                                    f"URL {url} is not cached for user pool {pid}.", 400)
     # A failed refresh keeps the cached document.
     if _cimd_document(policy, url, refresh=True) is None:
-        return _cimd_invalid(f"Unable to retrieve a valid client metadata document from {url}")
+        return _branding_invalid(f"Unable to retrieve a valid client metadata document from {url}")
     return json_response({})
 
 
@@ -5990,16 +5967,21 @@ _JSON_INTEGER_ERRORS = {
 }
 
 
+def _integer_type_error(value):
+    """The deserialization error AWS answers for an integer member of the wrong JSON type, or None."""
+    if isinstance(value, bool):
+        message = f"{str(value).upper()}_VALUE can not be converted to an Integer"
+    else:
+        message = _JSON_INTEGER_ERRORS.get(type(value))
+    return error_response_json("SerializationException", message, 400, message_key="Message") if message else None
+
+
 def _admin_list_user_auth_events(data):
     """List a user's auth events newest first; pools without threat protection are refused first."""
     raw = data.get("MaxResults")
-    if isinstance(raw, bool):
-        return error_response_json("SerializationException",
-                                   f"{str(raw).upper()}_VALUE can not be converted to an Integer", 400,
-                                   message_key="Message")
-    if type(raw) in _JSON_INTEGER_ERRORS:
-        return error_response_json("SerializationException", _JSON_INTEGER_ERRORS[type(raw)], 400,
-                                   message_key="Message")
+    err = _integer_type_error(raw)
+    if err:
+        return err
     max_results = int(raw or 0)
     if not 0 <= max_results <= _AUTH_EVENTS_MAX_RESULTS:
         bound = ("greater than or equal to 0" if max_results < 0
@@ -9085,10 +9067,8 @@ def _cimd_authorize_refusal(query_params):
         error, description = "invalid_request", "unsupported_code_challenge_method"
     else:
         return None
-    state = _qp(query_params, "state")
-    answer = urlencode({"error_description": description, **({"state": state} if state else {}), "error": error})
-    return 302, {"Location": f"{redirect_uri}{'&' if '?' in redirect_uri else '?'}{answer}",
-                 "Cache-Control": "no-store"}, b""
+    location = _error_location(redirect_uri, _qp(query_params, "state"), description, error)
+    return 302, {"Location": location, "Cache-Control": "no-store"}, b""
 
 
 def handle_oauth2_authorize(method, path, headers, query_params):
@@ -9352,11 +9332,15 @@ def _decode_id_token_unverified(id_token: str) -> dict:
     return json.loads(payload_bytes.decode("utf-8"))
 
 
-def _federation_error_redirect(redirect_uri: str, app_state: str, description: str):
+def _error_location(redirect_uri: str, app_state: str, description: str, error: str = "invalid_request") -> str:
     params = [("error_description", description)] + ([("state", app_state)] if app_state else []) + \
-        [("error", "invalid_request")]
+        [("error", error)]
     sep = "&" if "?" in redirect_uri else "?"
-    return 302, {"Location": f"{redirect_uri}{sep}{urlencode(params)}", "Content-Type": "text/html"}, b""
+    return f"{redirect_uri}{sep}{urlencode(params)}"
+
+
+def _federation_error_redirect(redirect_uri: str, app_state: str, description: str):
+    return 302, {"Location": _error_location(redirect_uri, app_state, description), "Content-Type": "text/html"}, b""
 
 
 def _oauth2_idp_response(method, body, query_params):
@@ -9373,7 +9357,6 @@ def _oauth2_idp_response(method, body, query_params):
     to work.
     """
     import urllib.error
-    import urllib.request
 
     # Pull `code` + `state` from query string first, then POST form body.
     code = _qp(query_params, "code")
@@ -10665,8 +10648,7 @@ def handle_oauth2_userinfo(method, path, headers, body, query_params):
     error = _userinfo_token_error(token) if AUTH else None
     if _is_metadata_url(_token_claims(token).get("client_id")):
         # AWS refuses these tokens here, while it answers a plain client's.
-        return 401, {"Content-Type": "application/json"}, json.dumps(
-            {"error": "invalid_token", "error_description": "Access token format is not valid"}).encode()
+        return _oauth2_error("invalid_token", "Access token format is not valid", 401)
     if error:
         iss = _token_claims(token).get("iss")
         pool_id = iss.rsplit("/", 1)[-1] if isinstance(iss, str) else ""

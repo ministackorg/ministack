@@ -8271,14 +8271,12 @@ def _cognito_managed_login_branding_delete(physical_id, props):
 def _cognito_cimd_policy_request(props):
     """The template's properties as the API takes them. A CacheDuration left out goes back to the default on an
     update, where UpdateCIMDPolicy would keep it."""
-    patterns = props.get("URLPatterns")
     try:
         duration = int(props.get("CacheDuration", _cognito._CIMD_CACHE_SECONDS[0]))
     except (TypeError, ValueError):
         raise ValueError(f"AWS::Cognito::CIMDPolicy CacheDuration is not an integer: {props['CacheDuration']!r}") from None
     return {
-        **{k: props[k] for k in ("UserPoolId", "ClientId", "PolicyName") if k in props},
-        **({"URLPatterns": patterns} if patterns is not None else {}),
+        **{k: props[k] for k in ("UserPoolId", "ClientId", "PolicyName", "URLPatterns") if k in props},
         "CacheDuration": duration,
     }
 
