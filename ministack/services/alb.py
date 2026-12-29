@@ -2037,7 +2037,7 @@ def _current_draining(tg_arn):
 def _probed(tg):
     """Health checks MiniStack runs itself: HTTP and HTTPS ones on instance and ip targets."""
     return (tg.get("HealthCheckEnabled", True) and tg.get("TargetType", "instance") in ("instance", "ip")
-            and tg.get("HealthCheckProtocol") in ("HTTP", "HTTPS") and tg.get("ProtocolVersion") != "GRPC")
+            and tg.get("HealthCheckProtocol") in ("HTTP", "HTTPS"))
 
 
 def _health_port(tg, target):
@@ -2053,10 +2053,84 @@ def _code_matches(code, matcher):
     return False
 
 
+def _h2_probe(tg, host, port, timeout, grpc):
+    """One health check over HTTP/2, as the eu-north-1 captures show it: (HTTP status, grpc-status of the response
+    headers, 0 when they carry none; trailers are not read)."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        https = tg.get("HealthCheckProtocol") == "HTTPS"
+        if https:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            context.set_alpn_protocols(["h2"])
+            sock = context.wrap_socket(sock, server_hostname=host)
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+        conn.initiate_connection()
+        stream_id = conn.get_next_available_stream_id()
+        path = tg.get("HealthCheckPath") or ("/AWS.ALB/healthcheck" if grpc else "/")
+        fields = [(":method", "POST" if grpc else "GET"), (":scheme", "https" if https else "http"), (":path", path),
+                  ("host", "AWSALB")]
+        if grpc:
+            fields += [("content-length", "5"), ("te", "trailers"), ("user-agent", "ELB-HealthChecker/2.0"),
+                       ("content-type", "application/grpc")]
+        else:
+            fields.append(("user-agent", "ELB-HealthChecker/2.0"))
+        fields.append(("accept-encoding", "gzip, compressed"))
+        conn.send_headers(stream_id, fields, end_stream=not grpc)
+        if grpc:
+            conn.send_data(stream_id, b"\x00\x00\x00\x00\x00", end_stream=True)  # one empty message
+        sock.sendall(conn.data_to_send())
+        status = grpc_status = None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            for event in conn.receive_data(chunk):
+                if getattr(event, "stream_id", stream_id) != stream_id:
+                    continue
+                if isinstance(event, h2.events.ResponseReceived):
+                    headers = dict(event.headers)
+                    status, grpc_status = int(headers[":status"]), headers.get("grpc-status", "0")
+                elif isinstance(event, h2.events.DataReceived):
+                    conn.acknowledge_received_data(event.flow_controlled_length, stream_id)
+                elif isinstance(event, (h2.events.StreamEnded, h2.events.StreamReset)):
+                    if status is None:
+                        raise ConnectionError("no response")
+                    return status, (int(grpc_status) if str(grpc_status).isdigit() else None)
+                elif isinstance(event, h2.events.ConnectionTerminated):
+                    raise ConnectionError("connection terminated")
+            sock.sendall(conn.data_to_send())
+        raise TimeoutError
+    finally:
+        with contextlib.suppress(Exception):
+            sock.close()
+
+
 def _probe(tg, target):
     """One health check: None when it passes, else (reason, description)."""
     import http.client
 
+    version = tg.get("ProtocolVersion")
+    if version in ("GRPC", "HTTP2"):
+        try:
+            status, code = _h2_probe(tg, str(target["Id"]), int(_health_port(tg, target)),
+                                     float(tg.get("HealthCheckTimeoutSeconds") or 5), version == "GRPC")
+        except (TimeoutError, socket.timeout):
+            return _TIMED_OUT
+        except Exception:
+            return _FAILED
+        if version == "GRPC":
+            return None if code is not None and _code_matches(code, (tg.get("Matcher") or {}).get("GrpcCode") or "12") \
+                else _FAILED
+        if _code_matches(status, (tg.get("Matcher") or {}).get("HttpCode")):
+            return None
+        return "Target.ResponseCodeMismatch", f"Health checks failed with these codes: [{status}]"
     timeout = float(tg.get("HealthCheckTimeoutSeconds") or 5)
     host, port = str(target["Id"]), int(_health_port(tg, target))
     if tg.get("HealthCheckProtocol") == "HTTPS":
