@@ -9193,28 +9193,67 @@ def _delete_bucket_config(store, bucket_name: str, query_params: dict):
     configs = dict(store.get(bucket_name, {}))
     if configs.pop(config_id, None) is None:
         return _no_such_configuration()
-    store[bucket_name] = configs
+    if configs:
+        store[bucket_name] = configs
+    else:
+        store.pop(bucket_name, None)
     return 204, {}, b""
 
 
-def _parse_metrics_filter(filter_el) -> dict | None:
+def _has_only_children(el, allowed: set[str], repeatable: tuple[str, ...] = ()) -> bool:
+    tags = [_local_tag(c) for c in el]
+    if any(tag not in allowed for tag in tags):
+        return False
+    return all(tag in repeatable or tags.count(tag) == 1 for tag in tags)
+
+
+def _parse_metrics_filter(filter_el) -> tuple[dict | None, tuple | None]:
+    if not _has_only_children(filter_el, {"Prefix", "Tag", "AccessPointArn", "And"}):
+        return None, _error("MalformedXML", _MALFORMED_XML, 400)
     parsed = _parse_replication_filter(filter_el)
     ap_el = _child(filter_el, "AccessPointArn")
     if ap_el is not None:
         parsed["AccessPointArn"] = ap_el.text or ""
     and_el = _child(filter_el, "And")
     if and_el is not None:
+        if not _has_only_children(and_el, {"Prefix", "Tag", "AccessPointArn"}, repeatable=("Tag",)):
+            return None, _error("MalformedXML", _MALFORMED_XML, 400)
         and_ap = _child(and_el, "AccessPointArn")
         if and_ap is not None:
             parsed.setdefault("And", {})["AccessPointArn"] = and_ap.text or ""
     if len(parsed) != 1:
-        return None
+        return None, _error("MalformedXML", _MALFORMED_XML, 400)
     and_op = parsed.get("And")
     if and_op is not None and (
-        ("Prefix" in and_op) + ("AccessPointArn" in and_op) + len(and_op.get("Tags", [])) < 1
+        ("Prefix" in and_op) + ("AccessPointArn" in and_op) + len(and_op.get("Tags", [])) < 2
     ):
-        return None
-    return parsed
+        return None, _error(
+            "InvalidAnd",
+            "Number of Prefixes, AccessPointArns and Tags combined cannot be less than 2. "
+            "And cannot contain less than 2 elements.",
+            400,
+        )
+    return parsed, None
+
+
+def _parse_analytics_filter(filter_el) -> tuple[dict | None, tuple | None]:
+    if not _has_only_children(filter_el, {"Prefix", "Tag", "And"}):
+        return None, _error("MalformedXML", _MALFORMED_XML, 400)
+    and_el = _child(filter_el, "And")
+    if and_el is not None and not _has_only_children(and_el, {"Prefix", "Tag"}, repeatable=("Tag",)):
+        return None, _error("MalformedXML", _MALFORMED_XML, 400)
+    parsed = _parse_replication_filter(filter_el)
+    if len(parsed) != 1:
+        return None, _error("MalformedXML", _MALFORMED_XML, 400)
+    and_op = parsed.get("And")
+    if and_op is not None and ("Prefix" in and_op) + len(and_op.get("Tags", [])) < 2:
+        return None, _error(
+            "InvalidAnd",
+            "Number of Prefixes and Tags combined cannot be less than 2. "
+            "And cannot contain less than 2 elements.",
+            400,
+        )
+    return parsed, None
 
 
 def _metrics_filter_xml(filter_el, rule_filter: dict) -> None:
@@ -9252,9 +9291,9 @@ def _put_bucket_metrics(bucket_name: str, body: bytes, query_params: dict):
     config: dict = {"Id": config_id}
     filter_el = _child(root, "Filter")
     if filter_el is not None:
-        parsed_filter = _parse_metrics_filter(filter_el)
-        if parsed_filter is None:
-            return _error("MalformedXML", _MALFORMED_XML, 400)
+        parsed_filter, filter_error = _parse_metrics_filter(filter_el)
+        if filter_error is not None:
+            return filter_error
         config["Filter"] = parsed_filter
     configs = {**_bucket_metrics.get(bucket_name, {}), config_id: config}
     if len(configs) > _CONFIG_MAX_PER_BUCKET:
@@ -9294,13 +9333,21 @@ def _delete_bucket_metrics(bucket_name: str, query_params: dict):
 
 
 def _parse_storage_class_analysis(el) -> dict | None:
+    if not _has_only_children(el, {"DataExport"}):
+        return None
     export_el = _child(el, "DataExport")
     if export_el is None:
         return {}
+    if not _has_only_children(export_el, {"OutputSchemaVersion", "Destination"}):
+        return None
     schema_version = _child_text(export_el, "OutputSchemaVersion")
     dest_el = _child(export_el, "Destination")
-    s3_dest_el = _child(dest_el, "S3BucketDestination") if dest_el is not None else None
+    if dest_el is None or not _has_only_children(dest_el, {"S3BucketDestination"}):
+        return None
+    s3_dest_el = _child(dest_el, "S3BucketDestination")
     if schema_version != "V_1" or s3_dest_el is None:
+        return None
+    if not _has_only_children(s3_dest_el, {"Format", "BucketAccountId", "Bucket", "Prefix"}):
         return None
     s3_dest = {
         name: _child_text(s3_dest_el, name)
@@ -9352,9 +9399,9 @@ def _put_bucket_analytics(bucket_name: str, body: bytes, query_params: dict):
     config: dict = {"Id": config_id, "StorageClassAnalysis": sca}
     filter_el = _child(root, "Filter")
     if filter_el is not None:
-        parsed_filter = _parse_replication_filter(filter_el)
-        if len(parsed_filter) != 1:
-            return _error("MalformedXML", _MALFORMED_XML, 400)
+        parsed_filter, filter_error = _parse_analytics_filter(filter_el)
+        if filter_error is not None:
+            return filter_error
         config["Filter"] = parsed_filter
     configs = {**_bucket_analytics.get(bucket_name, {}), config_id: config}
     if len(configs) > _CONFIG_MAX_PER_BUCKET:

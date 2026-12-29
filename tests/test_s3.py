@@ -15140,6 +15140,31 @@ def test_s3_metrics_and_analytics_configuration_crud_and_bucket_safety(s3):
                 Bucket=bucket, Id="a1", AnalyticsConfiguration={"Id": "other", "StorageClassAnalysis": {}}
             )
         ) == (400, "IdMismatch", "Document ID does not match the specified configuration ID.")
+        # Invalid And (< 2 predicates), unsupported analytics AccessPointArn, unknown StorageClassAnalysis child
+        assert _it_error(
+            lambda: s3.put_bucket_metrics_configuration(
+                Bucket=bucket, Id="m1", MetricsConfiguration={"Id": "m1", "Filter": {"And": {"Prefix": "p/"}}}
+            )
+        )[0:2] == (400, "InvalidAnd")
+        assert _it_error(
+            lambda: s3.put_bucket_analytics_configuration(
+                Bucket=bucket,
+                Id="a1",
+                AnalyticsConfiguration={"Id": "a1", "Filter": {"And": {"Prefix": "p/"}}, "StorageClassAnalysis": {}},
+            )
+        )[0:2] == (400, "InvalidAnd")
+        bad_analytics_arn = (
+            '<AnalyticsConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<Id>a1</Id><Filter><Prefix>p/</Prefix>"
+            "<AccessPointArn>arn:aws:s3:us-east-1:123456789012:accesspoint/ap</AccessPointArn>"
+            "</Filter><StorageClassAnalysis/></AnalyticsConfiguration>"
+        )
+        assert requests.put(f"{ENDPOINT}/{bucket}?analytics&id=a1", data=bad_analytics_arn).status_code == 400
+        bad_sca = (
+            '<AnalyticsConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<Id>a1</Id><StorageClassAnalysis><Foo/></StorageClassAnalysis></AnalyticsConfiguration>"
+        )
+        assert requests.put(f"{ENDPOINT}/{bucket}?analytics&id=a1", data=bad_sca).status_code == 400
         s3.head_bucket(Bucket=bucket)
     finally:
         s3.delete_bucket(Bucket=bucket)
