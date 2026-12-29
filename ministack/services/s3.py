@@ -57,7 +57,7 @@ from xml.sax.saxutils import escape as _esc
 
 from defusedxml.ElementTree import fromstring
 
-from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.arn import Arn, ArnParseError, parse_arn
 from ministack.core.concurrency import esm_wake
 from ministack.core.iam_evaluator import (
     AmbiguousAccessKeyError,
@@ -408,6 +408,7 @@ _removed_versions = AccountScopedDict()
 _bucket_object_lock = AccountScopedDict()
 _bucket_replication = AccountScopedDict()
 _bucket_intelligent_tiering = AccountScopedDict()  # bucket -> {config id: config}
+_bucket_inventory = AccountScopedDict()  # bucket -> {config id: config}
 _MALFORMED_XML = "The XML you provided was not well-formed or did not validate against our published schema"
 _object_retention = AccountScopedDict()
 _object_legal_hold = AccountScopedDict()
@@ -444,6 +445,7 @@ _PERSISTED_BUCKET_DICTS = {
     "bucket_object_lock": _bucket_object_lock,
     "bucket_replication": _bucket_replication,
     "bucket_intelligent_tiering": _bucket_intelligent_tiering,
+    "bucket_inventory": _bucket_inventory,
     # An access point outliving a restart matters more than most: its alias is
     # baked into client configuration, so member buckets coming back without the
     # alias fronting them fails where a missing bucket would not.
@@ -3193,6 +3195,10 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             if "id" in query_params:
                 return _get_bucket_intelligent_tiering(bucket, query_params)
             return _list_bucket_intelligent_tiering(bucket, query_params)
+        if "inventory" in query_params:
+            if _qp(query_params, "id"):
+                return _get_bucket_inventory(bucket, query_params)
+            return _list_bucket_inventory(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _get_public_access_block(bucket)
         return _list_objects_v1(bucket, query_params)
@@ -3230,6 +3236,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _put_bucket_ownership_controls(bucket, body)
         if "intelligent-tiering" in query_params:
             return _put_bucket_intelligent_tiering(bucket, body, query_params)
+        if "inventory" in query_params:
+            return _put_bucket_inventory(bucket, body, query_params)
         if "publicAccessBlock" in query_params:
             return _put_public_access_block(bucket, body)
         return _create_bucket(bucket, body, headers, endpoint_region=_signed_region(headers, query_params))
@@ -3253,6 +3261,8 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _delete_bucket_ownership_controls(bucket)
         if "intelligent-tiering" in query_params:
             return _delete_bucket_intelligent_tiering(bucket, query_params)
+        if "inventory" in query_params:
+            return _delete_bucket_inventory(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _delete_public_access_block(bucket)
         return _delete_bucket(bucket)
@@ -3536,6 +3546,7 @@ def _delete_bucket(name: str):
     _bucket_object_lock.pop(name, None)
     _bucket_replication.pop(name, None)
     _bucket_intelligent_tiering.pop(name, None)
+    _bucket_inventory.pop(name, None)
     for k in [k for k in _object_tags if k[0] == name]:
         del _object_tags[k]
     for k in [k for k in _removed_versions if k[0] == name]:
@@ -8903,6 +8914,216 @@ def _delete_bucket_intelligent_tiering(bucket_name: str, query_params: dict):
 
 
 # ---------------------------------------------------------------------------
+# Bucket inventory configurations (stored only: no inventory report is delivered)
+# ---------------------------------------------------------------------------
+
+_INVENTORY_PAGE_SIZE = 100
+_INVENTORY_MAX_PER_BUCKET = 1000
+_INVENTORY_OPTIONAL_FIELDS = {
+    "Size", "LastModifiedDate", "StorageClass", "ETag", "IsMultipartUploaded", "ReplicationStatus", "EncryptionStatus",
+    "ObjectLockRetainUntilDate", "ObjectLockMode", "ObjectLockLegalHoldStatus", "ObjectLockEventHoldStatus",
+    "ObjectLockEventHoldDuration", "IntelligentTieringAccessTier", "BucketKeyStatus", "ChecksumAlgorithm",
+    "ObjectAccessControlList", "ObjectOwner", "LifecycleExpirationDate", "IntelligentTieringReferenceDate",
+}
+# The children of each element, None for text.
+_INVENTORY_SCHEMA = {
+    "Id": None,
+    "IsEnabled": None,
+    "Filter": {"Prefix": None},
+    "Destination": {"S3BucketDestination": {
+        "AccountId": None, "Bucket": None, "Format": None, "Prefix": None,
+        "Encryption": {"SSE-S3": {}, "SSE-KMS": {"KeyId": None}},
+    }},
+    "Schedule": {"Frequency": None},
+    "IncludedObjectVersions": None,
+    "OptionalFields": {"Field": None},
+}
+# Not the rule for a new bucket: AWS also accepts the names that us-east-1 once allowed.
+_INVENTORY_DESTINATION_NAME_RE = re.compile(r"[a-zA-Z0-9.\-_]{3,255}")
+
+
+def _matches_inventory_schema(el, children: dict | None) -> bool:
+    """Whether el holds only known elements of the S3 namespace, each once except Field, and no attribute."""
+    if el.attrib:
+        return False
+    if children is None:
+        return len(el) == 0
+    known = {f"{{{S3_NS}}}{name}": grandchildren for name, grandchildren in children.items()}
+    tags = [child.tag for child in el]
+    text = "".join([el.text or "", *(child.tail or "" for child in el)])
+    return (not text.strip() and ("Field" in children or len(set(tags)) == len(tags))
+            and all(child.tag in known and _matches_inventory_schema(child, known[child.tag]) for child in el))
+
+
+def _parse_inventory_configuration(root) -> dict | None:
+    """The configuration as stored, or None when it does not match the schema."""
+    if root.tag != f"{{{S3_NS}}}InventoryConfiguration" or not _matches_inventory_schema(root, _INVENTORY_SCHEMA):
+        return None
+    destination = _child(_child(root, "Destination"), "S3BucketDestination")
+    optional_fields = _child(root, "OptionalFields")
+    config = {
+        "Id": _child_text(root, "Id"),
+        "IsEnabled": {"true": "true", "1": "true", "false": "false", "0": "false"}.get(
+            _child_text(root, "IsEnabled").strip()),
+        "Destination": {name: _child_text(destination, name) for name in ("Format", "AccountId", "Bucket", "Prefix")
+                        if _child(destination, name) is not None},
+        "Frequency": _child_text(_child(root, "Schedule"), "Frequency"),
+        "IncludedObjectVersions": _child_text(root, "IncludedObjectVersions"),
+    }
+    if optional_fields is not None:
+        config["OptionalFields"] = [el.text for el in optional_fields]
+    if (not _CONFIG_ID_RE.fullmatch(config["Id"]) or len(config["Id"]) > 64
+            or config["IsEnabled"] is None
+            or config["Destination"].get("Format") not in ("CSV", "ORC", "Parquet")
+            or "Bucket" not in config["Destination"] or not all(config["Destination"].values())
+            or config["Frequency"] not in ("Daily", "Weekly")
+            or config["IncludedObjectVersions"] not in ("All", "Current")
+            or not _INVENTORY_OPTIONAL_FIELDS.issuperset(config.get("OptionalFields", ()))):
+        return None
+    filter_el = _child(root, "Filter")
+    if filter_el is not None:
+        config["Prefix"] = _child_text(filter_el, "Prefix")
+        if not config["Prefix"]:
+            return None
+    encryption = _child(destination, "Encryption")
+    if encryption is not None:
+        config["Encryption"] = {_local_tag(el): _child_text(el, "KeyId") for el in encryption}
+        if len(encryption) != 1 or config["Encryption"].get("SSE-KMS") == "":
+            return None
+    return config
+
+
+def _parse_inventory_arn(value: str) -> Arn | None:
+    try:
+        arn = parse_arn(value)
+    except ArnParseError:
+        return None
+    return arn if arn.partition and arn.service and arn.resource else None
+
+
+def _inventory_value_error(config: dict) -> tuple | None:
+    if len(config.get("Prefix", "").encode()) > 1024:
+        return _error("InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.", 400)
+    bucket = _parse_inventory_arn(config["Destination"]["Bucket"])
+    if bucket is None:
+        return _error("InvalidS3DestinationBucket", "Invalid bucket ARN.", 400)
+    if bucket.service != "s3":
+        return _error("InvalidS3DestinationBucket", "Bucket ARN must have the s3 service.", 400)
+    if bucket.region:
+        return _error("InvalidS3DestinationBucket", "Bucket ARN should not specify a region.", 400)
+    if bucket.account_id:
+        return _error("InvalidS3DestinationBucket", "Bucket ARN should not specify a namespace.", 400)
+    if not _INVENTORY_DESTINATION_NAME_RE.fullmatch(bucket.resource):
+        return _error("InvalidS3DestinationBucket", f"Invalid Bucket Name: {bucket.resource}", 400)
+    if len(config["Destination"].get("Prefix", "").encode()) > 512:
+        return _error("InvalidS3DestinationBucketPrefix",
+                      "S3BucketDestination Prefix cannot be longer than 512 bytes.", 400)
+    if "SSE-KMS" in config.get("Encryption", {}):
+        key = _parse_inventory_arn(config["Encryption"]["SSE-KMS"])
+        if key is None:
+            return _error("InvalidKmskeyId", "Invalid kms key id ARN.", 400)
+        if key.service != "kms":
+            return _error("InvalidKmskeyId", "Kms key id ARN must have the kms service.", 400)
+        if not key.region:
+            return _error("InvalidKmskeyId", "Kms key id ARN should specify a region.", 400)
+    return None
+
+
+def _put_bucket_inventory(bucket_name: str, body: bytes, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    if "id" not in query_params:
+        return _error("InvalidRequest", "Missing required parameter for this request: id", 400)
+    try:
+        root = fromstring(body)
+    except Exception:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    config = _parse_inventory_configuration(root)
+    if config is None:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    if config["Id"] != _qp(query_params, "id"):
+        return _error("IdMismatch", "Document ID does not match the specified configuration ID.", 400)
+    value_error = _inventory_value_error(config)
+    if value_error is not None:
+        return value_error
+    configs = {**_bucket_inventory.get(bucket_name, {}), config["Id"]: config}
+    if len(configs) > _INVENTORY_MAX_PER_BUCKET:
+        return _error("TooManyConfigurations", "You have attempted to create more configurations than the "
+                      f"{_INVENTORY_MAX_PER_BUCKET} allowed.", 400)
+    _bucket_inventory[bucket_name] = configs
+    return 204, {}, b""
+
+
+def _inventory_xml(parent, config: dict) -> None:
+    SubElement(parent, "Id").text = config["Id"]
+    SubElement(parent, "IsEnabled").text = config["IsEnabled"]
+    if "Prefix" in config:
+        SubElement(SubElement(parent, "Filter"), "Prefix").text = config["Prefix"]
+    destination = SubElement(SubElement(parent, "Destination"), "S3BucketDestination")
+    for name, value in config["Destination"].items():
+        SubElement(destination, name).text = value
+    for name, key_id in config.get("Encryption", {}).items():
+        encryption = SubElement(SubElement(destination, "Encryption"), name)
+        if key_id:
+            SubElement(encryption, "KeyId").text = key_id
+    SubElement(SubElement(parent, "Schedule"), "Frequency").text = config["Frequency"]
+    SubElement(parent, "IncludedObjectVersions").text = config["IncludedObjectVersions"]
+    if "OptionalFields" in config:
+        fields = SubElement(parent, "OptionalFields")
+        for name in config["OptionalFields"]:
+            SubElement(fields, "Field").text = name
+
+
+def _get_bucket_inventory(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config = _bucket_inventory.get(bucket_name, {}).get(_qp(query_params, "id"))
+    if config is None:
+        return _no_such_configuration()
+    root = Element("InventoryConfiguration", xmlns=S3_NS)
+    _inventory_xml(root, config)
+    return 200, {}, _xml_body(root)
+
+
+def _list_bucket_inventory(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    # The token is "after:" and the last Id returned.
+    token = _qp(query_params, "continuation-token")
+    after = ""
+    if token:
+        try:
+            _, after = base64.urlsafe_b64decode(token.encode()).decode("utf-8").split("after:")
+        except ValueError:
+            return _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
+    configs = _bucket_inventory.get(bucket_name, {})
+    ids = sorted(config_id for config_id in configs if config_id > after)
+    page = ids[:_INVENTORY_PAGE_SIZE]
+    root = Element("ListInventoryConfigurationsResult", xmlns=S3_NS)
+    for config_id in page:
+        _inventory_xml(SubElement(root, "InventoryConfiguration"), configs[config_id])
+    SubElement(root, "IsTruncated").text = "true" if len(ids) > len(page) else "false"
+    if token:
+        SubElement(root, "ContinuationToken").text = token
+    if len(ids) > len(page):
+        SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(f"after:{page[-1]}".encode()).decode()
+    return 200, {}, _xml_body(root)
+
+
+def _delete_bucket_inventory(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config_id = _qp(query_params, "id")
+    if not config_id:
+        return _error("InvalidConfigurationId", "The specified configuration id is invalid.", 400)
+    configs = dict(_bucket_inventory.get(bucket_name, {}))
+    if configs.pop(config_id, None) is None:
+        return _no_such_configuration()
+    _bucket_inventory[bucket_name] = configs
+    return 204, {}, b""
+
+
+# ---------------------------------------------------------------------------
 # List objects
 # ---------------------------------------------------------------------------
 
@@ -11313,7 +11534,7 @@ def reset():
     global _bucket_accelerate_config, _bucket_request_payment_config
     global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations, _removed_versions
     global _bucket_object_lock, _bucket_replication, _object_retention, _object_legal_hold
-    global _bucket_intelligent_tiering
+    global _bucket_intelligent_tiering, _bucket_inventory
     for d in (
         _buckets,
         _bucket_policies,
@@ -11336,6 +11557,7 @@ def reset():
         _bucket_object_lock,
         _bucket_replication,
         _bucket_intelligent_tiering,
+        _bucket_inventory,
         _object_retention,
         _object_legal_hold,
         _object_versions,

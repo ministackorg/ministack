@@ -7922,31 +7922,32 @@ def test_emit_lambda_logs_failure_is_best_effort(monkeypatch):
     )
 
 
-def test_match_esm_filter_equality():
-    """Basic equality matching on a nested record."""
-    rec = {"body": {"orderType": "Premium", "region": "us-east-1"}}
-    assert lsvc._match_esm_filter(rec, {"body": {"orderType": ["Premium"]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"orderType": ["Basic"]}}) is False
-
-
-def test_match_esm_filter_content_prefix_suffix_anything_but():
-    """Content-filter dicts: prefix, suffix, anything-but, exists."""
-    rec = {"body": {"name": "prod-user-42"}}
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"prefix": "prod-"}]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"prefix": "dev-"}]}}) is False
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"suffix": "-42"}]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"anything-but": ["prod-user-42"]}]}}) is False
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"anything-but": ["other"]}]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"missing": [{"exists": False}]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"name": [{"exists": True}]}}) is True
-
-
-def test_match_esm_filter_numeric():
-    """Numeric comparison operator."""
-    rec = {"body": {"count": 7}}
-    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 5]}]}}) is True
-    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 10]}]}}) is False
-    assert lsvc._match_esm_filter(rec, {"body": {"count": [{"numeric": [">", 5, "<", 10]}]}}) is True
+@pytest.mark.parametrize(("pattern", "matches"), [
+    ({"status": ["active"]}, True),
+    ({"status": ["closed"]}, False),
+    ({"tags": ["b"]}, True),
+    ({"note": [None]}, True),
+    ({"missing": [None]}, False),
+    ({"status": [{"prefix": "act"}]}, True),
+    ({"status": [{"suffix": "act"}]}, False),
+    ({"status": [{"equals-ignore-case": "ACTIVE"}]}, True),
+    ({"status": [{"anything-but": ["closed"]}]}, True),
+    ({"status": [{"anything-but": ["active"]}]}, False),
+    ({"missing": [{"anything-but": ["closed"]}]}, False),
+    ({"count": [{"numeric": [">", 5, "<=", 7]}]}, True),
+    ({"count": [{"numeric": [">", 7]}]}, False),
+    ({"status": [{"exists": True}]}, True),
+    ({"status": [{"exists": False}]}, False),
+    ({"missing": [{"exists": False}]}, True),
+    ({"missing": {"S": [{"exists": False}]}}, True),
+    ({"address": [{"exists": True}]}, False),
+    ({"$or": [{"status": ["closed"]}, {"count": [7]}]}, True),
+])
+def test_apply_filter_criteria_operators(pattern, matches):
+    body = {"status": "active", "count": 7, "tags": ["a", "b"], "note": None, "address": {"city": "x"}}
+    records = [{"messageId": "a", "body": json.dumps(body)}]
+    esm = {"FilterCriteria": {"Filters": [{"Pattern": json.dumps({"body": pattern})}]}}
+    assert lsvc._apply_filter_criteria(records, esm) == (records if matches else [])
 
 
 def test_apply_filter_criteria_drops_non_matching_sqs_records():
