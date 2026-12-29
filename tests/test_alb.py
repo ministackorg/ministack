@@ -4354,6 +4354,182 @@ def test_elbv2_dataplane_through_network_load_balancer_tls_listener(elbv2, ec2):
         _alb_http_target_teardown(elbv2, nlb_arn, nlb_tg_arn, nlb_l_arn)
 
 
+def _start_ws_target(tls=False):
+    """A WebSocket target on 127.0.0.1 that greets, echoes "echo:<text>", and answers /refuse with a 401."""
+    import asyncio
+    import http
+    import threading
+
+    from websockets.asyncio.server import serve
+    from websockets.protocol import State
+
+    sessions, ready, stop = [], [], threading.Event()
+
+    def refuse(ws, request):
+        if request.path.startswith("/refuse"):
+            return ws.respond(http.HTTPStatus.UNAUTHORIZED, "no session")
+
+    def add_header(ws, request, response):
+        response.headers["X-Target"] = "probe"
+        if request.path == "/unoffered":
+            response.headers["Sec-WebSocket-Protocol"] = "v9.chat"
+
+    async def handler(ws):
+        session = {"path": ws.request.path, "headers": {k.lower(): v for k, v in ws.request.headers.raw_items()},
+                   "cookies": ws.request.headers.get_all("Cookie")}
+        sessions.append(session)
+        await ws.send('{"websocket": true}')
+        if ws.request.path == "/bye":
+            await ws.close(4001, "bye")
+        async for message in ws:
+            session["received"] = session.get("received", 0) + 1
+            if ws.request.path == "/burst":
+                await asyncio.sleep(0.002)
+            if ws.state is State.OPEN:
+                await ws.send("echo:" + message if isinstance(message, str) else b"echo:" + message)
+        session["close_code"] = ws.close_code
+
+    async def main():
+        context = None
+        if tls:
+            import ssl
+
+            from ministack.core import tls as _tls
+
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*_tls.resolve_tls_material())
+        async with serve(handler, "127.0.0.1", 0, ssl=context, process_request=refuse, process_response=add_header,
+                         server_header=None,
+                         select_subprotocol=lambda ws, offered: offered[-1] if offered else None) as server:
+            ready.append(server.sockets[0].getsockname()[1])
+            while not stop.is_set():
+                await asyncio.sleep(0.05)
+
+    threading.Thread(target=lambda: asyncio.run(main()), daemon=True).start()
+    deadline = time.time() + 10
+    while not ready and time.time() < deadline:
+        time.sleep(0.01)
+    return ready[0], sessions, stop.set
+
+
+def _ws_chat(path, messages, **kwargs):
+    """(the 101's headers, frames received): the target's greeting, then one answer per message."""
+    from websockets.sync.client import connect
+
+    with connect(_endpoint.replace("http", "ws", 1) + path, open_timeout=10, **kwargs) as ws:
+        frames = [ws.recv(timeout=10)]
+        for message in messages:
+            ws.send(message)
+            frames.append(ws.recv(timeout=10))
+        return ws.response.headers, frames
+
+
+def _ws_refusal(path):
+    import websockets
+
+    with pytest.raises(websockets.exceptions.InvalidStatus) as refused:
+        _ws_chat(path, [])
+    return refused.value.response
+
+
+@pytest.mark.parametrize("protocol", ["HTTP", "HTTPS"])
+def test_elbv2_dataplane_forwards_websocket_upgrade(elbv2, protocol):
+    """AWS: captured 2026-12-22, us-east-2 (fork-75 echo, https-greeting, subprotocol,
+    subprotocol-none-asked, target-close-4001, repeated-headers). The upgrade reaches the
+    target with the X-Forwarded-* fields, over TLS with a self-signed certificate too, and frames go both ways. A subprotocol the client did not ask for is
+    passed on too, and the client refuses it."""
+    from websockets.exceptions import ConnectionClosed, NegotiationError
+    from websockets.sync.client import connect
+
+    port, sessions, stop = _start_ws_target(tls=protocol == "HTTPS")
+    lb_name = f"dp-alb-ws-{protocol.lower()}"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", port, protocol=protocol)
+    try:
+        answer, frames = _ws_chat(f"/_alb/{lb_name}/chat?room=1", ["hello", b"\x00\x01"],
+                                  subprotocols=["v1.chat", "v2.chat"], additional_headers=[("Cookie", "a=1"), ("Cookie", "b=2")])
+        assert frames == ['{"websocket": true}', "echo:hello", b"echo:\x00\x01"]
+        assert (answer["Sec-WebSocket-Protocol"], answer["X-Target"]) == ("v2.chat", "probe")
+        assert sessions[0]["path"] == "/chat?room=1"
+        headers = sessions[0]["headers"]
+        assert (headers["x-forwarded-proto"], headers["x-forwarded-port"]) == ("http", "80")
+        assert sessions[0]["cookies"] == ["a=1", "b=2"]
+        assert headers["x-forwarded-for"] and headers["x-amzn-trace-id"].startswith("Root=1-")
+        deadline = time.time() + 5
+        while "close_code" not in sessions[0] and time.time() < deadline:
+            time.sleep(0.05)
+        assert sessions[0]["close_code"] == 1000
+        with connect(f"{_endpoint.replace('http', 'ws', 1)}/_alb/{lb_name}/burst", max_queue=None) as ws:
+            for _ in range(200):
+                ws.send("x" * 1000)
+        deadline = time.time() + 5
+        while "close_code" not in sessions[1] and time.time() < deadline:
+            time.sleep(0.05)
+        assert (sessions[1]["received"], sessions[1]["close_code"]) == (200, 1000)
+        with pytest.raises(NegotiationError):
+            _ws_chat(f"/_alb/{lb_name}/unoffered", [])
+        with pytest.raises(ConnectionClosed) as closed:
+            _ws_chat(f"/_alb/{lb_name}/bye", ["hello"])
+        assert (closed.value.rcvd.code, closed.value.rcvd.reason) == (4001, "bye")
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        stop()
+
+
+def test_elbv2_dataplane_websocket_upgrade_answered_without_a_101(elbv2):
+    """AWS: captured 2026-12-22, us-east-2 (fork-75 target-401, fixed-response). A target's refusal and a
+    fixed-response reach the client as they are; only the load balancer's own answer has its Server header."""
+    port, _, stop = _start_ws_target()
+    lb_name = "dp-alb-ws-refused"
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, lb_name, "127.0.0.1", port)
+    elbv2.create_rule(ListenerArn=l_arn, Priority=1, Conditions=[
+        {"Field": "path-pattern", "PathPatternConfig": {"Values": ["/fixed/*"]}}], Actions=[{
+            "Type": "fixed-response",
+            "FixedResponseConfig": {"StatusCode": "404", "ContentType": "text/plain", "MessageBody": "no route"}}])
+    try:
+        refused = _ws_refusal(f"/_alb/{lb_name}/refuse")
+        assert (refused.status_code, bytes(refused.body), refused.headers.get("Server")) == (401, b"no session", None)
+        assert refused.headers["X-Target"] == "probe"
+        fixed = _ws_refusal(f"/_alb/{lb_name}/fixed/x")
+        assert (fixed.status_code, bytes(fixed.body), fixed.headers["Server"]) == (404, b"no route", "awselb/2.0")
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        stop()
+
+
+@pytest.mark.parametrize("answer, expected, ending", [
+    pytest.param(b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                 b"Connection: Upgrade\r\nX-Target: probe\r\n\r\n", b"HTTP/1.1 101 ", b"\x88\x02\x03\xe9", id="early-103-target-drop"),
+    pytest.param(b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\na\r\nno session\r\n",
+                 b"HTTP/1.1 401 ", b"\r\na\r\nno session\r\n", id="refusal-chunk-cut"),
+])
+def test_elbv2_dataplane_websocket_target_that_closes_the_connection(elbv2, answer, expected, ending):
+    """AWS: captured 2026-12-22, us-east-2 (fork-75 early-103, target-drop, refusal-chunk-cut). An interim answer
+    is not the final one, a refusal cut short has no last chunk, and the client's connection ends with the target's. AWS sends no close frame first; the 1001 is ours."""
+    import socket
+    import threading
+    from urllib.parse import urlsplit
+
+    def answer_once():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(answer)
+        conn.close()
+
+    server = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=answer_once, daemon=True).start()
+    lb_arn, tg_arn, l_arn = _alb_http_target_setup(elbv2, "dp-alb-ws-closes", "127.0.0.1", server.getsockname()[1])
+    try:
+        gateway = urlsplit(_endpoint)
+        with socket.create_connection((gateway.hostname, gateway.port), timeout=10) as client:
+            client.sendall(b"GET /_alb/dp-alb-ws-closes/x HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                           b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+            received = b"".join(iter(lambda: client.recv(65536), b""))
+        assert received.startswith(expected) and received.endswith(ending)
+    finally:
+        _alb_http_target_teardown(elbv2, lb_arn, tg_arn, l_arn)
+        server.close()
+
+
 def test_elbv2_lambda_target_group_refuses_a_second_target(elbv2, lam):
     """AWS: captured 2026-12-11 (fork-86 register-a, register-b, health). A lambda target group
     holds one target; registering another function's alias is refused and the first one stays."""
