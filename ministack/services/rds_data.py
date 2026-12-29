@@ -8,11 +8,12 @@ Routes SQL to real database containers managed by the RDS service emulator.
 
 import json
 import logging
+import math
 import re
 import threading
 import uuid
 
-from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.arn import ArnParseError, is_arn, parse_arn
 from ministack.core.responses import (
     AccountRegionScopedDict,
     error_response_json,
@@ -23,6 +24,8 @@ from ministack.core.responses import (
 
 logger = logging.getLogger("rds-data")
 
+_PG_ENGINES = ("postgres", "aurora-postgresql")
+
 # Active transactions: txn_id -> {conn, engine, resourceArn, database}
 _transactions: dict = {}
 _lock = threading.Lock()
@@ -32,6 +35,10 @@ _lock = threading.Lock()
 _stub_databases = AccountRegionScopedDict()   # cluster_id -> set of database names
 _stub_users = AccountRegionScopedDict()       # cluster_id -> set of usernames
 _stub_grants = AccountRegionScopedDict()      # cluster_id -> {username -> list of grant strings}
+
+
+class _UnsupportedResult(Exception):
+    """A result set the Data API refuses to return."""
 
 
 def _error(code, message, status=400):
@@ -339,6 +346,13 @@ def _missing_target_error(resource_arn, engine, cluster):
     return _cluster_resolution_error(resource_arn, engine)
 
 
+def _is_rds_cluster_arn(resource_arn):
+    from ministack.services import rds
+
+    parsed = rds._parse_rds_arn(resource_arn)
+    return bool(parsed) and parsed[1] == "cluster"
+
+
 def _http_endpoint_not_enabled_error(resource_arn):
     return _error(
         "HttpEndpointNotEnabledException",
@@ -384,6 +398,13 @@ def _is_statement_timeout_error(exc):
 def _sql_execution_error(exc):
     if _is_statement_timeout_error(exc):
         return _error("StatementTimeoutException", f"Statement timed out: {exc}", 400)
+    if isinstance(exc, _UnsupportedResult):
+        return _error("UnsupportedResultException", str(exc))
+    if getattr(exc, "pgcode", None):  # psycopg2: PostgreSQL itself refused the statement
+        message = f"{exc.diag.severity}: {exc.diag.message_primary}"
+        if exc.diag.statement_position:
+            message += f"; Position: {exc.diag.statement_position}"
+        return _error("DatabaseErrorException", f"{message}; SQLState: {exc.pgcode}")
     if _is_connection_error(exc):
         logger.warning("DB connection failed for real endpoint: %s", exc)
         return _transient_database_error(f"Database endpoint is not available: {exc}")
@@ -404,14 +425,15 @@ def _get_secret_credentials(secret_arn):
     return _credentials_from_secret(secret)
 
 
-def _require_secret_credentials(secret_arn):
+def _require_secret_credentials(secret_arn, engine=None):
     from ministack.services import secretsmanager
 
     _name, secret = secretsmanager._resolve(secret_arn, use_arn_scope=True)
     if not secret:
         return None, None, _error(
             "SecretsErrorException",
-            f"Secret not found for ARN: {secret_arn}",
+            f"The secret {secret_arn} wasn't found." if engine in _PG_ENGINES
+            else f"Secret not found for ARN: {secret_arn}",
         )
     if secret.get("DeletedDate"):
         return None, None, _error(
@@ -562,6 +584,105 @@ def _column_metadata(description, engine):
     return metadata
 
 
+_MAX_PRECISION = 2147483647
+# PostgreSQL type OID -> the JDBC type, typeName, isSigned, isCaseSensitive,
+# precision and scale the Data API reports. None: taken from the column.
+_PG_COLUMN_TYPES = {
+    16: (-7, "bool", False, False, 1, 0),
+    17: (-2, "bytea", False, True, _MAX_PRECISION, 0),
+    19: (1111, "name", False, True, _MAX_PRECISION, 0),
+    20: (-5, "int8", True, False, 19, 0),
+    21: (5, "int2", True, False, 5, 0),
+    23: (4, "int4", True, False, 10, 0),
+    25: (12, "text", False, True, _MAX_PRECISION, 0),
+    26: (1111, "oid", False, True, _MAX_PRECISION, 0),
+    114: (1111, "json", False, True, _MAX_PRECISION, 0),
+    700: (7, "float4", True, False, 8, 8),
+    701: (8, "float8", True, False, 17, 17),
+    869: (1111, "inet", False, True, _MAX_PRECISION, 0),
+    1007: (2003, "_int4", True, False, 10, 0),
+    1009: (2003, "_text", False, True, _MAX_PRECISION, 0),
+    1042: (1, "bpchar", False, True, None, 0),
+    1043: (12, "varchar", False, True, None, 0),
+    1082: (91, "date", False, False, 13, 0),
+    1083: (92, "time", False, False, 15, 6),
+    1114: (93, "timestamp", False, False, 29, 6),
+    1184: (1111, "timestamptz", False, False, 35, 6),
+    1700: (2, "numeric", True, False, None, None),
+    2950: (1111, "uuid", False, True, _MAX_PRECISION, 0),
+    3802: (1111, "jsonb", False, True, _MAX_PRECISION, 0),
+}
+_PG_ARRAY_FIELDS = {1007: "longValues", 1009: "stringValues"}
+_PG_INTERVAL = 1186
+_RE_JSON_WHITESPACE = re.compile(r'("(?:[^"\\]|\\.)*")|\s+')
+
+
+def _pg_column_metadata(description, engine):
+    metadata = _column_metadata(description, engine)
+    for entry, (_name, oid, _display, size, precision, scale, _null) in zip(metadata, description):
+        if oid not in _PG_COLUMN_TYPES:
+            continue
+        keys = ("type", "typeName", "isSigned", "isCaseSensitive", "precision", "scale")
+        entry.update(zip(keys, _PG_COLUMN_TYPES[oid]))
+        if oid == 1700:
+            # psycopg2 reports 65535 for a numeric declared without a precision.
+            declared = precision not in (None, 65535)
+            entry.update(precision=precision if declared else 0, scale=scale if declared else 0)
+        elif entry["precision"] is None:
+            entry["precision"] = size if size and size > 0 else _MAX_PRECISION
+    return metadata
+
+
+def _pg_value(val, oid):
+    """The value the Data API reads from a PostgreSQL column of this type."""
+    if val is None:
+        return None
+    if oid == 17:
+        import base64
+        return base64.b64encode(val).decode()
+    if oid in (114, 3802):
+        return _RE_JSON_WHITESPACE.sub(lambda m: m.group(1) or "", val)
+    if oid in (1083, 1114, 1184):
+        text = str(val.replace(tzinfo=None))
+        return text.rstrip("0") if "." in text else text
+    if oid == 26:
+        return str(val)
+    if oid == 869 and "/" not in val and ":" not in val:
+        return f"{val}/32"
+    if isinstance(val, float) and not math.isfinite(val):
+        return json.dumps(val)
+    return val
+
+
+def _pg_field(val, oid):
+    if isinstance(val, float) and not math.isfinite(val):
+        raise _UnsupportedResult("NaN and Infinity values are not supported")
+    value = _pg_value(val, oid)
+    if oid == 17 and value is not None:
+        return {"blobValue": value}
+    if oid in _PG_ARRAY_FIELDS and value and not any(v is None or isinstance(v, list) for v in value):
+        return {"arrayValue": {_PG_ARRAY_FIELDS[oid]: value}}
+    return _field_value(value)
+
+
+def _pg_result_set(cursor, engine, as_json, include_metadata):
+    """The ExecuteStatement members that carry a PostgreSQL result set."""
+    names = [col[0] for col in cursor.description]
+    oids = [col[1] for col in cursor.description]
+    if _PG_INTERVAL in oids:
+        raise _UnsupportedResult("The result contains the unsupported data type INTERVAL.")
+    rows = cursor.fetchall()
+    if as_json:
+        if len(set(names)) < len(names):
+            raise _UnsupportedResult("The result can't be converted to JSON because it has a duplicate column.")
+        formatted = [dict(zip(names, map(_pg_value, row, oids))) for row in rows]
+        return {"formattedRecords": json.dumps(formatted, ensure_ascii=False, separators=(",", ":"), default=str)}
+    result = {"records": [list(map(_pg_field, row, oids)) for row in rows]}
+    if include_metadata:
+        result["columnMetadata"] = _pg_column_metadata(cursor.description, engine)
+    return result
+
+
 # A :name placeholder: a colon (not part of a "::" cast) followed by a word
 # token. Greedy \w+ consumes the whole name in one match, so ":1" and ":10"
 # are distinct tokens rather than one being a substring shadow of the other.
@@ -661,8 +782,12 @@ def _execute_statement(data):
     if endpoint_error:
         return endpoint_error
     if not instance:
+        if not is_arn(resource_arn):
+            return _error("ValidationException", f"Invalid cluster arn: {resource_arn}")
+        if not _is_rds_cluster_arn(resource_arn):
+            return _error("ValidationException", "Invalid cluster arn.")
         return _missing_target_error(resource_arn, engine, cluster)
-    secret_user, password, secret_error = _require_secret_credentials(secret_arn)
+    secret_user, password, secret_error = _require_secret_credentials(secret_arn, engine)
     if secret_error:
         return secret_error
 
@@ -699,15 +824,17 @@ def _execute_statement(data):
         cursor.execute(exec_sql, params or None)
 
         updated = max(cursor.rowcount, 0)
-        if engine in ("postgres", "aurora-postgresql"):
+        pg_result_set = False
+        if engine in _PG_ENGINES:
             status = getattr(cursor, "statusmessage", None)
             command = status.split()[:1] if isinstance(status, str) else []
-            # psycopg2 counts returned rows for SELECT, not affected rows.
+            # psycopg2 counts returned rows for SELECT, SHOW and EXPLAIN, not affected rows.
             # Use the command tag, not SQL text or description: DML RETURNING
             # also returns rows. This is not an audit of side effects in CTEs.
-            if command == ["SELECT"]:
+            if command in (["SELECT"], ["SHOW"], ["EXPLAIN"]):
                 updated = 0
-        mysql_result_set = engine not in ("postgres", "aurora-postgresql") and cursor.description
+                pg_result_set = bool(cursor.description)
+        mysql_result_set = engine not in _PG_ENGINES and cursor.description
         if mysql_result_set:
             # PyMySQL counts returned rows; AWS reports 0 for a SELECT.
             updated = 0
@@ -716,10 +843,13 @@ def _execute_statement(data):
             "numberOfRecordsUpdated": updated,
             "generatedFields": _generated_fields(cursor, engine),
         }
-        if mysql_result_set and not response["generatedFields"]:
+        if pg_result_set or (mysql_result_set and not response["generatedFields"]):
             del response["generatedFields"]
 
-        if cursor.description:
+        if pg_result_set:
+            response.update(_pg_result_set(
+                cursor, engine, data.get("formatRecordsAs") == "JSON", include_metadata))
+        elif cursor.description:
             rows = cursor.fetchall()
             records = []
             for row in rows:
@@ -764,9 +894,11 @@ def _begin_transaction(data):
     if endpoint_error:
         return endpoint_error
     if not instance:
+        if not is_arn(resource_arn):
+            return _error("ValidationException", "Invalid cluster arn.")
         return _missing_target_error(resource_arn, engine, cluster)
 
-    secret_user, password, secret_error = _require_secret_credentials(secret_arn)
+    secret_user, password, secret_error = _require_secret_credentials(secret_arn, engine)
     if secret_error:
         return secret_error
 
@@ -892,9 +1024,11 @@ def _batch_execute_statement(data):
     if endpoint_error:
         return endpoint_error
     if not instance:
+        if not is_arn(resource_arn):
+            return _error("ValidationException", "Invalid cluster arn.")
         return _missing_target_error(resource_arn, engine, cluster)
 
-    secret_user, password, secret_error = _require_secret_credentials(secret_arn)
+    secret_user, password, secret_error = _require_secret_credentials(secret_arn, engine)
     if secret_error:
         return secret_error
 
