@@ -6705,6 +6705,26 @@ def test_sfn_aws_sdk_rdsdata_path_mapping():
     assert rds_data_paths["RollbackTransaction"] == "/RollbackTransaction"
 
 
+def test_sfn_aws_sdk_rdsdata_error_named_only_in_the_header(monkeypatch):
+    """A statement timeout has no __type in its body; the state still fails with the exception's name."""
+    from ministack import app
+    from ministack.services import stepfunctions
+
+    async def _timed_out(*_args):
+        return 400, {
+            "Content-Type": "application/json",
+            "x-amzn-errortype":
+                "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+        }, b'{"dbConnectionId":52893,"message":"Request timed out"}'
+
+    monkeypatch.setitem(app.SERVICE_HANDLERS, "rds-data", _timed_out)
+    with pytest.raises(stepfunctions._ExecutionError) as exc:
+        stepfunctions._dispatch_aws_sdk_rest_json(
+            {"protocol": "rest-json", "service_key": "rds-data"}, "rdsdata", "executeStatement", {})
+    assert exc.value.error == "RdsData.StatementTimeoutException"
+    assert exc.value.cause == "Request timed out"
+
+
 # ---------------------------------------------------------------------------
 # REST-XML aws-sdk dispatch (S3) — Issue #573
 # ---------------------------------------------------------------------------

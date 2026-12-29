@@ -7,9 +7,11 @@ Since no real DB containers are available in CI, these tests focus on:
 - Invalid resource ARN handling
 """
 
+import asyncio
 import datetime
 import json
 import os
+import threading
 import urllib.request
 import uuid
 from decimal import Decimal
@@ -1707,6 +1709,209 @@ def test_rds_data_mysql_dml_keeps_its_count(monkeypatch, engine):
     assert result["generatedFields"] == []
 
 
+# ── Statements that run long ───────────────────────────────
+
+class _BlockedConnection:
+    """A database connection whose statement runs until it is cancelled or released."""
+
+    def __init__(self, cancel_error="canceling statement due to user request"):
+        self.started, self.finish, self.closed = threading.Event(), threading.Event(), threading.Event()
+        self.cancelled = False
+        self._cancel_error = cancel_error
+
+    def cursor(self):
+        return SimpleNamespace(execute=self._execute, close=Mock(), rowcount=0, lastrowid=0,
+                               description=None, statusmessage="UPDATE 0")
+
+    def _execute(self, *_args):
+        self.started.set()
+        self.finish.wait(5)
+        if self.cancelled and self._cancel_error:
+            raise RuntimeError(self._cancel_error)
+
+    commit = _execute
+
+    def get_backend_pid(self):
+        return 52893
+
+    def cancel(self):
+        self.cancelled = True
+        self.finish.set()
+
+    def close(self):
+        self.closed.set()
+
+
+def _use_connection(monkeypatch, engine, connection, timeout=0.2):
+    from ministack.services import rds_data
+
+    monkeypatch.setattr(rds_data, "_resolve_target",
+                        lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
+    monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
+    monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
+    monkeypatch.setattr(rds_data, "_transactions", {
+        "txn": {"conn": connection, "engine": engine, "resourceArn": "resource", "lock": threading.Lock()}})
+    monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", timeout, raising=False)
+
+
+async def _call(path, **fields):
+    from ministack.services import rds_data
+
+    body = json.dumps({"resourceArn": "resource", "secretArn": "secret", "sql": "UPDATE t SET x = 1", **fields})
+    return await rds_data.handle_request("POST", path, {}, body.encode(), {})
+
+
+@pytest.mark.parametrize("path, fields", [
+    ("/Execute", {}),
+    ("/BatchExecute", {}),
+    ("/CommitTransaction", {"transactionId": "txn"}),
+])
+def test_rds_data_running_statement_leaves_the_event_loop_free(monkeypatch, path, fields):
+    """A statement waiting on a row lock must not keep the gateway from serving the request that releases it."""
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection, timeout=30)
+
+    async def _main():
+        waiting = asyncio.ensure_future(_call(path, **fields))
+        await asyncio.to_thread(connection.started.wait, 5)
+        served_meanwhile = not waiting.done()
+        connection.finish.set()
+        return served_meanwhile, await waiting
+
+    served_meanwhile, (status, _headers, body) = asyncio.run(_main())
+    assert served_meanwhile
+    assert status == 200, body
+
+
+@pytest.mark.parametrize("engine", _PG_ENGINES)
+@pytest.mark.parametrize("path", ("/Execute", "/BatchExecute"))
+@pytest.mark.parametrize("fields", ({}, {"transactionId": "txn"}), ids=("own-connection", "transaction"))
+def test_rds_data_pg_statement_timeout_cancels_the_statement(monkeypatch, engine, path, fields):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, engine, connection)
+
+    status, headers, body = asyncio.run(_call(path, **fields))
+
+    assert status == 400
+    assert headers == {
+        "Content-Type": "application/json",
+        "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    }
+    assert body == b'{"dbConnectionId":0,"message":"canceling statement due to statement timeout"}'
+    assert connection.cancelled
+    # The transaction stays open for the caller to roll back.
+    assert connection.closed.is_set() == (not fields)
+
+
+def test_rds_data_pg_batch_deadline_covers_all_its_parameter_sets(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection, timeout=0.5)
+    executed = []
+
+    def _execute(*_args):
+        executed.append(1)
+        if connection.finish.wait(0.3):
+            raise RuntimeError("canceling statement due to user request")
+
+    connection._execute = _execute
+    sets = [[{"name": "s", "value": {"doubleValue": 30}}]] * 5
+
+    status, _headers, body = asyncio.run(_call("/BatchExecute", sql="SELECT pg_sleep(:s)", parameterSets=sets))
+
+    assert status == 400, body
+    assert json.loads(body) == {"dbConnectionId": 0, "message": "canceling statement due to statement timeout"}
+    assert len(executed) < 5
+
+
+def test_rds_data_pg_batch_stops_when_the_cancel_falls_between_statements(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+    executed = []
+
+    def _execute(*_args):
+        executed.append(1)
+        threading.Event().wait(0.02)
+
+    connection._execute = _execute
+    sets = [[{"name": "x", "value": {"longValue": 1}}]] * 100
+
+    status, _headers, body = asyncio.run(_call("/BatchExecute", sql="INSERT INTO t VALUES (:x)", parameterSets=sets))
+
+    assert status == 400, body
+    assert len(executed) < 100
+
+
+def test_rds_data_pg_continue_after_timeout_leaves_the_statement_running(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+
+    async def _main():
+        response = await _call("/Execute", continueAfterTimeout=True)
+        still_running = not connection.closed.is_set()
+        connection.finish.set()
+        return response, still_running, await asyncio.to_thread(connection.closed.wait, 5)
+
+    (status, headers, body), still_running, closed_when_finished = asyncio.run(_main())
+
+    assert status == 400
+    assert headers["x-amzn-errortype"].split(":")[0] == "StatementTimeoutException"
+    assert body == b'{"dbConnectionId":52893,"message":"Request timed out"}'
+    assert still_running and not connection.cancelled
+    assert closed_when_finished
+
+
+def test_rds_data_pg_statement_that_finishes_before_the_cancel_keeps_its_result(monkeypatch):
+    """A committed write must not be reported as timed out."""
+    connection = _BlockedConnection(cancel_error=None)
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+
+    status, _headers, body = asyncio.run(_call("/Execute"))
+
+    assert connection.cancelled
+    assert status == 200, body
+
+
+@pytest.mark.parametrize("engine, path, fields", [
+    ("aurora-mysql", "/Execute", {}),
+    ("aurora-mysql", "/BatchExecute", {}),
+    ("aurora-postgresql", "/CommitTransaction", {"transactionId": "txn"}),
+])
+def test_rds_data_other_calls_have_no_deadline(monkeypatch, engine, path, fields):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, engine, connection, timeout=0.05)
+
+    async def _main():
+        waiting = asyncio.ensure_future(_call(path, **fields))
+        await asyncio.sleep(0.3)
+        connection.finish.set()
+        return await waiting
+
+    status, _headers, body = asyncio.run(_main())
+    assert status == 200, body
+    assert not connection.cancelled
+
+
+def test_rds_data_calls_on_one_transaction_run_one_at_a_time(monkeypatch):
+    """They share a connection, and a PyMySQL connection breaks when two threads use it."""
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-mysql", connection)
+    running, most = [], []
+
+    def _execute(*_args):
+        running.append(1)
+        most.append(len(running))
+        connection.finish.wait(0.1)
+        running.pop()
+
+    connection._execute = _execute
+
+    async def _main():
+        return await asyncio.gather(*(_call("/Execute", transactionId="txn") for _ in range(3)))
+
+    assert [status for status, _headers, _body in asyncio.run(_main())] == [200, 200, 200]
+    assert most == [1, 1, 1]
 # ---------------------------------------------------------------------------
 # PostgreSQL replies, as captured on AWS (Aurora PostgreSQL 17, us-east-1).
 # ---------------------------------------------------------------------------

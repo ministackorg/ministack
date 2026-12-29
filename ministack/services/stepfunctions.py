@@ -5456,7 +5456,8 @@ def _dispatch_aws_sdk_rest_json(service_info, service_name, action, input_data):
     if status >= 400:
         try:
             err_data = json.loads(decoded)
-            code = err_data.get("code") or err_data.get("__type", "ServiceException")
+            code = (err_data.get("code") or err_data.get("__type")
+                    or resp_headers.get("x-amzn-errortype", "ServiceException").split(":")[0])
             msg = err_data.get("message") or err_data.get("Message") or decoded
             raise _ExecutionError(_prefix_sdk_error(service_name, code), msg)
         except _ExecutionError:
