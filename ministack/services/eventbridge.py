@@ -2786,9 +2786,11 @@ def _events_may_assume(role, rule):
     )
 
     try:
-        statements = json.loads(role.get("AssumeRolePolicyDocument") or "{}").get("Statement", [])
+        doc = json.loads(role.get("AssumeRolePolicyDocument") or "{}")
+        statements = doc.get("Statement", [])
     except (ValueError, AttributeError):
         return False
+    variables = doc.get("Version") == "2012-10-17"
     ctx = EvalContext(
         principal_arn="events.amazonaws.com",
         principal_type="Service",
@@ -2814,7 +2816,7 @@ def _events_may_assume(role, rule):
                 "sts:AssumeRole", [actions] if isinstance(actions, str) else actions,
                 [not_actions] if isinstance(not_actions, str) else not_actions):
             continue
-        if not _conditions_met(stmt.get("Condition") or {}, ctx):
+        if not _conditions_met(stmt.get("Condition") or {}, ctx, variables):
             continue
         if stmt.get("Effect") == "Deny":
             return False

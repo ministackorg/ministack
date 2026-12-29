@@ -7,12 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Cognito — client ID metadata documents** — a `client_id` that is the https address of a metadata document, as MCP clients such as Claude send, now signs in through managed login and gets, refreshes and revokes tokens. `CreateCIMDPolicy`, the other six CIMD operations and `AWS::Cognito::CIMDPolicy` name the addresses a pool accepts and the app client they use. The discovery document now lists `none`. Contributed by @toby6578.
+- **Cognito — `USER_AUTH`** — `InitiateAuth` and `AdminInitiateAuth` refused the flow. They now offer `PASSWORD` and `PASSWORD_SRP` in a `SELECT_CHALLENGE` or start the `PREFERRED_CHALLENGE`, with the errors and one-time sessions of AWS (us-east-1, 2026-12-28). `EMAIL_OTP` and `SMS_OTP` are not offered. Contributed by @davidarnarsson.
+- **S3 — bucket inventory configuration** — `PutBucketInventoryConfiguration`, `GetBucketInventoryConfiguration`, `DeleteBucketInventoryConfiguration` and `ListBucketInventoryConfigurations`, with 100 configurations a page, 1,000 a bucket and the errors of AWS (us-west-2). Before, the delete removed an empty bucket itself and the put could create one. The configuration is stored only: no inventory report is delivered. Contributed by @yyoungjin.
+
 ### Fixed
+- **Cognito — SRP sign-in of a disabled user** — a user disabled after `USER_SRP_AUTH` started could still finish it. The right proof now answers "User is disabled.". A client with `PreventUserExistenceErrors=ENABLED` gets the challenge first, as on AWS (us-east-1, 2026-12-29). Contributed by @davidarnarsson.
+- **Cognito — password sign-in of a user without a password** — any password signed in a federated user or another one with no password. `USER_PASSWORD_AUTH`, `ADMIN_USER_PASSWORD_AUTH` and `USER_SRP_AUTH` now answer `InvalidParameterException` "Invalid input given", as on AWS (us-east-1, 2026-12-28). Contributed by @davidarnarsson.
 - **CloudFormation — EventBridge Scheduler stacks** — a stack reported success for a schedule that Scheduler refused, took over an existing schedule or group of the same name and deleted it with the stack. Such stacks now fail with AWS's messages, and so do a missing `Target`, `ScheduleExpression` or `FlexibleTimeWindow`, a changed `GroupName` and `ActionAfterCompletion`, which AWS doesn't support there. `KmsKeyArn` is applied, and an update resets what the template no longer sets. Contributed by @jankreimeier.
 - **ELBv2 — WebSocket upgrades through an Application Load Balancer** — an upgrade got an empty 403 and never reached the listener's rules. It is now forwarded to the target like any other request, over TLS for an HTTPS target group, and frames go both ways. Contributed by @kharabasz.
 - **Lambda — event filters** — some event source mapping filters silently dropped records or let the wrong ones through. For example, a filter for items without a `deletedAt` attribute never invoked the function, and `$or`, `equals-ignore-case` and array values never matched. Filters now follow the same rules as EventBridge patterns, as on AWS. Contributed by @antonie-popovic.
-### Added
-- **S3 — bucket inventory configuration** — `PutBucketInventoryConfiguration`, `GetBucketInventoryConfiguration`, `DeleteBucketInventoryConfiguration` and `ListBucketInventoryConfigurations`, with 100 configurations a page, 1,000 a bucket and the errors of AWS (us-west-2). Before, the delete removed an empty bucket itself and the put could create one. The configuration is stored only: no inventory report is delivered. Contributed by @yyoungjin.
+- **IAM — policy variables, `aws:UserAgent` and `aws:ViaAWSService`** — with `AUTH=true`, `${...}` policy variables were never expanded and both keys were missing, so statements using them never matched. Variables now resolve in `Resource`, `NotResource` and string and ARN condition values of `2012-10-17` policies, with defaults and `${*}`, `${?}`, `${$}`. Both keys are set on every request.
 
 ## [1.6.5] — 2026-12-28
 

@@ -14831,6 +14831,71 @@ Outputs:
             cognito_idp.describe_user_pool(UserPoolId=first["PoolB"])
 
 
+def test_cfn_cognito_cimd_policy(cfn, cognito_idp):
+    """Ref is "{UserPoolId}|{CIMDPolicyId}" and GetAtt CIMDPolicyId the id. The app client, name, patterns and cache
+    duration update in place, a removed CacheDuration goes back to the default, a new UserPoolId replaces the policy,
+    and a pattern another policy has fails the stack (measured on AWS, eu-west-2, 2026-12-28)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-cimd-{suffix}"
+
+    def template(**policies):
+        resources = {"PoolA": {"Type": "AWS::Cognito::UserPool", "Properties": {"UserPoolName": f"cfn-cimd-a-{suffix}"}},
+                     "PoolB": {"Type": "AWS::Cognito::UserPool", "Properties": {"UserPoolName": f"cfn-cimd-b-{suffix}"}}}
+        for client, pool in (("ClientA", "PoolA"), ("OtherA", "PoolA"), ("ClientB", "PoolB")):
+            resources[client] = {"Type": "AWS::Cognito::UserPoolClient", "Properties": {"UserPoolId": {"Ref": pool}}}
+        outputs = {name: {"Value": {"Ref": name}} for name in resources}
+        for name, (pool, client, properties) in policies.items():
+            resources[name] = {"Type": "AWS::Cognito::CIMDPolicy", "Properties": {
+                "UserPoolId": {"Ref": pool}, "ClientId": {"Ref": client}, "PolicyName": "claude",
+                "URLPatterns": ["https://a.example.com/client.json"], **properties}}
+            outputs[f"{name}Ref"] = {"Value": {"Ref": name}}
+            outputs[f"{name}Id"] = {"Value": {"Fn::GetAtt": [name, "CIMDPolicyId"]}}
+        return json.dumps({"Resources": resources, "Outputs": outputs})
+
+    def settle(status):
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == status, stack.get("StackStatusReason")
+        return {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+
+    def update(status="UPDATE_COMPLETE", **policies):
+        cfn.update_stack(StackName=stack_name, TemplateBody=template(**policies))
+        return settle(status)
+
+    def policy(outputs, pool="PoolA"):
+        return cognito_idp.describe_cimd_policy(
+            UserPoolId=outputs[pool], CIMDPolicyId=outputs["PolicyId"])["CIMDPolicy"]
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template(Policy=("PoolA", "ClientA", {"CacheDuration": "90000"})))
+    try:
+        first = settle("CREATE_COMPLETE")
+        assert first["PolicyRef"] == f"{first['PoolA']}|{first['PolicyId']}"
+        created = policy(first)
+        assert (created["ClientId"], created["CacheDuration"]) == (first["ClientA"], 90000)
+
+        patterns = ["https://a.example.com/client.json", "https://b.example.com/*"]
+        changed = ("PoolA", "OtherA", {"PolicyName": "renamed", "URLPatterns": patterns})
+        second = update(Policy=changed)
+        assert second["PolicyRef"] == first["PolicyRef"]
+        updated = policy(second)
+        assert (updated["ClientId"], updated["PolicyName"], updated["CacheDuration"], updated["URLPatterns"]) == (
+            first["OtherA"], "renamed", 86400, patterns)
+
+        update("UPDATE_ROLLBACK_COMPLETE", Policy=changed, Clash=("PoolA", "ClientA", {"URLPatterns": patterns[1:]}))
+        reasons = [e.get("ResourceStatusReason", "") for e in cfn.describe_stack_events(StackName=stack_name)["StackEvents"]]
+        assert any(f"CIMD policy {first['PolicyId']} already uses one or more of these URL patterns" in r for r in reasons)
+
+        moved = update(Policy=("PoolB", "ClientB", {}))
+        assert moved["PolicyId"] != first["PolicyId"]
+        assert policy(moved, "PoolB")["ClientId"] == moved["ClientB"]
+        assert cognito_idp.list_cimd_policies(UserPoolId=first["PoolA"])["CIMDPolicies"] == []
+
+        update()
+        assert cognito_idp.list_cimd_policies(UserPoolId=first["PoolB"])["CIMDPolicies"] == []
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
 def test_cfn_cognito_user_pool_group(cfn, cognito_idp):
     """CFN AWS::Cognito::UserPoolGroup creates a group whose Ref resolves to
     its GroupName, matching real AWS, and admin_add_user_to_group can then
