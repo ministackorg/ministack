@@ -9661,6 +9661,40 @@ def test_rds_mysql_applies_db_parameter_group(rds):
         rds.delete_db_parameter_group(DBParameterGroupName=group)
 
 
+@pytest.mark.data_plane
+@pytest.mark.parametrize("value, wal_level", [("1", "logical"), (None, "replica")])
+def test_rds_aurora_postgresql_applies_logical_replication(rds, value, wal_level):
+    name = f"logical-{uuid.uuid4().hex[:8]}"
+    rds.create_db_cluster_parameter_group(
+        DBClusterParameterGroupName=name, DBParameterGroupFamily="aurora-postgresql17", Description="test")
+    try:
+        if value:
+            rds.modify_db_cluster_parameter_group(DBClusterParameterGroupName=name, Parameters=[
+                {"ParameterName": "rds.logical_replication", "ParameterValue": value,
+                 "ApplyMethod": "pending-reboot"}])
+        rds.create_db_cluster(
+            DBClusterIdentifier=name, Engine="aurora-postgresql", EngineVersion="17.4",
+            MasterUsername="admin", MasterUserPassword=PASSWORD, DatabaseName=DATABASE,
+            DBClusterParameterGroupName=name)
+        rds.create_db_instance(
+            DBInstanceIdentifier=name, DBClusterIdentifier=name, Engine="aurora-postgresql",
+            DBInstanceClass="db.t4g.medium")
+        endpoint = _wait_for_instance(rds, name, timeout=180)["Endpoint"]
+        with contextlib.closing(_pg_connect(endpoint)) as conn, conn.cursor() as cursor:
+            conn.autocommit = True
+            cursor.execute("SELECT current_setting('wal_level')")
+            assert cursor.fetchone() == (wal_level,)
+            if value:
+                cursor.execute("SELECT lsn::text FROM pg_create_logical_replication_slot('example', 'test_decoding')")
+                assert cursor.fetchone()[0]
+    finally:
+        with contextlib.suppress(ClientError):
+            rds.delete_db_instance(DBInstanceIdentifier=name, SkipFinalSnapshot=True)
+        with contextlib.suppress(ClientError):
+            rds.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
+        rds.delete_db_cluster_parameter_group(DBClusterParameterGroupName=name)
+
+
 @contextlib.contextmanager
 def _live_cluster(rds, engine_version=None):
     suffix = uuid.uuid4().hex[:10]
