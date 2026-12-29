@@ -4395,12 +4395,45 @@ def _iot_topic_rule_delete(physical_id, props):
 # --- EventBridge Scheduler (AWS::Scheduler::Schedule) ---
 
 
-def _scheduler_check(props):
-    """Fail the resource for a time zone, expression, enum value or dead-letter queue ARN that AWS refuses."""
+# The resource's properties. AWS's schema has no ActionAfterCompletion.
+_SCHEDULE_PROPERTIES = frozenset({
+    "Description", "EndDate", "FlexibleTimeWindow", "GroupName", "KmsKeyArn", "Name", "ScheduleExpression",
+    "ScheduleExpressionTimezone", "StartDate", "State", "Target",
+})
+
+
+def scheduler_schedule_schema_errors(props, creating):
+    """(path, reason) for each unsupported or missing AWS::Scheduler::Schedule property. In an update,
+    AWS leaves an unsupported one to the resource itself, see ``_scheduler_schedule_update``."""
+    errors = [(key, f"Unsupported property [{key}]") for key in props if creating and key not in _SCHEDULE_PROPERTIES]
+    errors += [("", f"Required property [{key}] not found")
+               for key in ("FlexibleTimeWindow", "ScheduleExpression", "Target") if key not in props]
+    if isinstance(props.get("Target"), dict):
+        errors += [("Target", f"Required property [{key}] not found")
+                   for key in ("Arn", "RoleArn") if key not in props["Target"]]
+    return errors
+
+
+def scheduler_schedule_name_conflict(name, group):
+    """The NAME_CONFLICT_VALIDATION message for a schedule that already exists, or None."""
     import ministack.services.scheduler as _sched
-    invalid = _sched._constraint_error(props) or _sched._expression_error(props)
-    if invalid:
-        raise ValueError(json.loads(invalid[2])["Message"])
+    if f"{group}/{name}" not in _sched._schedules:
+        return None
+    return f"Resource of type 'AWS::Scheduler::Schedule' with identifier '{name}' already exists."
+
+
+def _scheduler_raise_for(resp, resource_type, name):
+    """Fail the resource with the handler's message for a Scheduler error (AWS capture)."""
+    if resp is None or resp[0] < 400:
+        return
+    body = json.loads(resp[2])
+    identifier = f"Resource of type '{resource_type}' with identifier '{name}'"
+    if body["__type"] == "ConflictException":
+        raise _eb_archive_handler_error(f"{identifier} already exists.", "AlreadyExists")
+    if body["__type"] == "ResourceNotFoundException":
+        raise _eb_archive_handler_error(f"{identifier} was not found.", "NotFound")
+    raise _eb_archive_handler_error(
+        _sdk_error(f"Invalid request provided: {body['Message']}", "Scheduler", resp[0]))
 
 
 def _scheduler_dates(props):
@@ -4420,25 +4453,19 @@ def _scheduler_dates(props):
     return dates
 
 
+def _scheduler_schedule_apply(operation, name, props):
+    """Send a template's properties to CreateSchedule or UpdateSchedule."""
+    import ministack.services.scheduler as _sched
+    body = {k: v for k, v in props.items() if k != "Name"}
+    body.update(_scheduler_dates(props))
+    _scheduler_raise_for(_sched._constraint_error(body) or operation(name, body), "AWS::Scheduler::Schedule", name)
+    return name, {"Arn": _sched._schedule_arn(props.get("GroupName", "default"), name)}
+
+
 def _scheduler_schedule_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
-    group = props.get("GroupName", "default")
-    _scheduler_check(props)
-    _sched._ensure_default_group()
-    body = {
-        "ScheduleExpression": props.get("ScheduleExpression", "rate(1 hour)"),
-        "ScheduleExpressionTimezone": props.get("ScheduleExpressionTimezone"),
-        "FlexibleTimeWindow": props.get("FlexibleTimeWindow", {"Mode": "OFF"}),
-        "Target": props.get("Target", {"Arn": "arn:aws:lambda:us-east-1:000000000000:function:noop", "RoleArn": "arn:aws:iam::000000000000:role/noop"}),
-        "GroupName": group,
-        "State": props.get("State", "ENABLED"),
-        "Description": props.get("Description", ""),
-        **_scheduler_dates(props),
-    }
-    _sched._create_schedule(name, body)
-    arn = _sched._schedule_arn(group, name)
-    return name, {"Arn": arn}
+    return _scheduler_schedule_apply(_sched._create_schedule, name, props)
 
 
 def _scheduler_schedule_delete(physical_id, props):
@@ -4453,7 +4480,8 @@ def _scheduler_schedule_delete(physical_id, props):
 def _scheduler_group_create(logical_id, props, stack_name):
     import ministack.services.scheduler as _sched
     name = props.get("Name") or _physical_name(stack_name, logical_id, max_len=64)
-    _sched._create_schedule_group(name, {"Tags": props.get("Tags", [])})
+    _scheduler_raise_for(_sched._create_schedule_group(name, {"Tags": props.get("Tags", [])}),
+                         "AWS::Scheduler::ScheduleGroup", name)
     arn = _sched._group_arn(name)
     return name, {"Arn": arn}
 
@@ -16156,24 +16184,18 @@ def _r53_record_set_update(physical_id, old_props, new_props, stack_name):
     return new_rs["Name"], {"Name": new_rs["Name"]}
 
 
-def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name):
+def _scheduler_schedule_update(physical_id, old_props, new_props, stack_name, logical_id=None):
+    """Name replaces. Anything else is an UpdateSchedule, which resets what the template leaves out and
+    doesn't find the schedule under another GroupName (AWS capture)."""
     import ministack.services.scheduler as _sched
+    extra = [key for key in new_props if key not in _SCHEDULE_PROPERTIES]
+    if extra:
+        raise ValueError(f"Properties validation failed for resource {logical_id or physical_id} with message:\n"
+                         + "\n".join(f"#: extraneous key [{key}] is not permitted" for key in extra))
     new_name = new_props.get("Name")
     if new_name and new_name != physical_id:
-        return _scheduler_schedule_create(physical_id, new_props, stack_name)
-    group = new_props.get("GroupName", old_props.get("GroupName", "default"))
-    key = f"{group}/{physical_id}"
-    schedule = _sched._schedules.get(key)
-    if schedule is None:
-        return _scheduler_schedule_create(physical_id, new_props, stack_name)
-    _scheduler_check(new_props)
-    changes = {prop: new_props[prop] for prop in ("ScheduleExpression", "FlexibleTimeWindow", "Target",
-                                                  "State", "Description") if prop in new_props}
-    changes["ScheduleExpressionTimezone"] = new_props.get("ScheduleExpressionTimezone") or "UTC"
-    changes.update(_scheduler_dates(new_props))
-    _sched._forget_last_run_if_moved(key, schedule, {**schedule, **changes})
-    schedule.update(changes)
-    return physical_id, {"Arn": _sched._schedule_arn(group, physical_id)}
+        return _scheduler_schedule_create(logical_id or physical_id, new_props, stack_name)
+    return _scheduler_schedule_apply(_sched._update_schedule, physical_id, new_props)
 
 
 # --- Amazon Location (AWS::Location::Tracker) ---
@@ -17612,7 +17634,12 @@ _RESOURCE_HANDLERS = {
         "delete": _cognito_identity_pool_principal_tag_delete,
     },
     # EventBridge Scheduler
-    "AWS::Scheduler::Schedule": {"create": _scheduler_schedule_create, "update": _scheduler_schedule_update, "delete": _scheduler_schedule_delete},
+    "AWS::Scheduler::Schedule": {
+        "create": _scheduler_schedule_create,
+        "update": _scheduler_schedule_update,
+        "update_with_logical_id": True,
+        "delete": _scheduler_schedule_delete,
+    },
     "AWS::Scheduler::ScheduleGroup": {
         "create": _scheduler_group_create,
         "update": _scheduler_group_update,
