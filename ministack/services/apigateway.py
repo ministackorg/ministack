@@ -120,16 +120,11 @@ async def _urlopen_async(request_or_url, timeout_seconds: float):
     return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds)
 
 
-class _AnyStatus(urllib.request.HTTPErrorProcessor):
-    """Hands back every response as it came: no exception for an error status, no redirect followed."""
-
-    def http_response(self, request, response):
-        return response
-
-    https_response = http_response
-
-
-_http_proxy_opener = urllib.request.build_opener(_AnyStatus)
+# Built by hand to leave out urllib's redirect and error handlers: every backend response comes back as it is.
+_http_proxy_opener = urllib.request.OpenerDirector()
+for _handler in (urllib.request.ProxyHandler, urllib.request.HTTPHandler, urllib.request.HTTPSHandler,
+                 urllib.request.UnknownHandler):
+    _http_proxy_opener.add_handler(_handler())
 
 
 def _open_http_proxy(request, timeout_seconds: float):
