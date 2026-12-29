@@ -5457,7 +5457,7 @@ def _dispatch_aws_sdk_rest_json(service_info, service_name, action, input_data):
         try:
             err_data = json.loads(decoded)
             code = (err_data.get("code") or err_data.get("__type")
-                    or resp_headers.get("x-amzn-errortype", "ServiceException").split(":")[0])
+                    or _error_type_header(resp_headers, "ServiceException"))
             msg = err_data.get("message") or err_data.get("Message") or decoded
             raise _ExecutionError(_prefix_sdk_error(service_name, code), msg)
         except _ExecutionError:
@@ -5904,10 +5904,15 @@ def _format_opensearch_output(value):
     }
 
 
+def _error_type_header(resp_headers, default):
+    """The error code in x-amzn-errortype, without the ':<namespace>' suffix AWS may append."""
+    lower_headers = {k.lower(): v for k, v in (resp_headers or {}).items()}
+    return lower_headers.get("x-amzn-errortype", default).split(":")[0]
+
+
 def _parse_opensearch_error(resp_headers, decoded):
     """Extract (code, message) from an OpenSearch REST error response."""
-    lower_headers = {k.lower(): v for k, v in (resp_headers or {}).items()}
-    fallback_code = lower_headers.get("x-amzn-errortype", "OpenSearchException")
+    fallback_code = _error_type_header(resp_headers, "OpenSearchException")
     try:
         err_data = json.loads(decoded)
     except Exception:
