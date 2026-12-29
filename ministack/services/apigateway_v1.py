@@ -2766,7 +2766,8 @@ async def _execute_in_scope(
         )
     elif int_type in ("HTTP_PROXY", "HTTP"):
         return await _invoke_http_proxy_v1(
-            integration, path, method, headers, body, query_params, path_params
+            integration, path, method, headers, body, query_params, path_params,
+            api_id=api_id, request_id=request["request_id"],
         )
     elif int_type == "MOCK":
         return _invoke_mock_v1(integration)
@@ -3664,8 +3665,56 @@ async def _invoke_sns_v1(
         integration, backend_status, backend_text, accept, params_map, vtl_context)
 
 
-async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None):
+class _AnyStatusProcessor(urllib.request.HTTPErrorProcessor):
+    """Hands back every backend status as it is: no redirect is followed and no 4xx or 5xx raises."""
+
+    def http_response(self, request, response):
+        return response
+
+    https_response = http_response
+
+
+_http_proxy_opener = urllib.request.build_opener(_AnyStatusProcessor)
+
+
+def _open_http_proxy(req, timeout_seconds):
+    with _http_proxy_opener.open(req, timeout=timeout_seconds) as resp:
+        # A repeated header, such as Set-Cookie, keeps all its values as a list.
+        headers = {name: values[0] if len(values := resp.headers.get_all(name)) == 1 else values
+                   for name in resp.headers}
+        return resp.status, headers, resp.read()
+
+
+# Backend response headers the gateway answers with its own value; the backend's comes back as x-amzn-Remapped-*.
+_REMAPPED_PROXY_HEADERS = {"connection", "content-length", "date", "x-amzn-requestid"}
+# Backend response headers not returned: its connection's, the ones that would clash with the gateway's own,
+# and Server and WWW-Authenticate, whose names on AWS are not known.
+_DROPPED_PROXY_HEADERS = {"keep-alive", "server", "trailer", "transfer-encoding", "upgrade", "www-authenticate",
+                          "x-amz-apigw-id"}
+
+
+def _http_proxy_response_headers(backend_headers, request_id):
+    """The client's response headers for an HTTP_PROXY integration's backend response."""
+    out = {
+        "Content-Type": "application/json",
+        "x-amzn-requestid": request_id,
+        "x-amz-apigw-id": base64.b64encode(secrets.token_bytes(11)).decode(),
+    }
+    for name, value in backend_headers.items():
+        lower_name = name.lower()
+        if lower_name in _REMAPPED_PROXY_HEADERS or lower_name.startswith("x-amzn-remapped-"):
+            out[f"x-amzn-Remapped-{name}"] = value
+        elif lower_name == "content-type":
+            out["Content-Type"] = value
+        elif lower_name not in _DROPPED_PROXY_HEADERS:
+            out[name] = value
+    return out
+
+
+async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_params, path_params=None,
+                                *, api_id=None, request_id=None):
     """Forward a request to an HTTP backend."""
+    is_proxy = integration.get("type") == "HTTP_PROXY"
     uri = integration.get("uri", "")
     req_params = integration.get("requestParameters", {})
     path_params = path_params or {}
@@ -3702,9 +3751,23 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
     for k, v in headers.items():
         if k.lower() not in ("host", "content-length"):
             req.add_header(k, v)
+    if is_proxy:
+        for dest, src in req_params.items():
+            if dest.startswith("integration.request.header.") and re.fullmatch(r"'.*'", str(src)):
+                req.add_header(dest[len("integration.request.header."):], src[1:-1])
+        req.add_header("x-amzn-apigateway-api-id", api_id)
+        # Request stores its header names capitalized.
+        if not req.has_header("User-agent"):
+            req.add_header("User-Agent", f"AmazonAPIGateway_{api_id}")
+        if not req.has_header("X-amzn-trace-id"):
+            req.add_header("X-Amzn-Trace-Id", f"Root=1-{int(time.time()):08x}-{secrets.token_hex(12)}")
     # timeoutInMillis bounds the whole call, not each read.
     timeout_seconds = _integration_timeout_seconds(integration)
     try:
+        if is_proxy:
+            status, resp_headers_raw, resp_body = await asyncio.wait_for(
+                asyncio.to_thread(_open_http_proxy, req, timeout_seconds), timeout_seconds)
+            return status, _http_proxy_response_headers(resp_headers_raw, request_id), resp_body
         status, resp_headers_raw, resp_body = await asyncio.wait_for(
             _urlopen_async(req, timeout_seconds), timeout_seconds)
         resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}

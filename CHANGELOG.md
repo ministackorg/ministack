@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **API Gateway — REST API `HTTP_PROXY` headers** — only the backend's `Content-Type` reached the client, and redirects were followed. Every backend status now comes back with its headers, `Date`, `Connection`, `Content-Length` and `x-amzn-RequestId` renamed to `x-amzn-Remapped-*`. The backend now receives `x-amzn-apigateway-api-id`, `X-Amzn-Trace-Id`, a default `User-Agent` and fixed `integration.request.header.*` values. Contributed by @hiddengearz.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
