@@ -3665,16 +3665,11 @@ async def _invoke_sns_v1(
         integration, backend_status, backend_text, accept, params_map, vtl_context)
 
 
-class _AnyStatusProcessor(urllib.request.HTTPErrorProcessor):
-    """Hands back every backend status as it is: no redirect is followed and no 4xx or 5xx raises."""
-
-    def http_response(self, request, response):
-        return response
-
-    https_response = http_response
-
-
-_http_proxy_opener = urllib.request.build_opener(_AnyStatusProcessor)
+# Built by hand to leave out urllib's redirect and error handlers: every backend response comes back as it is.
+_http_proxy_opener = urllib.request.OpenerDirector()
+for _handler in (urllib.request.ProxyHandler, urllib.request.HTTPHandler, urllib.request.HTTPSHandler,
+                 urllib.request.UnknownHandler):
+    _http_proxy_opener.add_handler(_handler())
 
 
 def _open_http_proxy(req, timeout_seconds):
