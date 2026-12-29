@@ -12751,6 +12751,244 @@ def test_cfn_scheduler_schedule_start_and_end_dates(cfn, scheduler):
         _delete_cfn_test_stack(cfn, stack_name)
 
 
+class _ScheduleStack:
+    """A stack with one AWS::Scheduler::Schedule, R, and what became of it."""
+
+    def __init__(self, cfn, scheduler, name):
+        self.cfn, self.scheduler, self.name, self.seen = cfn, scheduler, name, set()
+
+    def deploy(self, **changes):
+        """Create or update the stack. Returns its status and the failure reason of the resource or, if none
+        failed, of the stack. A property set to None is left out of the template."""
+        props = {"Name": self.name, "ScheduleExpression": "rate(1 hour)", "FlexibleTimeWindow": {"Mode": "OFF"},
+                 "State": "DISABLED", "Target": {"Arn": "arn:aws:sqs:us-east-1:000000000000:none",
+                                                 "RoleArn": "arn:aws:iam::000000000000:role/test"}, **changes}
+        resource = {"Type": "AWS::Scheduler::Schedule", "Properties": {k: v for k, v in props.items() if v is not None}}
+        return self.deploy_resource(resource)
+
+    def deploy_resource(self, resource):
+        operation = self.cfn.update_stack if self.seen else self.cfn.create_stack
+        operation(StackName=self.name, TemplateBody=json.dumps({"Resources": {"R": resource}}))
+        status = _wait_stack(self.cfn, self.name)["StackStatus"]
+        events = [e for e in self.cfn.describe_stack_events(StackName=self.name)["StackEvents"]
+                  if e["EventId"] not in self.seen]
+        self.seen.update(e["EventId"] for e in events)
+        failed = {e["LogicalResourceId"]: e["ResourceStatusReason"] for e in events
+                  if e["ResourceStatus"] in ("CREATE_FAILED", "UPDATE_FAILED")}
+        return status, failed.get("R") or failed.get(self.name)
+
+    def schedule(self, name=None, group="default"):
+        try:
+            return self.scheduler.get_schedule(Name=name or self.name, GroupName=group)
+        except self.scheduler.exceptions.ResourceNotFoundException:
+            return None
+
+
+@pytest.fixture
+def schedule_stack(cfn, scheduler):
+    stack = _ScheduleStack(cfn, scheduler, f"cfn-sched-{_uuid_mod.uuid4().hex[:8]}")
+    yield stack
+    _delete_cfn_test_stack(cfn, stack.name)
+    for schedule in scheduler.list_schedules(NamePrefix=stack.name)["Schedules"]:
+        scheduler.delete_schedule(Name=schedule["Name"], GroupName=schedule["GroupName"])
+
+
+@pytest.fixture
+def schedule_group(scheduler):
+    name = f"cfn-sched-group-{_uuid_mod.uuid4().hex[:8]}"
+    scheduler.create_schedule_group(Name=name)
+    yield name
+    scheduler.delete_schedule_group(Name=name)
+
+
+def _schedule_handler_reason(message, code):
+    return re.compile(r'Resource handler returned message: "' + message
+                      + rf'" \(RequestToken: [0-9a-f-]{{36}}, HandlerErrorCode: {code}\)')
+
+
+def _schedule_not_found(name):
+    return _schedule_handler_reason(
+        rf"Resource of type 'AWS::Scheduler::Schedule' with identifier '{name}' was not found\.", "NotFound")
+
+
+_SCHEDULE_AT_YESTERDAY = _schedule_handler_reason(
+    r"Invalid request provided: Invalid Schedule Expression at\(yesterday\)\. \(Service: Scheduler, "
+    r"Status Code: 400, Request ID: [0-9a-f-]{36}\) \(SDK Attempt Count: 1\)", "InvalidRequest")
+
+
+def _create_schedule_outside(scheduler, name, group="default"):
+    scheduler.create_schedule(
+        Name=name, GroupName=group, Description="not from the stack", ScheduleExpression="rate(1 hour)",
+        FlexibleTimeWindow={"Mode": "OFF"}, State="DISABLED",
+        Target={"Arn": "arn:aws:sqs:us-east-1:000000000000:none", "RoleArn": "arn:aws:iam::000000000000:role/test"})
+
+
+# The stack results in the tests below were observed on AWS (us-east-1, 2026-12-28).
+
+
+def test_cfn_scheduler_schedule_the_service_refuses_fails_the_stack(schedule_stack):
+    status, reason = schedule_stack.deploy(GroupName="cfn-sched-missing")
+    assert status == "ROLLBACK_COMPLETE"
+    assert _schedule_not_found(schedule_stack.name).fullmatch(reason)
+
+
+def test_cfn_scheduler_schedule_invalid_expression_fails_create_and_update(cfn, scheduler, schedule_stack):
+    assert schedule_stack.deploy()[0] == "CREATE_COMPLETE"
+    status, reason = schedule_stack.deploy(ScheduleExpression="at(yesterday)")
+    assert status == "UPDATE_ROLLBACK_COMPLETE"
+    assert _SCHEDULE_AT_YESTERDAY.fullmatch(reason)
+    assert schedule_stack.schedule()["ScheduleExpression"] == "rate(1 hour)"
+    other = _ScheduleStack(cfn, scheduler, f"{schedule_stack.name}-new")
+    try:
+        status, reason = other.deploy(ScheduleExpression="at(yesterday)")
+        assert status == "ROLLBACK_COMPLETE"
+        assert _SCHEDULE_AT_YESTERDAY.fullmatch(reason)
+    finally:
+        _delete_cfn_test_stack(cfn, other.name)
+
+
+@pytest.mark.parametrize("change, path, reason", [
+    ({"Target": {"Arn": "arn:aws:sqs:us-east-1:000000000000:none"}}, "/Target", "Required property [RoleArn] not found"),
+    ({"Target": None}, "", "Required property [Target] not found"),
+    ({"ScheduleExpression": None}, "", "Required property [ScheduleExpression] not found"),
+    ({"FlexibleTimeWindow": None}, "", "Required property [FlexibleTimeWindow] not found"),
+    ({"ActionAfterCompletion": "DELETE"}, "/ActionAfterCompletion", "Unsupported property [ActionAfterCompletion]"),
+])
+def test_cfn_scheduler_schedule_early_validation_fails_create_stack(cfn, schedule_stack, change, path, reason):
+    """AWS's validation errors themselves were not captured; the reasons follow AWS::Events::Archive's."""
+    assert schedule_stack.deploy(**change) == ("ROLLBACK_COMPLETE", _VALIDATION_FAILED_ONE)
+    assert _cfn_validation_events(cfn, StackName=schedule_stack.name) == [
+        ("CREATE_STACK", "R", "PROPERTY_VALIDATION", f"/Resources/R/Properties{path}", reason)]
+    assert schedule_stack.schedule() is None
+
+
+def test_cfn_scheduler_schedule_update_refuses_schema_errors(schedule_stack):
+    """An update checks a missing property before it starts, and an unsupported one at the resource."""
+    assert schedule_stack.deploy()[0] == "CREATE_COMPLETE"
+    assert schedule_stack.deploy(Target={"Arn": "arn:aws:sqs:us-east-1:000000000000:none"}) == (
+        "UPDATE_ROLLBACK_COMPLETE", _VALIDATION_FAILED_ONE)
+    assert schedule_stack.deploy(ActionAfterCompletion="DELETE") == (
+        "UPDATE_ROLLBACK_COMPLETE", "Properties validation failed for resource R with message:\n"
+                                    "#: extraneous key [ActionAfterCompletion] is not permitted")
+    assert schedule_stack.schedule()["Target"]["RoleArn"] == "arn:aws:iam::000000000000:role/test"
+
+
+def test_cfn_scheduler_schedule_leaves_an_existing_schedule_alone(cfn, scheduler, schedule_stack):
+    """Neither the failed create nor deleting its stack touches the schedule that has the name."""
+    _create_schedule_outside(scheduler, schedule_stack.name)
+    assert schedule_stack.deploy() == ("ROLLBACK_COMPLETE", _VALIDATION_FAILED_ONE)
+    assert _cfn_validation_events(cfn, StackName=schedule_stack.name) == [
+        ("CREATE_STACK", "R", "NAME_CONFLICT_VALIDATION", "/Resources/R",
+         f"Resource of type 'AWS::Scheduler::Schedule' with identifier '{schedule_stack.name}' already exists.")]
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    assert schedule_stack.schedule()["Description"] == "not from the stack"
+
+
+def test_cfn_scheduler_schedule_without_a_name_has_no_name_conflict(scheduler, schedule_stack):
+    _create_schedule_outside(scheduler, "None")
+    try:
+        assert schedule_stack.deploy(Name=None)[0] == "CREATE_COMPLETE"
+    finally:
+        scheduler.delete_schedule(Name="None")
+
+
+def test_cfn_scheduler_schedule_needs_a_role_for_a_target_in_the_stack(cfn, schedule_stack):
+    """A reference in Target.Arn doesn't hide the missing RoleArn, on create or update."""
+    def template(**target):
+        return json.dumps({"Resources": {
+            "Q": {"Type": "AWS::SQS::Queue"},
+            "R": {"Type": "AWS::Scheduler::Schedule", "Properties": {
+                "Name": schedule_stack.name, "ScheduleExpression": "rate(1 hour)", "State": "DISABLED",
+                "FlexibleTimeWindow": {"Mode": "OFF"},
+                "Target": {"Arn": {"Fn::GetAtt": ["Q", "Arn"]}, **target}}}}})
+
+    role = "arn:aws:iam::000000000000:role/test"
+    cfn.create_stack(StackName=schedule_stack.name, TemplateBody=template(RoleArn=role))
+    assert _wait_stack(cfn, schedule_stack.name)["StackStatus"] == "CREATE_COMPLETE"
+    cfn.update_stack(StackName=schedule_stack.name, TemplateBody=template())
+    assert _wait_stack(cfn, schedule_stack.name)["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+    assert schedule_stack.schedule()["Target"]["RoleArn"] == role
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    cfn.create_stack(StackName=schedule_stack.name, TemplateBody=template())
+    assert _wait_stack(cfn, schedule_stack.name)["StackStatus"] == "ROLLBACK_COMPLETE"
+    assert _cfn_validation_events(cfn, StackName=schedule_stack.name) == [
+        ("CREATE_STACK", "R", "PROPERTY_VALIDATION", "/Resources/R/Properties/Target",
+         "Required property [RoleArn] not found")]
+
+
+def test_cfn_scheduler_schedule_renamed_to_an_existing_schedule(cfn, scheduler, schedule_stack):
+    taken = f"{schedule_stack.name}-taken"
+    _create_schedule_outside(scheduler, taken)
+    assert schedule_stack.deploy()[0] == "CREATE_COMPLETE"
+    status, reason = schedule_stack.deploy(Name=taken)
+    assert status == "UPDATE_ROLLBACK_COMPLETE"
+    assert _schedule_handler_reason(
+        rf"Resource of type 'AWS::Scheduler::Schedule' with identifier '{taken}' already exists\.",
+        "AlreadyExists").fullmatch(reason)
+    assert schedule_stack.schedule()
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    assert schedule_stack.schedule() is None
+    assert schedule_stack.schedule(taken)["Description"] == "not from the stack"
+
+
+def test_cfn_scheduler_group_leaves_an_existing_group_alone(cfn, scheduler, schedule_stack, schedule_group):
+    status, reason = schedule_stack.deploy_resource(
+        {"Type": "AWS::Scheduler::ScheduleGroup", "Properties": {"Name": schedule_group}})
+    assert status == "ROLLBACK_COMPLETE"
+    assert _schedule_handler_reason(
+        rf"Resource of type 'AWS::Scheduler::ScheduleGroup' with identifier '{schedule_group}' already exists\.",
+        "AlreadyExists").fullmatch(reason)
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    assert scheduler.get_schedule_group(Name=schedule_group)["State"] == "ACTIVE"
+
+
+def test_cfn_scheduler_schedule_update_resets_what_the_template_drops(schedule_stack):
+    key = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000"
+    assert schedule_stack.deploy(KmsKeyArn=key, Description="x")[0] == "CREATE_COMPLETE"
+    created = schedule_stack.schedule()
+    assert (created["KmsKeyArn"], created["Description"]) == (key, "x")
+    assert schedule_stack.deploy()[0] == "UPDATE_COMPLETE"
+    updated = schedule_stack.schedule()
+    assert (updated.get("KmsKeyArn"), updated.get("Description") or None) == (None, None)
+    assert schedule_stack.deploy(KmsKeyArn=key)[0] == "UPDATE_COMPLETE"
+    assert schedule_stack.schedule()["KmsKeyArn"] == key
+
+
+@pytest.mark.parametrize("move", ["to a group", "to a missing group", "out of the group"])
+def test_cfn_scheduler_schedule_does_not_move_to_another_group(cfn, schedule_stack, schedule_group, move):
+    old, new = {"to a group": (None, schedule_group), "to a missing group": (None, "cfn-sched-missing"),
+                "out of the group": (schedule_group, None)}[move]
+    assert schedule_stack.deploy(GroupName=old)[0] == "CREATE_COMPLETE"
+    status, reason = schedule_stack.deploy(GroupName=new)
+    assert status == "UPDATE_ROLLBACK_COMPLETE"
+    assert _schedule_not_found(schedule_stack.name).fullmatch(reason)
+    assert schedule_stack.schedule(group=old or "default")
+    assert schedule_stack.schedule(group=new or "default") is None
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    assert schedule_stack.schedule(group=old or "default") is None
+
+
+def test_cfn_scheduler_schedule_update_uses_the_schedule_in_the_new_group(
+        cfn, scheduler, schedule_stack, schedule_group):
+    """With a schedule of that name in the new group, the update changes that one and the stack deletes it."""
+    assert schedule_stack.deploy()[0] == "CREATE_COMPLETE"
+    _create_schedule_outside(scheduler, schedule_stack.name, schedule_group)
+    assert schedule_stack.deploy(GroupName=schedule_group, Description="changed")[0] == "UPDATE_COMPLETE"
+    assert schedule_stack.schedule(group=schedule_group)["Description"] == "changed"
+    _delete_cfn_test_stack(cfn, schedule_stack.name)
+    assert schedule_stack.schedule(group=schedule_group) is None
+    assert schedule_stack.schedule()
+
+
+def test_cfn_scheduler_schedule_deleted_outside_the_stack_fails_its_update(scheduler, schedule_stack):
+    assert schedule_stack.deploy()[0] == "CREATE_COMPLETE"
+    scheduler.delete_schedule(Name=schedule_stack.name)
+    status, reason = schedule_stack.deploy(Description="changed")
+    assert status == "UPDATE_ROLLBACK_COMPLETE"
+    assert _schedule_not_found(schedule_stack.name).fullmatch(reason)
+    assert schedule_stack.schedule() is None
+
+
 def test_cfn_update_schedule_group_tags_in_place(cfn, scheduler):
     """A schedule group's template and stack tags change in place and TagResource tags stay."""
     name = f"cfn-sched-group-{_uuid_mod.uuid4().hex[:8]}"
