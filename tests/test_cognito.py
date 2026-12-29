@@ -5019,31 +5019,6 @@ def test_user_auth_force_change_password_reaches_new_password_form():
     assert 'np_token' in html
 
 
-def test_user_auth_single_email_otp_factor_skips_challenge_selection():
-    cognito_idp = make_client('cognito-idp')
-    pool_id, client = _setup_pool_with_user(
-        cognito_idp,
-        explicit_auth_flows=['ALLOW_USER_AUTH', 'ALLOW_REFRESH_TOKEN_AUTH'],
-        allowed_first_auth_factors=['EMAIL_OTP'],
-    )
-    client_id = client['ClientId']
-
-    status, headers, body = _post_form(f'{ENDPOINT}/login', {
-        'auth_flow': 'USER_AUTH',
-        'username': 'testuser',
-        'client_id': client_id,
-        'redirect_uri': 'http://localhost:3000/callback',
-        'scope': 'openid',
-        'state': 'xyz',
-        'response_type': 'code',
-    })
-    assert status == 200
-    html = body.decode('utf-8')
-    assert 'name="challenge"' not in html
-    assert 'name="code"' in html
-    assert 'name="password"' not in html
-
-
 def test_user_auth_multiple_factors_shows_both_challenge_options():
     cognito_idp = make_client('cognito-idp')
     pool_id, client = _setup_pool_with_user(
@@ -13666,13 +13641,16 @@ def test_custom_email_sender_gets_the_email_otp(lam, sqs, kms_client):
     name, queue_url, key_arn, config = _custom_email_sender(lam, sqs, kms_client)
     pool_id, client = _setup_pool_with_user(
         cognito_idp, lambda_config=config, user_email=f"{name}@example.com",
-        explicit_auth_flows=["ALLOW_USER_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"], allowed_first_auth_factors=["EMAIL_OTP"],
+        explicit_auth_flows=["ALLOW_USER_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"], allowed_first_auth_factors=["PASSWORD", "EMAIL_OTP"],
     )
     try:
-        status, _headers, _body = _post_form(f"{ENDPOINT}/login", {
+        status, _headers, body = _post_form(f"{ENDPOINT}/login", {
             "auth_flow": "USER_AUTH", "username": "testuser", "client_id": client["ClientId"],
             "redirect_uri": "http://localhost:3000/callback", "scope": "openid", "state": "xyz", "response_type": "code",
         })
+        assert status == 200
+        status, _headers, _body = _post_form(f"{ENDPOINT}/login", {
+            "ua_token": _extract_ua_token(body.decode()), "challenge": "EMAIL_OTP"})
         assert status == 200
         (event,) = [e for e in _sender_events(sqs, queue_url, expect=2)
                     if e["triggerSource"] != "CustomEmailSender_AdminCreateUser"]
@@ -17053,3 +17031,209 @@ def test_user_auth_email_otp_pool(user_auth_pool):
     assert ghost["ChallengeParameters"]["CODE_DELIVERY_DESTINATION"].startswith("g***@")
     assert _error(p.respond, session=ghost["Session"], username="ghost", client=hiding, challenge="EMAIL_OTP",
                   EMAIL_OTP_CODE="123456") == ("CodeMismatchException", "Invalid code or auth state for the user.")
+
+
+# ---------------------------------------------------------------------------
+# Tests — MFA and passkey configuration of a pool (us-east-1, 2026-12-28 and 2026-12-29)
+# ---------------------------------------------------------------------------
+
+_INVALID_PARAMETER = "InvalidParameterException"
+_TOTP_ON = {"Enabled": True}
+_MULTI_FACTOR = "MULTI_FACTOR_WITH_USER_VERIFICATION"
+
+
+def _first_factor_policies(*factors):
+    return {"PasswordPolicy": {"MinimumLength": 8}, "SignInPolicy": {"AllowedFirstAuthFactors": list(factors)}}
+
+
+@pytest.fixture
+def mfa_config_pool(cognito_idp):
+    made = []
+
+    def make(**options):
+        made.append(cognito_idp.create_user_pool(PoolName="passkeys", **options)["UserPool"]["Id"])
+        return made[-1]
+
+    yield make
+    for pid in made:
+        cognito_idp.delete_user_pool(UserPoolId=pid)
+
+
+def _mfa_config(response):
+    return {k: v for k, v in response.items() if k != "ResponseMetadata"}
+
+
+# -- Pool configuration
+
+def test_mfa_config_is_replaced_not_merged(cognito_idp, mfa_config_pool):
+    pid = mfa_config_pool()
+    full = {"MfaConfiguration": "OPTIONAL", "SoftwareTokenMfaConfiguration": _TOTP_ON,
+            "WebAuthnConfiguration": {"RelyingPartyId": "localhost", "UserVerification": "required",
+                                      "FactorConfiguration": _MULTI_FACTOR}}
+    assert _mfa_config(cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, **full)) == full
+    webauthn = {"RelyingPartyId": "example.com"}
+    replaced = {"MfaConfiguration": "OFF", "WebAuthnConfiguration": {**webauthn, "FactorConfiguration": "SINGLE_FACTOR"}}
+    assert _mfa_config(cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, WebAuthnConfiguration=webauthn)) == replaced
+    assert _mfa_config(cognito_idp.get_user_pool_mfa_config(UserPoolId=pid)) == replaced
+    assert _mfa_config(cognito_idp.set_user_pool_mfa_config(UserPoolId=pid)) == {"MfaConfiguration": "OFF"}
+
+
+@pytest.mark.parametrize("request_,message", [
+    ({"SoftwareTokenMfaConfiguration": _TOTP_ON},
+     "Invalid MFA configuration given, can't turn off MFA and configure an MFA together."),
+    ({"MfaConfiguration": "OFF", "SoftwareTokenMfaConfiguration": {"Enabled": False}},
+     "Invalid MFA configuration given, can't turn off MFA and configure an MFA together."),
+    ({"MfaConfiguration": "ON"},
+     "Invalid MFA Configuration given. SMS MFA, Email MFA, or Software Token MFA must be enabled."),
+    ({"MfaConfiguration": "OPTIONAL"},
+     "Invalid MFA Configuration given. SMS MFA, Email MFA, or Software Token MFA must be enabled."),
+])
+def test_mfa_config_refusals_leave_the_pool_alone(cognito_idp, mfa_config_pool, request_, message):
+    pid = mfa_config_pool()
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=pid, **request_) == (_INVALID_PARAMETER, message)
+    assert _mfa_config(cognito_idp.get_user_pool_mfa_config(UserPoolId=pid)) == {"MfaConfiguration": "OFF"}
+
+
+def test_mfa_methods_need_a_sender(cognito_idp, mfa_config_pool):
+    pid = mfa_config_pool()
+    set_config = cognito_idp.set_user_pool_mfa_config
+    together = "Invalid MFA configuration given, can't turn off MFA and configure an MFA together."
+    no_email = ("Cannot set EmailMfaConfiguration when user pool EmailConfiguration contains an EmailSendingAccount of "
+                "COGNITO_DEFAULT. Update the value of EmailSendingAccount.")
+    no_sms = "Invalid SMS MFA configuration given, external id and a valid caller arn are required."
+    for mfa, email in (("OFF", together), ("OPTIONAL", no_email), ("ON", no_email)):
+        for block in ({}, {"Message": "{####}", "Subject": "s"}):
+            assert _error(set_config, UserPoolId=pid, MfaConfiguration=mfa, EmailMfaConfiguration=block) == (_INVALID_PARAMETER, email)
+        assert _error(set_config, UserPoolId=pid, MfaConfiguration=mfa, SmsMfaConfiguration={}) == (_INVALID_PARAMETER, no_sms)
+    assert _error(set_config, UserPoolId=pid, MfaConfiguration="OPTIONAL", SoftwareTokenMfaConfiguration=_TOTP_ON,
+                  EmailMfaConfiguration={}) == (_INVALID_PARAMETER, no_email)
+    sms = {"SmsConfiguration": {"SnsCallerArn": "arn:aws:iam::000000000000:role/sms", "ExternalId": "id"}}
+    assert set_config(UserPoolId=pid, MfaConfiguration="OPTIONAL", SmsMfaConfiguration=sms)["SmsMfaConfiguration"] == sms
+
+
+def test_mfa_config_reads_null_as_left_out(monkeypatch):
+    # boto3 does not send null.
+    _, call = _idp_in_process(monkeypatch, auth=False)
+    pid = call("CreateUserPool", PoolName="null")["UserPool"]["Id"]
+    webauthn = {"RelyingPartyId": "localhost"}
+    expected = {"MfaConfiguration": "OFF", "WebAuthnConfiguration": {**webauthn, "FactorConfiguration": "SINGLE_FACTOR"}}
+    for sent in ({"WebAuthnConfiguration": {**webauthn, "UserVerification": None}},
+                 {"WebAuthnConfiguration": {**webauthn, "FactorConfiguration": None}},
+                 {"WebAuthnConfiguration": webauthn, "MfaConfiguration": None, "SoftwareTokenMfaConfiguration": None}):
+        assert call("SetUserPoolMfaConfig", UserPoolId=pid, **sent) == expected
+
+
+def test_turning_mfa_off_with_an_update_keeps_its_blocks(cognito_idp, mfa_config_pool):
+    pid = mfa_config_pool()
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, MfaConfiguration="OPTIONAL", SoftwareTokenMfaConfiguration=_TOTP_ON)
+    cognito_idp.update_user_pool(UserPoolId=pid, MfaConfiguration="OFF")
+    kept = _mfa_config(cognito_idp.get_user_pool_mfa_config(UserPoolId=pid))
+    assert kept == {"MfaConfiguration": "OFF", "SoftwareTokenMfaConfiguration": _TOTP_ON}
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=pid, **kept)[1].startswith("Invalid MFA configuration")
+
+
+@pytest.mark.parametrize("tier,factors", [("LITE", ["PASSWORD", "EMAIL_OTP"]), ("ESSENTIALS", ["EMAIL_OTP"]), ("LITE", None)])
+def test_pool_saved_before_the_sign_in_policy_was_checked(monkeypatch, tier, factors):
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    pid = call("CreateUserPool", PoolName="old", UserPoolTier=tier)["UserPool"]["Id"]
+    stored = mod._user_pools[pid]["Policies"] = {"PasswordPolicy": {"MinimumLength": 8}}
+    if factors:
+        stored["SignInPolicy"] = {"AllowedFirstAuthFactors": factors}
+
+    def described():
+        return call("DescribeUserPool", UserPoolId=pid)["UserPool"]["Policies"]
+
+    assert described()["SignInPolicy"] == {"AllowedFirstAuthFactors": factors or ["PASSWORD"]}
+    assert call("UpdateUserPool", UserPoolId=pid, UserPoolTags={"a": "b"}) == {}
+    assert call("UpdateUserPool", UserPoolId=pid, Policies={"PasswordPolicy": {"MinimumLength": 9}}) == {}
+    assert described() == {"PasswordPolicy": {"MinimumLength": 9},
+                           "SignInPolicy": {"AllowedFirstAuthFactors": factors or ["PASSWORD"]}}
+    if factors:
+        assert isinstance(call("UpdateUserPool", UserPoolId=pid, Policies=_first_factor_policies(*factors)), tuple)
+
+
+@pytest.mark.parametrize("rp_id", ["localhost", "LOCALHOST", "127.0.0.1", "sub.example.com"])
+def test_relying_party_id_accepted(cognito_idp, mfa_config_pool, rp_id):
+    out = cognito_idp.set_user_pool_mfa_config(UserPoolId=mfa_config_pool(), WebAuthnConfiguration={"RelyingPartyId": rp_id})
+    assert out["WebAuthnConfiguration"]["RelyingPartyId"] == rp_id
+
+
+@pytest.mark.parametrize("config,message", [
+    ({"RelyingPartyId": "http://localhost"}, "RelyingPartyId contains invalid characters"),
+    ({"RelyingPartyId": "localhost:3000"}, "RelyingPartyId contains invalid characters"),
+    ({"RelyingPartyId": "a_b.com"}, "RelyingPartyId contains invalid characters"),
+    ({"RelyingPartyId": "com"}, "RelyingPartyId must not be part of public-suffix-list"),
+    ({"RelyingPartyId": "x" * 128},
+     f"1 validation error detected: Value '{'x' * 128}' at 'webAuthnConfiguration.relyingPartyId' failed to satisfy "
+     "constraint: Member must have length less than or equal to 127"),
+    ({"RelyingPartyId": "localhost", "UserVerification": "discouraged"},
+     "1 validation error detected: Value 'discouraged' at 'webAuthnConfiguration.userVerification' failed to satisfy "
+     "constraint: Member must satisfy enum value set: [preferred, required]"),
+    ({"RelyingPartyId": "localhost", "FactorConfiguration": "X"},
+     "1 validation error detected: Value 'X' at 'webAuthnConfiguration.factorConfiguration' failed to satisfy "
+     "constraint: Member must satisfy enum value set: [MULTI_FACTOR_WITH_USER_VERIFICATION, SINGLE_FACTOR]"),
+])
+def test_webauthn_configuration_refused(cognito_idp, mfa_config_pool, config, message):
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=mfa_config_pool(), WebAuthnConfiguration=config) == (
+        _INVALID_PARAMETER, message)
+
+
+def test_required_mfa_needs_multi_factor_passkeys(cognito_idp, mfa_config_pool):
+    required = {"MfaConfiguration": "ON", "SoftwareTokenMfaConfiguration": _TOTP_ON}
+    single = {**required, "WebAuthnConfiguration": {"RelyingPartyId": "localhost"}}
+    multi = {**required, "WebAuthnConfiguration": {"RelyingPartyId": "localhost", "FactorConfiguration": _MULTI_FACTOR}}
+    allowing = mfa_config_pool(Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=allowing, **single) == (
+        _INVALID_PARAMETER, "Cannot set WebAuthn factor configuration to SINGLE_FACTOR if MFA is required and WebAuthn is an "
+        "allowed first auth factor.")
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=allowing, **multi)
+
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=mfa_config_pool(Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN")),
+                  **required)[1].startswith("Cannot set WebAuthn factor configuration to SINGLE_FACTOR")
+    assert _error(cognito_idp.set_user_pool_mfa_config, UserPoolId=mfa_config_pool(Policies=_first_factor_policies("PASSWORD", "EMAIL_OTP")),
+                  **required) == (
+        _INVALID_PARAMETER, "Only PASSWORD and WEB_AUTHN (if configured) can be enabled as an auth factor if MFA is enabled.")
+
+    pid = mfa_config_pool()
+    assert _error(cognito_idp.update_user_pool, UserPoolId=pid, MfaConfiguration="ON") == (
+        _INVALID_PARAMETER, "Cannot turn MFA functionality ON, once the user pool has been created.")
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, **single)
+    update = {"UserPoolId": pid, "MfaConfiguration": "ON"}
+    for factors, message in [
+        (("PASSWORD", "WEB_AUTHN"),
+         "WEB_AUTHN cannot be used as an auth factor when MFA is enabled if not configured for MFA."),
+        (("PASSWORD", "EMAIL_OTP"),
+         "Only PASSWORD and WEB_AUTHN (if configured) can be enabled as an auth factor if MFA is enabled."),
+        (("WEB_AUTHN",), "Password needs to be enabled as one of the authFactor if MFA is enabled."),
+    ]:
+        assert _error(cognito_idp.update_user_pool, Policies=_first_factor_policies(*factors), **update) == (_INVALID_PARAMETER, message)
+    cognito_idp.set_user_pool_mfa_config(UserPoolId=pid, **multi)
+    cognito_idp.update_user_pool(Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"), **update)
+
+
+def test_sign_in_policy_default_and_update(cognito_idp, mfa_config_pool):
+    def factors(pid):
+        pool = cognito_idp.describe_user_pool(UserPoolId=pid)["UserPool"]
+        return pool["Policies"]["SignInPolicy"]["AllowedFirstAuthFactors"]
+
+    assert factors(mfa_config_pool()) == ["PASSWORD"]
+    assert factors(mfa_config_pool(Policies={"PasswordPolicy": {"MinimumLength": 9}})) == ["PASSWORD"]
+    pid = mfa_config_pool(Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))
+    cognito_idp.update_user_pool(UserPoolId=pid, Policies={"PasswordPolicy": {"MinimumLength": 9}})
+    assert factors(pid) == ["PASSWORD", "WEB_AUTHN"]
+
+
+def test_sign_in_policy_needs_the_password(cognito_idp, mfa_config_pool):
+    refused = (_INVALID_PARAMETER, "Password should be configured as one of the allowed first auth factors.")
+    assert _error(cognito_idp.create_user_pool, PoolName="none", Policies=_first_factor_policies("EMAIL_OTP")) == refused
+    assert _error(cognito_idp.update_user_pool, UserPoolId=mfa_config_pool(), Policies=_first_factor_policies("WEB_AUTHN")) == refused
+
+
+def test_lite_plan_has_no_passwordless_sign_in(cognito_idp, mfa_config_pool):
+    message = "The following features need to be disabled for the LITE pricing tier configured: Passwordless Sign-In"
+    policies = _first_factor_policies("PASSWORD", "WEB_AUTHN")
+    feature = ("FeatureUnavailableInTierException", message)
+    assert _error(cognito_idp.create_user_pool, PoolName="lite", UserPoolTier="LITE", Policies=policies) == feature
+    assert _error(cognito_idp.update_user_pool, UserPoolId=mfa_config_pool(UserPoolTier="LITE"), Policies=policies) == feature
+    assert _error(cognito_idp.update_user_pool, UserPoolId=mfa_config_pool(Policies=policies), UserPoolTier="LITE",
+                  Policies=policies) == ("TierChangeNotAllowedException", message)
