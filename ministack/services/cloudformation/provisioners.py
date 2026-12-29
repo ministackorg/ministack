@@ -8296,6 +8296,50 @@ def _cognito_managed_login_branding_delete(physical_id, props):
     _cognito._delete_managed_login_branding({"UserPoolId": pid, "ManagedLoginBrandingId": bid})
 
 
+def _cognito_cimd_policy_request(props):
+    """The template's properties as the API takes them. A CacheDuration left out goes back to the default on an
+    update, where UpdateCIMDPolicy would keep it."""
+    try:
+        duration = int(props.get("CacheDuration", _cognito._CIMD_CACHE_SECONDS[0]))
+    except (TypeError, ValueError):
+        raise ValueError(f"AWS::Cognito::CIMDPolicy CacheDuration is not an integer: {props['CacheDuration']!r}") from None
+    return {
+        **{k: props[k] for k in ("UserPoolId", "ClientId", "PolicyName", "URLPatterns") if k in props},
+        "CacheDuration": duration,
+    }
+
+
+def _cognito_cimd_policy_checked(action, response):
+    status, _, body = response
+    if status >= 400:
+        raise ValueError(f"AWS::Cognito::CIMDPolicy {action} failed: {body!r}")
+    return json.loads(body)["CIMDPolicy"]["CIMDPolicyId"]
+
+
+def _cognito_cimd_policy_create(logical_id, props, stack_name):
+    """Ref is "{UserPoolId}|{CIMDPolicyId}" and GetAtt CIMDPolicyId the id alone, as on AWS."""
+    request = _cognito_cimd_policy_request(props)
+    pool = _cognito._user_pools.get(request.get("UserPoolId"))
+    owner = _cognito._cimd_pattern_owner(pool, request.get("URLPatterns") or []) if pool else None
+    if owner:
+        raise ValueError(f"CIMD policy {owner} already uses one or more of these URL patterns")
+    policy_id = _cognito_cimd_policy_checked("create", _cognito._create_cimd_policy(request))
+    return f"{request['UserPoolId']}|{policy_id}", {"CIMDPolicyId": policy_id}
+
+
+def _cognito_cimd_policy_update(physical_id, old_props, new_props, stack_name):
+    """Update in place; the engine replaces the policy for a new UserPoolId."""
+    pid, _, policy_id = physical_id.partition("|")
+    _cognito_cimd_policy_checked("update", _cognito._update_cimd_policy({
+        **_cognito_cimd_policy_request(new_props), "UserPoolId": pid, "CIMDPolicyId": policy_id}))
+    return physical_id, {"CIMDPolicyId": policy_id}
+
+
+def _cognito_cimd_policy_delete(physical_id, props):
+    pid, _, policy_id = physical_id.partition("|")
+    _cognito._delete_cimd_policy({"UserPoolId": pid, "CIMDPolicyId": policy_id})
+
+
 # ===========================================================================
 # --- ECR resource provisioners ---
 
@@ -16442,6 +16486,7 @@ _REPLACING_PROPERTIES: dict[str, tuple[str, ...]] = {
     "AWS::Cognito::UserPoolResourceServer": ("Identifier", "UserPoolId"),
     "AWS::Cognito::UserPoolDomain": ("Domain", "UserPoolId"),
     "AWS::Cognito::ManagedLoginBranding": ("ClientId", "UserPoolId"),
+    "AWS::Cognito::CIMDPolicy": ("UserPoolId",),
     "AWS::Scheduler::ScheduleGroup": ("Name",),
     "AWS::IoT::Thing": ("ThingName",),
     "AWS::IoT::Certificate": (
@@ -17195,6 +17240,11 @@ _RESOURCE_HANDLERS = {
         "create": _cognito_managed_login_branding_create,
         "update": _cognito_managed_login_branding_update,
         "delete": _cognito_managed_login_branding_delete,
+    },
+    "AWS::Cognito::CIMDPolicy": {
+        "create": _cognito_cimd_policy_create,
+        "update": _cognito_cimd_policy_update,
+        "delete": _cognito_cimd_policy_delete,
     },
     "AWS::ECR::Repository": {
         "create": _ecr_repo_create,
