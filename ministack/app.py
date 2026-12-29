@@ -2715,7 +2715,7 @@ def _with_data_plane_headers(response, request_id: str, include_s3_id: bool = Fa
     status, headers, body = response
     if wildcard_cors and "Access-Control-Allow-Origin" not in headers:
         headers["Access-Control-Allow-Origin"] = "*"
-    if "apigw-requestid" in headers:
+    if "apigw-requestid" in headers or "x-amz-apigw-id" in headers:
         return status, headers, body
     # An API Gateway gateway response already carries the id it rendered.
     request_id = headers.setdefault("x-amzn-requestid", request_id)
