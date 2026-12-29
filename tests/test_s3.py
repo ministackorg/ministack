@@ -15036,3 +15036,110 @@ def test_s3_inventory_configuration_pages_and_limit(s3):
             token = {"ContinuationToken": page.get("NextContinuationToken")}
     finally:
         s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_metrics_and_analytics_configuration_crud_and_bucket_safety(s3):
+    """Issue #3087: metrics/analytics routes must not fall through to create/delete bucket."""
+    bucket = f"metrics-analytics-{_uuid_mod.uuid4().hex[:8]}"
+    missing = (404, "NoSuchConfiguration", "The specified configuration does not exist.")
+    no_bucket = (404, "NoSuchBucket", "The specified bucket does not exist")
+
+    # Non-existent bucket: PUT must not create it; GET/LIST/DELETE return NoSuchBucket.
+    for call in (
+        lambda: s3.put_bucket_metrics_configuration(Bucket=bucket, Id="m1", MetricsConfiguration={"Id": "m1"}),
+        lambda: s3.get_bucket_metrics_configuration(Bucket=bucket, Id="m1"),
+        lambda: s3.list_bucket_metrics_configurations(Bucket=bucket),
+        lambda: s3.delete_bucket_metrics_configuration(Bucket=bucket, Id="m1"),
+        lambda: s3.put_bucket_analytics_configuration(
+            Bucket=bucket, Id="a1", AnalyticsConfiguration={"Id": "a1", "StorageClassAnalysis": {}}
+        ),
+        lambda: s3.get_bucket_analytics_configuration(Bucket=bucket, Id="a1"),
+        lambda: s3.list_bucket_analytics_configurations(Bucket=bucket),
+        lambda: s3.delete_bucket_analytics_configuration(Bucket=bucket, Id="a1"),
+    ):
+        assert _it_error(call) == no_bucket
+
+    s3.create_bucket(Bucket=bucket)
+    try:
+        # Missing configuration DELETE on an empty bucket must return 404 and keep the bucket.
+        assert _it_error(lambda: s3.delete_bucket_metrics_configuration(Bucket=bucket, Id="m1")) == missing
+        assert _it_error(lambda: s3.get_bucket_metrics_configuration(Bucket=bucket, Id="m1")) == missing
+        assert "MetricsConfigurationList" not in s3.list_bucket_metrics_configurations(Bucket=bucket)
+        assert _it_error(lambda: s3.delete_bucket_analytics_configuration(Bucket=bucket, Id="a1")) == missing
+        assert _it_error(lambda: s3.get_bucket_analytics_configuration(Bucket=bucket, Id="a1")) == missing
+        assert "AnalyticsConfigurationList" not in s3.list_bucket_analytics_configurations(Bucket=bucket)
+        s3.head_bucket(Bucket=bucket)
+
+        # Metrics CRUD (including Prefix, Tag, and AccessPointArn filter)
+        m_cfg = {
+            "Id": "m1",
+            "Filter": {
+                "And": {
+                    "Prefix": "logs/",
+                    "Tags": [{"Key": "env", "Value": "prod"}],
+                    "AccessPointArn": "arn:aws:s3:us-east-1:123456789012:accesspoint/myap",
+                }
+            },
+        }
+        assert s3.put_bucket_metrics_configuration(
+            Bucket=bucket, Id="m1", MetricsConfiguration=m_cfg
+        )["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert s3.get_bucket_metrics_configuration(Bucket=bucket, Id="m1")["MetricsConfiguration"] == m_cfg
+        assert s3.list_bucket_metrics_configurations(Bucket=bucket)["MetricsConfigurationList"] == [m_cfg]
+        assert s3.delete_bucket_metrics_configuration(
+            Bucket=bucket, Id="m1"
+        )["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert _it_error(lambda: s3.get_bucket_metrics_configuration(Bucket=bucket, Id="m1")) == missing
+        s3.head_bucket(Bucket=bucket)
+
+        # Empty id, id mismatch, and bad continuation token validation
+        assert requests.delete(f"{ENDPOINT}/{bucket}?metrics&id=").status_code == 400
+        assert _it_error(
+            lambda: s3.put_bucket_metrics_configuration(Bucket=bucket, Id="m1", MetricsConfiguration={"Id": "other"})
+        ) == (400, "IdMismatch", "Document ID does not match the specified configuration ID.")
+        assert _it_error(
+            lambda: s3.list_bucket_metrics_configurations(Bucket=bucket, ContinuationToken="bad")
+        ) == (400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+
+        # Analytics CRUD (empty StorageClassAnalysis and with DataExport)
+        a_min = {"Id": "a1", "StorageClassAnalysis": {}}
+        a_full = {
+            "Id": "a2",
+            "Filter": {"Prefix": "data/"},
+            "StorageClassAnalysis": {
+                "DataExport": {
+                    "OutputSchemaVersion": "V_1",
+                    "Destination": {
+                        "S3BucketDestination": {
+                            "Format": "CSV",
+                            "BucketAccountId": "123456789012",
+                            "Bucket": "arn:aws:s3:::analytics-dest",
+                            "Prefix": "out/",
+                        }
+                    },
+                }
+            },
+        }
+        for cfg in (a_min, a_full):
+            assert s3.put_bucket_analytics_configuration(
+                Bucket=bucket, Id=cfg["Id"], AnalyticsConfiguration=cfg
+            )["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert s3.get_bucket_analytics_configuration(Bucket=bucket, Id="a1")["AnalyticsConfiguration"] == a_min
+        assert s3.get_bucket_analytics_configuration(Bucket=bucket, Id="a2")["AnalyticsConfiguration"] == a_full
+        assert s3.list_bucket_analytics_configurations(Bucket=bucket)["AnalyticsConfigurationList"] == [a_min, a_full]
+        assert s3.delete_bucket_analytics_configuration(
+            Bucket=bucket, Id="a1"
+        )["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert s3.delete_bucket_analytics_configuration(
+            Bucket=bucket, Id="a2"
+        )["ResponseMetadata"]["HTTPStatusCode"] == 204
+        assert _it_error(lambda: s3.get_bucket_analytics_configuration(Bucket=bucket, Id="a1")) == missing
+        assert requests.delete(f"{ENDPOINT}/{bucket}?analytics&id=").status_code == 400
+        assert _it_error(
+            lambda: s3.put_bucket_analytics_configuration(
+                Bucket=bucket, Id="a1", AnalyticsConfiguration={"Id": "other", "StorageClassAnalysis": {}}
+            )
+        ) == (400, "IdMismatch", "Document ID does not match the specified configuration ID.")
+        s3.head_bucket(Bucket=bucket)
+    finally:
+        s3.delete_bucket(Bucket=bucket)

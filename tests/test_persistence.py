@@ -735,6 +735,30 @@ def test_s3_inventory_configurations_round_trip_every_account():
     _round_trip("s3", "s3", populate, observe)
 
 
+def test_s3_metrics_and_analytics_configurations_round_trip_every_account():
+    """Metrics and analytics configurations are scoped by account and cleared on reset."""
+    accounts = ("111111111111", "222222222222")
+
+    def populate(mod):
+        for account in accounts:
+            mod._bucket_metrics.set_scoped(account, "us-east-1", "data", {"m": {"Id": account}})
+            mod._bucket_analytics.set_scoped(
+                account, "us-east-1", "data", {"a": {"Id": account, "StorageClassAnalysis": {}}}
+            )
+
+    def observe(mod):
+        for account in accounts:
+            assert mod._bucket_metrics.get_scoped(account, "us-east-1", "data") == {"m": {"Id": account}}
+            assert mod._bucket_analytics.get_scoped(account, "us-east-1", "data") == {
+                "a": {"Id": account, "StorageClassAnalysis": {}}
+            }
+        mod.reset()
+        assert not mod._bucket_metrics._data
+        assert not mod._bucket_analytics._data
+
+    _round_trip("s3", "s3", populate, observe)
+
+
 def test_s3_object_lambda_access_points_round_trip_without_pending_requests():
     """Object Lambda Access Points outlive a restart; requests waiting for a
     WriteGetObjectResponse are in flight only and are never saved."""

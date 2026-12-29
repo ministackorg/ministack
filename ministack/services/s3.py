@@ -409,6 +409,8 @@ _bucket_object_lock = AccountScopedDict()
 _bucket_replication = AccountScopedDict()
 _bucket_intelligent_tiering = AccountScopedDict()  # bucket -> {config id: config}
 _bucket_inventory = AccountScopedDict()  # bucket -> {config id: config}
+_bucket_metrics = AccountScopedDict()  # bucket -> {config id: config}
+_bucket_analytics = AccountScopedDict()  # bucket -> {config id: config}
 _MALFORMED_XML = "The XML you provided was not well-formed or did not validate against our published schema"
 _object_retention = AccountScopedDict()
 _object_legal_hold = AccountScopedDict()
@@ -446,6 +448,8 @@ _PERSISTED_BUCKET_DICTS = {
     "bucket_replication": _bucket_replication,
     "bucket_intelligent_tiering": _bucket_intelligent_tiering,
     "bucket_inventory": _bucket_inventory,
+    "bucket_metrics": _bucket_metrics,
+    "bucket_analytics": _bucket_analytics,
     # An access point outliving a restart matters more than most: its alias is
     # baked into client configuration, so member buckets coming back without the
     # alias fronting them fails where a missing bucket would not.
@@ -3199,6 +3203,14 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             if _qp(query_params, "id"):
                 return _get_bucket_inventory(bucket, query_params)
             return _list_bucket_inventory(bucket, query_params)
+        if "metrics" in query_params:
+            if _qp(query_params, "id"):
+                return _get_bucket_metrics(bucket, query_params)
+            return _list_bucket_metrics(bucket, query_params)
+        if "analytics" in query_params:
+            if _qp(query_params, "id"):
+                return _get_bucket_analytics(bucket, query_params)
+            return _list_bucket_analytics(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _get_public_access_block(bucket)
         return _list_objects_v1(bucket, query_params)
@@ -3238,6 +3250,10 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _put_bucket_intelligent_tiering(bucket, body, query_params)
         if "inventory" in query_params:
             return _put_bucket_inventory(bucket, body, query_params)
+        if "metrics" in query_params:
+            return _put_bucket_metrics(bucket, body, query_params)
+        if "analytics" in query_params:
+            return _put_bucket_analytics(bucket, body, query_params)
         if "publicAccessBlock" in query_params:
             return _put_public_access_block(bucket, body)
         return _create_bucket(bucket, body, headers, endpoint_region=_signed_region(headers, query_params))
@@ -3263,6 +3279,10 @@ def _dispatch(method: str, bucket: str, key: str, headers: dict, body: bytes, qu
             return _delete_bucket_intelligent_tiering(bucket, query_params)
         if "inventory" in query_params:
             return _delete_bucket_inventory(bucket, query_params)
+        if "metrics" in query_params:
+            return _delete_bucket_metrics(bucket, query_params)
+        if "analytics" in query_params:
+            return _delete_bucket_analytics(bucket, query_params)
         if "publicAccessBlock" in query_params:
             return _delete_public_access_block(bucket)
         return _delete_bucket(bucket)
@@ -3547,6 +3567,8 @@ def _delete_bucket(name: str):
     _bucket_replication.pop(name, None)
     _bucket_intelligent_tiering.pop(name, None)
     _bucket_inventory.pop(name, None)
+    _bucket_metrics.pop(name, None)
+    _bucket_analytics.pop(name, None)
     for k in [k for k in _object_tags if k[0] == name]:
         del _object_tags[k]
     for k in [k for k in _removed_versions if k[0] == name]:
@@ -9124,6 +9146,254 @@ def _delete_bucket_inventory(bucket_name: str, query_params: dict):
 
 
 # ---------------------------------------------------------------------------
+# Bucket metrics & analytics configurations (stored only: no reports emitted)
+# ---------------------------------------------------------------------------
+
+_CONFIG_PAGE_SIZE = 100
+_CONFIG_MAX_PER_BUCKET = 1000
+
+
+def _parse_bucket_config_token(query_params: dict) -> tuple[str | None, tuple | None]:
+    token = _qp(query_params, "continuation-token")
+    if not token:
+        return "", None
+    try:
+        _, after = base64.urlsafe_b64decode(token.encode()).decode("utf-8").split("after:")
+    except ValueError:
+        return None, _error("MalformedContinuationToken", "The continuation-token you provided invalid.", 400)
+    return after, None
+
+
+def _list_bucket_configs(store, bucket_name: str, query_params: dict, result_tag: str, item_tag: str, render_item):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    after, err = _parse_bucket_config_token(query_params)
+    if err is not None:
+        return err
+    configs = store.get(bucket_name, {})
+    ids = sorted(config_id for config_id in configs if config_id > (after or ""))
+    page = ids[:_CONFIG_PAGE_SIZE]
+    root = Element(result_tag, xmlns=S3_NS)
+    for config_id in page:
+        render_item(SubElement(root, item_tag), configs[config_id])
+    SubElement(root, "IsTruncated").text = "true" if len(ids) > len(page) else "false"
+    if "continuation-token" in query_params:
+        SubElement(root, "ContinuationToken").text = _qp(query_params, "continuation-token")
+    if len(ids) > len(page):
+        SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(f"after:{page[-1]}".encode()).decode()
+    return 200, {}, _xml_body(root)
+
+
+def _delete_bucket_config(store, bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config_id = _qp(query_params, "id")
+    if not config_id:
+        return _error("InvalidConfigurationId", "The specified configuration id is invalid.", 400)
+    configs = dict(store.get(bucket_name, {}))
+    if configs.pop(config_id, None) is None:
+        return _no_such_configuration()
+    store[bucket_name] = configs
+    return 204, {}, b""
+
+
+def _parse_metrics_filter(filter_el) -> dict | None:
+    parsed = _parse_replication_filter(filter_el)
+    ap_el = _child(filter_el, "AccessPointArn")
+    if ap_el is not None:
+        parsed["AccessPointArn"] = ap_el.text or ""
+    and_el = _child(filter_el, "And")
+    if and_el is not None:
+        and_ap = _child(and_el, "AccessPointArn")
+        if and_ap is not None:
+            parsed.setdefault("And", {})["AccessPointArn"] = and_ap.text or ""
+    if len(parsed) != 1:
+        return None
+    and_op = parsed.get("And")
+    if and_op is not None and (
+        ("Prefix" in and_op) + ("AccessPointArn" in and_op) + len(and_op.get("Tags", [])) < 1
+    ):
+        return None
+    return parsed
+
+
+def _metrics_filter_xml(filter_el, rule_filter: dict) -> None:
+    _replication_filter_xml(filter_el, rule_filter)
+    if "AccessPointArn" in rule_filter:
+        SubElement(filter_el, "AccessPointArn").text = rule_filter["AccessPointArn"]
+    if "And" in rule_filter and "AccessPointArn" in rule_filter["And"]:
+        and_el = _child(filter_el, "And")
+        if and_el is not None:
+            SubElement(and_el, "AccessPointArn").text = rule_filter["And"]["AccessPointArn"]
+
+
+def _metrics_xml(parent, config: dict) -> None:
+    SubElement(parent, "Id").text = config["Id"]
+    if "Filter" in config:
+        _metrics_filter_xml(SubElement(parent, "Filter"), config["Filter"])
+
+
+def _put_bucket_metrics(bucket_name: str, body: bytes, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    if "id" not in query_params:
+        return _error("InvalidRequest", "Missing required parameter for this request: id", 400)
+    try:
+        root = fromstring(body)
+    except Exception:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    if _local_tag(root) != "MetricsConfiguration":
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    config_id = _child_text(root, "Id")
+    if not _CONFIG_ID_RE.fullmatch(config_id) or len(config_id) > 64:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    if config_id != _qp(query_params, "id"):
+        return _error("IdMismatch", "Document ID does not match the specified configuration ID.", 400)
+    config: dict = {"Id": config_id}
+    filter_el = _child(root, "Filter")
+    if filter_el is not None:
+        parsed_filter = _parse_metrics_filter(filter_el)
+        if parsed_filter is None:
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        config["Filter"] = parsed_filter
+    configs = {**_bucket_metrics.get(bucket_name, {}), config_id: config}
+    if len(configs) > _CONFIG_MAX_PER_BUCKET:
+        return _error(
+            "TooManyConfigurations",
+            f"You have attempted to create more configurations than the {_CONFIG_MAX_PER_BUCKET} allowed.",
+            400,
+        )
+    _bucket_metrics[bucket_name] = configs
+    return 204, {}, b""
+
+
+def _get_bucket_metrics(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config = _bucket_metrics.get(bucket_name, {}).get(_qp(query_params, "id"))
+    if config is None:
+        return _no_such_configuration()
+    root = Element("MetricsConfiguration", xmlns=S3_NS)
+    _metrics_xml(root, config)
+    return 200, {}, _xml_body(root)
+
+
+def _list_bucket_metrics(bucket_name: str, query_params: dict):
+    return _list_bucket_configs(
+        _bucket_metrics,
+        bucket_name,
+        query_params,
+        "ListMetricsConfigurationsResult",
+        "MetricsConfiguration",
+        _metrics_xml,
+    )
+
+
+def _delete_bucket_metrics(bucket_name: str, query_params: dict):
+    return _delete_bucket_config(_bucket_metrics, bucket_name, query_params)
+
+
+def _parse_storage_class_analysis(el) -> dict | None:
+    export_el = _child(el, "DataExport")
+    if export_el is None:
+        return {}
+    schema_version = _child_text(export_el, "OutputSchemaVersion")
+    dest_el = _child(export_el, "Destination")
+    s3_dest_el = _child(dest_el, "S3BucketDestination") if dest_el is not None else None
+    if schema_version != "V_1" or s3_dest_el is None:
+        return None
+    s3_dest = {
+        name: _child_text(s3_dest_el, name)
+        for name in ("Format", "BucketAccountId", "Bucket", "Prefix")
+        if _child(s3_dest_el, name) is not None
+    }
+    if s3_dest.get("Format") not in ("CSV",) or not s3_dest.get("Bucket"):
+        return None
+    return {"DataExport": {"OutputSchemaVersion": schema_version, "Destination": {"S3BucketDestination": s3_dest}}}
+
+
+def _analytics_xml(parent, config: dict) -> None:
+    SubElement(parent, "Id").text = config["Id"]
+    if "Filter" in config:
+        _replication_filter_xml(SubElement(parent, "Filter"), config["Filter"])
+    sca_el = SubElement(parent, "StorageClassAnalysis")
+    export = config.get("StorageClassAnalysis", {}).get("DataExport")
+    if export:
+        export_el = SubElement(sca_el, "DataExport")
+        SubElement(export_el, "OutputSchemaVersion").text = export["OutputSchemaVersion"]
+        dest_el = SubElement(export_el, "Destination")
+        s3_dest_el = SubElement(dest_el, "S3BucketDestination")
+        for name, value in export["Destination"]["S3BucketDestination"].items():
+            SubElement(s3_dest_el, name).text = value
+
+
+def _put_bucket_analytics(bucket_name: str, body: bytes, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    if "id" not in query_params:
+        return _error("InvalidRequest", "Missing required parameter for this request: id", 400)
+    try:
+        root = fromstring(body)
+    except Exception:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    if _local_tag(root) != "AnalyticsConfiguration":
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    config_id = _child_text(root, "Id")
+    if not _CONFIG_ID_RE.fullmatch(config_id) or len(config_id) > 64:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    if config_id != _qp(query_params, "id"):
+        return _error("IdMismatch", "Document ID does not match the specified configuration ID.", 400)
+    sca_el = _child(root, "StorageClassAnalysis")
+    if sca_el is None:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    sca = _parse_storage_class_analysis(sca_el)
+    if sca is None:
+        return _error("MalformedXML", _MALFORMED_XML, 400)
+    config: dict = {"Id": config_id, "StorageClassAnalysis": sca}
+    filter_el = _child(root, "Filter")
+    if filter_el is not None:
+        parsed_filter = _parse_replication_filter(filter_el)
+        if len(parsed_filter) != 1:
+            return _error("MalformedXML", _MALFORMED_XML, 400)
+        config["Filter"] = parsed_filter
+    configs = {**_bucket_analytics.get(bucket_name, {}), config_id: config}
+    if len(configs) > _CONFIG_MAX_PER_BUCKET:
+        return _error(
+            "TooManyConfigurations",
+            f"You have attempted to create more configurations than the {_CONFIG_MAX_PER_BUCKET} allowed.",
+            400,
+        )
+    _bucket_analytics[bucket_name] = configs
+    return 204, {}, b""
+
+
+def _get_bucket_analytics(bucket_name: str, query_params: dict):
+    if _ensure_bucket(bucket_name) is None:
+        return _no_such_bucket(bucket_name)
+    config = _bucket_analytics.get(bucket_name, {}).get(_qp(query_params, "id"))
+    if config is None:
+        return _no_such_configuration()
+    root = Element("AnalyticsConfiguration", xmlns=S3_NS)
+    _analytics_xml(root, config)
+    return 200, {}, _xml_body(root)
+
+
+def _list_bucket_analytics(bucket_name: str, query_params: dict):
+    return _list_bucket_configs(
+        _bucket_analytics,
+        bucket_name,
+        query_params,
+        "ListBucketAnalyticsConfigurationsResult",
+        "AnalyticsConfiguration",
+        _analytics_xml,
+    )
+
+
+def _delete_bucket_analytics(bucket_name: str, query_params: dict):
+    return _delete_bucket_config(_bucket_analytics, bucket_name, query_params)
+
+
+# ---------------------------------------------------------------------------
 # List objects
 # ---------------------------------------------------------------------------
 
@@ -11534,7 +11804,7 @@ def reset():
     global _bucket_accelerate_config, _bucket_request_payment_config
     global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations, _removed_versions
     global _bucket_object_lock, _bucket_replication, _object_retention, _object_legal_hold
-    global _bucket_intelligent_tiering, _bucket_inventory
+    global _bucket_intelligent_tiering, _bucket_inventory, _bucket_metrics, _bucket_analytics
     for d in (
         _buckets,
         _bucket_policies,
@@ -11558,6 +11828,8 @@ def reset():
         _bucket_replication,
         _bucket_intelligent_tiering,
         _bucket_inventory,
+        _bucket_metrics,
+        _bucket_analytics,
         _object_retention,
         _object_legal_hold,
         _object_versions,
