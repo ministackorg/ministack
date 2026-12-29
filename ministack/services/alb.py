@@ -24,6 +24,7 @@ import contextlib
 import contextvars
 import copy
 import fnmatch
+import functools
 import json
 import logging
 import os
@@ -3277,8 +3278,134 @@ async def _await_http_disconnect(receive) -> None:
     """Resolve when the ASGI client goes away."""
     while True:
         message = await receive()
-        if message.get("type") == "http.disconnect":
+        if message.get("type", "").endswith(".disconnect"):
             return
+
+
+websocket_upgrade = contextvars.ContextVar("alb_websocket_upgrade", default=None)
+
+
+async def _open_websocket_target(host, port, context, target_path, headers):
+    """Send a WebSocket upgrade to an instance/ip target and return its answer, a 101 with the session to relay."""
+    import h11
+
+    from ministack.core.responses import StreamingResponse
+
+    conn = h11.Connection(h11.CLIENT)
+    writer = None
+    try:
+        fields = [("connection", "upgrade")]
+        for name, value in headers.items():
+            if name == "host" or name.startswith(("x-forwarded-", "x-amzn-")):
+                fields.append((name, value.encode("latin-1")))
+            elif name != "sec-websocket-extensions":
+                fields += [(k, v) for k, v in websocket_upgrade.get() if k.decode("latin-1").lower() == name]
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=context), TARGET_CONNECT_TIMEOUT)
+        writer.write(conn.send(h11.Request(method="GET", target=target_path, headers=fields)))
+        writer.write(conn.send(h11.EndOfMessage()))
+        status = 100
+        while status < 200 and status != 101:
+            answer = await asyncio.wait_for(_h11_next(conn, reader), TARGET_IDLE_TIMEOUT)
+            status = answer.status_code
+    except BaseException as e:
+        if writer:
+            writer.close()
+        if not isinstance(e, Exception):
+            raise
+        return (502, {"Content-Type": "application/json"},
+                json.dumps({"message": f"Target {host}:{port} connect error: {e}"}).encode())
+
+    dropped = {"connection", "transfer-encoding"} | ({"upgrade", "sec-websocket-accept"} if status == 101 else set())
+    out_headers = {}
+    for name, value in answer.headers:
+        if (name := name.decode("latin-1")) not in dropped:
+            out_headers.setdefault(name, []).append(value.decode("latin-1"))
+    out_headers = {name: values[0] if len(values) == 1 else values for name, values in out_headers.items()}
+    out_headers["date"] = formatdate(usegmt=True)
+    if status == 101:
+        return status, out_headers, StreamingResponse(
+            functools.partial(_relay_websocket, reader, writer, conn.trailing_data[0]))
+
+    async def _stream(send, receive):
+        async def body():
+            await send({"type": "http.response.body", "body": b"", "more_body": True})
+            with contextlib.suppress(h11.RemoteProtocolError, OSError, asyncio.TimeoutError):
+                while isinstance(
+                        event := await asyncio.wait_for(_h11_next(conn, reader), TARGET_IDLE_TIMEOUT), h11.Data):
+                    await send({"type": "http.response.body", "body": bytes(event.data), "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+        tasks = [asyncio.create_task(body()), asyncio.create_task(_await_http_disconnect(receive))]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            writer.close()
+
+    return status, out_headers, StreamingResponse(_stream)
+
+
+async def _relay_websocket(reader, writer, received, send, receive):
+    """Carry one WebSocket session between the client (ASGI messages) and the target that answered 101."""
+    from wsproto.connection import Connection, ConnectionType
+    from wsproto.events import CloseConnection, Message, Ping, TextMessage
+
+    ws = Connection(ConnectionType.CLIENT, trailing_data=received)
+
+    async def client_to_target():
+        while (message := await receive())["type"] == "websocket.receive":
+            data = message.get("text")
+            writer.write(ws.send(Message(data=message["bytes"] if data is None else data)))
+            stalled = loop.call_later(TARGET_IDLE_TIMEOUT, writer.transport.abort)
+            await writer.drain()
+            stalled.cancel()
+        writer.write(ws.send(CloseConnection(code=1000)))
+
+    async def target_to_client():
+        parts = []
+        while True:
+            for event in ws.events():
+                if isinstance(event, Message):
+                    parts.append(event.data)
+                    if event.message_finished:
+                        kind, empty = ("text", "") if isinstance(event, TextMessage) else ("bytes", b"")
+                        await send({"type": "websocket.send", kind: empty.join(parts)})
+                        parts = []
+                elif isinstance(event, Ping):
+                    writer.write(ws.send(event.response()))
+                elif isinstance(event, CloseConnection):
+                    return event.code, event.reason
+            chunk = await reader.read(65536)
+            if not chunk:
+                return None
+            ws.receive_data(chunk)
+
+    loop = asyncio.get_running_loop()
+    client, target = asyncio.create_task(client_to_target()), asyncio.create_task(target_to_client())
+    target.add_done_callback(lambda task: task.cancelled() or task.exception())
+    try:
+        await asyncio.wait((client, target), return_when=asyncio.FIRST_COMPLETED)
+        client.cancel()
+        await asyncio.wait((client,))
+        if not client.cancelled() and not client.exception():
+            await asyncio.wait((target,), timeout=TARGET_IDLE_TIMEOUT)
+            return
+        closed = target.result() if target.done() and not target.exception() else None
+        code, reason = closed or (1001, None)
+        await send({"type": "websocket.close", "code": code, "reason": reason})
+        leaving = asyncio.create_task(_await_http_disconnect(receive))
+        loop.call_later(2 * TARGET_IDLE_TIMEOUT, leaving.cancel)
+        if closed:
+            await asyncio.wait((leaving,), timeout=TARGET_IDLE_TIMEOUT)
+            if leaving.done():
+                writer.write(ws.send(CloseConnection(code=code, reason=reason)))
+    finally:
+        client.cancel()
+        target.cancel()
+        writer.close()
+        loop.call_later(TARGET_IDLE_TIMEOUT, writer.transport.abort)
 
 
 async def _proxy_http_target(target, tg, method, path, headers, body, query_params, raw_query_string=None):
@@ -3312,6 +3439,7 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
     # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html#http-504-issues
     from ministack.core.responses import StreamingResponse
 
+    context = None
     if str(tg.get("Protocol") or "").upper() == "HTTPS":
         # "The load balancer does not validate these certificates": self-signed or expired ones serve.
         import ssl
@@ -3319,6 +3447,9 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
         context = ssl.create_default_context()
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+    if websocket_upgrade.get() is not None:
+        return await _open_websocket_target(host, port, context, target_path, fwd)
+    if context:
         conn = http.client.HTTPSConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT, context=context)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT)

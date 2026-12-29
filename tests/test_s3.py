@@ -14922,6 +14922,8 @@ def test_s3_inventory_configuration_crud_and_list(s3):
     for token in ("bogus", "YQ=="):
         assert _it_error(lambda: s3.list_bucket_inventory_configurations(Bucket=bucket, ContinuationToken=token)) == (
             400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+    empty_token = requests.get(f"{ENDPOINT}/{bucket}?inventory&continuation-token=")
+    assert "<IsTruncated>false</IsTruncated><ContinuationToken />" in empty_token.text
     no_id = requests.delete(f"{ENDPOINT}/{bucket}?inventory&id=")
     assert (no_id.status_code, "<Code>InvalidConfigurationId</Code>" in no_id.text) == (400, True)
 
