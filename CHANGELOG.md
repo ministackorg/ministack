@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Lambda — event filters** — some event source mapping filters silently dropped records or let the wrong ones through. For example, a filter for items without a `deletedAt` attribute never invoked the function, and `$or`, `equals-ignore-case` and array values never matched. Filters now follow the same rules as EventBridge patterns, as on AWS. Contributed by @antonie-popovic.
 ### Added
 - **S3 — bucket inventory configuration** — `PutBucketInventoryConfiguration`, `GetBucketInventoryConfiguration`, `DeleteBucketInventoryConfiguration` and `ListBucketInventoryConfigurations`, with 100 configurations a page, 1,000 a bucket and the errors of AWS (us-west-2). Before, the delete removed an empty bucket itself and the put could create one. The configuration is stored only: no inventory report is delivered. Contributed by @yyoungjin.
 
