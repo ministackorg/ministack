@@ -1052,9 +1052,8 @@ def test_scheduler_input_object_from_a_stack_is_passed_on(tick):
     from ministack.services.cloudformation import provisioners
 
     tick(0)
-    target = _schedule_props("rate(1 hour)", "")["Target"]
-    provisioners._scheduler_schedule_create(
-        "Job", {"Name": "object", "Target": {**target, "Input": {"arn": "<aws.scheduler.schedule-arn>"}}}, "stack")
+    props = _schedule_props("rate(1 hour)", {"arn": "<aws.scheduler.schedule-arn>"})
+    provisioners._scheduler_schedule_create("Job", {"Name": "object", **props}, "stack")
     text = _schedule_props("rate(1 hour)", "<aws.scheduler.attempt-number>")
     assert _request("POST", "/schedules/text", text)[0] == 200
     assert tick(10) == [{"arn": "<aws.scheduler.schedule-arn>"}, "1"]
@@ -1312,6 +1311,8 @@ def test_scheduler_refuses_invalid_values(change, message):
         assert (resp[0], _body(resp)["__type"], _body(resp)["Message"]) == (400, "ValidationException", message)
     with pytest.raises(ValueError, match=re.escape(message)):
         provisioners._scheduler_schedule_create("Job", {"Name": "new", **refused}, "stack")
+    if "ActionAfterCompletion" in change:  # not a property of the CloudFormation resource
+        message = "#: extraneous key [ActionAfterCompletion] is not permitted"
     with pytest.raises(ValueError, match=re.escape(message)):
         provisioners._scheduler_schedule_update("job", valid, refused, "stack")
     assert _request("GET", "/schedules/new")[0] == 404
