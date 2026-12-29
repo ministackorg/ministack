@@ -120,6 +120,25 @@ async def _urlopen_async(request_or_url, timeout_seconds: float):
     return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds)
 
 
+# Built by hand to leave out urllib's redirect and error handlers: every backend response comes back as it is.
+_http_proxy_opener = urllib.request.OpenerDirector()
+for _handler in (urllib.request.ProxyHandler, urllib.request.HTTPHandler, urllib.request.HTTPSHandler,
+                 urllib.request.UnknownHandler):
+    _http_proxy_opener.add_handler(_handler())
+
+
+def _open_http_proxy(request, timeout_seconds: float):
+    """``(status, headers, body)`` of an HTTP API's backend. A repeated header, such as Set-Cookie, is a list."""
+    with _http_proxy_opener.open(request, timeout=timeout_seconds) as resp:
+        headers = {}
+        for name in {n.lower(): n for n in resp.headers}.values():
+            # The connection's own headers stay on it, and the API names its own request id.
+            if name.lower() not in ("connection", "keep-alive", "transfer-encoding", "apigw-requestid"):
+                values = resp.headers.get_all(name)
+                headers[name] = values if len(values) > 1 else values[0]
+        return resp.status, headers, resp.read()
+
+
 _PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
 _JWKS_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_JWKS_TIMEOUT_SECONDS", 5.0)
 
@@ -1300,6 +1319,9 @@ def _apply_request_parameter_mappings(
         if ":" not in key:
             continue
         op, location = key.split(":", 1)
+        if location == "path":
+            # A path variable after literal text resolves without braces too: /o/$request.path.id
+            value = re.sub(r"(?<=.)\$(request\.path\.\w+)", r"${\1}", str(value))
         resolved = _resolve_mapping_value(
             value,
             request_headers=request_headers,
@@ -1475,11 +1497,17 @@ async def _handle_execute_in_scope(
             raw_query_string=raw_query_string,
         )
     elif integration_type == "HTTP_PROXY":
+        uri_path = urllib.parse.urlsplit(integration.get("integrationUri", "")).path
+        if route_key != "$default":
+            # Only a {variable} the URI names carries a part of the request path to the backend.
+            uri_path = re.sub(r"\{([^{}]+)\}", lambda m: (path_params or {}).get(m[1], m[0]), uri_path)
+        elif path != "/":
+            uri_path = uri_path.rstrip("/") + path
         mapped_headers, mapped_query, mapped_path = _apply_request_parameter_mappings(
             integration,
             request_headers=request_headers,
             request_query=query_params or {},
-            request_path=path,
+            request_path=uri_path,
             path_params=path_params or {},
             context_vars=context_vars,
             stage_vars=stage_vars,
@@ -1491,7 +1519,13 @@ async def _handle_execute_in_scope(
             mapped_headers,
             body,
             mapped_query,
+            # Sent as the client wrote it, unless a mapping changed it.
+            raw_query_string=raw_query_string if mapped_query == (query_params or {}) else None,
         )
+        if cors_cfg:
+            # The API's CORS configuration answers for the backend, also when it refuses the origin.
+            for name in [n for n in response[1] if n.lower().startswith("access-control-")]:
+                del response[1][name]
     else:
         return 500, {"Content-Type": "application/json"}, json.dumps({"message": f"Unsupported integration type: {integration_type}"}).encode()
 
@@ -1786,11 +1820,11 @@ async def _invoke_lambda_proxy(
     return status, resp_headers, resp_body
 
 
-async def _invoke_http_proxy(integration, path, method, headers, body, query_params):
-    """Forward a request to an HTTP backend."""
-    uri = integration.get("integrationUri", "")
-    url = uri.rstrip("/") + path
-    if query_params:
+async def _invoke_http_proxy(integration, path, method, headers, body, query_params, raw_query_string=None):
+    """Forward a request to ``path`` on the integration URI's host, after the URI's own query string."""
+    target = urllib.parse.urlsplit(integration.get("integrationUri", ""))
+    qs = raw_query_string
+    if qs is None:
         pairs = []
         for key, vals in query_params.items():
             if isinstance(vals, list):
@@ -1799,25 +1833,24 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
             else:
                 pairs.append((key, vals))
         qs = urllib.parse.urlencode(pairs, doseq=True)
-        if qs:
-            url = f"{url}?{qs}"
+    # The request path arrives decoded, except %25.
+    url = target._replace(path=urllib.parse.quote(path, safe="/%!$&'()*+,;=:@"),
+                          query="&".join(q for q in (target.query, qs) if q)).geturl()
 
     req = urllib.request.Request(url, data=body or None, method=method)
     for k, v in headers.items():
         if k.lower() not in ("host", "content-length"):
             req.add_header(k, v)
+    req.add_header("Via", "HTTP/1.1 AmazonAPIGateway")
+    if not body:
+        req.add_header("Content-Length", "0")
     try:
         timeout_ms = int(integration.get("timeoutInMillis") or 0)
     except (TypeError, ValueError):
         timeout_ms = 0
     timeout = min(timeout_ms / 1000, _PROXY_TIMEOUT_SECONDS) if timeout_ms > 0 else _PROXY_TIMEOUT_SECONDS
     try:
-        status, resp_headers_raw, resp_body = await asyncio.wait_for(
-            _urlopen_async(req, timeout), timeout)
-        resp_headers = {"Content-Type": resp_headers_raw.get("Content-Type", "application/json")}
-        return status, resp_headers, resp_body
-    except urllib.error.HTTPError as e:
-        return e.code, {"Content-Type": "application/json"}, e.read()
+        return await asyncio.wait_for(asyncio.to_thread(_open_http_proxy, req, timeout), timeout)
     except Exception as ex:
         if isinstance(ex, (asyncio.TimeoutError, TimeoutError)) or isinstance(
                 getattr(ex, "reason", None), TimeoutError):
