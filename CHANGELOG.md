@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **RDS Data API — statement timeout** — a long statement had no time limit and blocked every other request. Data API calls now run off the event loop, and on PostgreSQL `ExecuteStatement` and `BatchExecuteStatement` answer `StatementTimeoutException` with `dbConnectionId` after about 49 seconds. The statement is cancelled, unless `ExecuteStatement` sets `continueAfterTimeout`. Contributed by @hiddengearz.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added

@@ -6,6 +6,8 @@ REST-style JSON API (POST /Execute, /BeginTransaction, etc.)
 Routes SQL to real database containers managed by the RDS service emulator.
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -13,6 +15,7 @@ import threading
 import uuid
 
 from ministack.core.arn import ArnParseError, parse_arn
+from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
     AccountRegionScopedDict,
     error_response_json,
@@ -23,9 +26,12 @@ from ministack.core.responses import (
 
 logger = logging.getLogger("rds-data")
 
-# Active transactions: txn_id -> {conn, engine, resourceArn, database}
+# Active transactions: txn_id -> {conn, engine, resourceArn, database, lock}
 _transactions: dict = {}
 _lock = threading.Lock()
+
+# AWS documents 45 seconds, but on Aurora PostgreSQL pg_sleep(46) succeeds and longer calls end after 49.
+STATEMENT_TIMEOUT_SECONDS = 49
 
 # In-memory tracking for stub mode: remember databases/users created via SQL.
 # Keyed by cluster identifier.
@@ -637,10 +643,52 @@ async def handle_request(method, path, headers, body, query_params):
     handler = handlers.get(path)
     if not handler:
         return _error("BadRequestException", f"Unknown RDS Data API path: {path}")
-    return handler(data)
+    if handler in (_execute_statement, _batch_execute_statement):
+        return await _run_with_deadline(handler, data)
+    return await _run(handler, data)
 
 
-def _execute_statement(data):
+async def _run(handler, data, *args):
+    """Run a call on its own thread: a statement can wait on a row lock that only another request releases."""
+    def _call():
+        # Calls on one transaction share its connection, so they take turns.
+        txn = _transactions.get(data.get("transactionId"))
+        with txn["lock"] if txn else contextlib.nullcontext():
+            return handler(data, *args)
+
+    return await run_reentrant(_call, thread_name="ministack-rds-data")
+
+
+async def _run_with_deadline(handler, data):
+    running = {}  # set by the handler once a PostgreSQL statement starts; other engines have no deadline
+    work = asyncio.ensure_future(_run(handler, data, running))
+    while not running:
+        await asyncio.wait({work}, timeout=STATEMENT_TIMEOUT_SECONDS)
+        if work.done():
+            return work.result()
+
+    if handler is _execute_statement and data.get("continueAfterTimeout"):
+        return _statement_timeout_error("Request timed out", running["pid"])
+    running["timed_out"] = True
+    try:
+        await asyncio.to_thread(running["conn"].cancel)
+    except Exception as e:
+        logger.warning("Cancelling a timed-out statement failed: %s", e)
+    response = await work
+    if response[0] == 200:
+        return response  # it finished before the cancel reached it
+    return _statement_timeout_error("canceling statement due to statement timeout", 0)
+
+
+def _statement_timeout_error(message, connection_id):
+    body = json.dumps({"dbConnectionId": connection_id, "message": message}, separators=(",", ":"))
+    return 400, {
+        "Content-Type": "application/json",
+        "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    }, body.encode("utf-8")
+
+
+def _execute_statement(data, running=None):
     resource_arn = data.get("resourceArn")
     secret_arn = data.get("secretArn")
     sql = data.get("sql")
@@ -695,6 +743,8 @@ def _execute_statement(data):
                                 username=secret_user)
                 own_conn = True
 
+        if running is not None and engine in ("postgres", "aurora-postgresql"):
+            running.update(conn=conn, pid=conn.get_backend_pid())
         cursor = conn.cursor()
         cursor.execute(exec_sql, params or None)
 
@@ -789,6 +839,7 @@ def _begin_transaction(data):
             "engine": engine,
             "resourceArn": resource_arn,
             "database": database,
+            "lock": threading.Lock(),
         }
 
     return json_response({"transactionId": txn_id})
@@ -872,7 +923,7 @@ def _rollback_transaction(data):
     return json_response({"transactionStatus": "Transaction Rolled Back"})
 
 
-def _batch_execute_statement(data):
+def _batch_execute_statement(data, running=None):
     resource_arn = data.get("resourceArn")
     secret_arn = data.get("secretArn")
     sql = data.get("sql")
@@ -912,6 +963,8 @@ def _batch_execute_statement(data):
                                 username=secret_user)
                 own_conn = True
 
+        if running is not None and engine in ("postgres", "aurora-postgresql"):
+            running.update(conn=conn, pid=conn.get_backend_pid())
         cursor = conn.cursor()
         update_results = []
 
@@ -924,6 +977,9 @@ def _batch_execute_statement(data):
             exec_sql = _substitute_named_params(sql, sample)
 
             for param_set in parameter_sets:
+                # A cancel that arrives between two statements does nothing, so stop here too.
+                if running and "timed_out" in running:
+                    raise TimeoutError("statement timeout")
                 params = _convert_parameters(param_set)
                 cursor.execute(exec_sql, params or None)
                 update_results.append({"generatedFields": _generated_fields(cursor, engine)})
