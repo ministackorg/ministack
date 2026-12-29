@@ -14873,3 +14873,164 @@ def test_s3_copy_replies_carry_sse_and_the_source_checksum(s3):
         assert part["ServerSideEncryption"] == "AES256"
     finally:
         s3.abort_multipart_upload(Bucket=bucket, Key="mpu", UploadId=upload)
+
+
+def _inventory_config(config_id="c", destination=None, **changes):
+    return {"Id": config_id, "IsEnabled": True, "IncludedObjectVersions": "All", "Schedule": {"Frequency": "Daily"},
+            "Destination": {"S3BucketDestination": {
+                "Bucket": "arn:aws:s3:::reports", "Format": "CSV", **(destination or {})}}, **changes}
+
+
+def test_s3_inventory_configuration_crud_and_list(s3):
+    bucket = f"inventory-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    empty = s3.list_bucket_inventory_configurations(Bucket=bucket)
+    assert (empty["IsTruncated"], "InventoryConfigurationList" in empty) == (False, False)
+    full = _inventory_config(
+        "full", {"AccountId": "123456789012", "Format": "Parquet", "Prefix": "p", "Encryption": {"SSES3": {}}},
+        IsEnabled=False, IncludedObjectVersions="Current", Schedule={"Frequency": "Weekly"},
+        Filter={"Prefix": "logs/"}, OptionalFields=["StorageClass", "Size"])
+    kms = _inventory_config("kms", {"Encryption": {"SSEKMS": {"KeyId": "arn:aws:kms:us-east-1:123456789012:key/x"}}})
+    configs = [_inventory_config("B"), _inventory_config("b"), full, kms]
+    for config in reversed(configs):
+        resp = s3.put_bucket_inventory_configuration(
+            Bucket=bucket, Id=config["Id"], InventoryConfiguration=config)
+        assert resp["ResponseMetadata"]["HTTPStatusCode"] == 204
+    assert s3.list_bucket_inventory_configurations(Bucket=bucket)["InventoryConfigurationList"] == configs
+    assert "<ListInventoryConfigurationsResult " in requests.get(f"{ENDPOINT}/{bucket}?inventory&id=").text
+
+    raw = requests.get(f"{ENDPOINT}/{bucket}?inventory&id=full")
+    assert raw.text.endswith(
+        '<InventoryConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>full</Id>'
+        '<IsEnabled>false</IsEnabled><Filter><Prefix>logs/</Prefix></Filter><Destination><S3BucketDestination>'
+        '<Format>Parquet</Format><AccountId>123456789012</AccountId><Bucket>arn:aws:s3:::reports</Bucket>'
+        '<Prefix>p</Prefix><Encryption><SSE-S3 /></Encryption></S3BucketDestination></Destination>'
+        '<Schedule><Frequency>Weekly</Frequency></Schedule><IncludedObjectVersions>Current</IncludedObjectVersions>'
+        '<OptionalFields><Field>StorageClass</Field><Field>Size</Field></OptionalFields></InventoryConfiguration>')
+
+    replaced = _inventory_config("full", {"Format": "ORC"}, OptionalFields=[])
+    s3.put_bucket_inventory_configuration(Bucket=bucket, Id="full", InventoryConfiguration=replaced)
+    assert s3.get_bucket_inventory_configuration(Bucket=bucket, Id="full")["InventoryConfiguration"] == replaced
+
+    assert s3.delete_bucket_inventory_configuration(
+        Bucket=bucket, Id="full")["ResponseMetadata"]["HTTPStatusCode"] == 204
+    configs.remove(full)
+    assert s3.list_bucket_inventory_configurations(Bucket=bucket)["InventoryConfigurationList"] == configs
+    missing = (404, "NoSuchConfiguration", "The specified configuration does not exist.")
+    assert _it_error(lambda: s3.get_bucket_inventory_configuration(Bucket=bucket, Id="full")) == missing
+    assert _it_error(lambda: s3.delete_bucket_inventory_configuration(Bucket=bucket, Id="full")) == missing
+    for token in ("bogus", "YQ=="):
+        assert _it_error(lambda: s3.list_bucket_inventory_configurations(Bucket=bucket, ContinuationToken=token)) == (
+            400, "MalformedContinuationToken", "The continuation-token you provided invalid.")
+    no_id = requests.delete(f"{ENDPOINT}/{bucket}?inventory&id=")
+    assert (no_id.status_code, "<Code>InvalidConfigurationId</Code>" in no_id.text) == (400, True)
+
+    s3.delete_bucket(Bucket=bucket)
+    for call in (lambda: s3.get_bucket_inventory_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.list_bucket_inventory_configurations(Bucket=bucket),
+                 lambda: s3.delete_bucket_inventory_configuration(Bucket=bucket, Id="b"),
+                 lambda: s3.put_bucket_inventory_configuration(
+                     Bucket=bucket, Id="b", InventoryConfiguration=_inventory_config("b"))):
+        assert _it_error(call)[:2] == (404, "NoSuchBucket")
+    s3.create_bucket(Bucket=bucket)
+    assert "InventoryConfigurationList" not in s3.list_bucket_inventory_configurations(Bucket=bucket)
+    s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_inventory_configuration_validation(s3):
+    bucket = f"inventory-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+
+    def put(config, config_id=None):
+        return _it_error(lambda: s3.put_bucket_inventory_configuration(
+            Bucket=bucket, Id=config_id or config["Id"], InventoryConfiguration=config))
+
+    try:
+        for config in (
+                _inventory_config("x" * 65), _inventory_config("a/b"), _inventory_config("c\n"),
+                _inventory_config(IncludedObjectVersions="Some"), _inventory_config(Schedule={"Frequency": "Hourly"}),
+                _inventory_config(destination={"Format": "JSON"}), _inventory_config(OptionalFields=["Nope"]),
+                _inventory_config(destination={"Prefix": ""}), _inventory_config(destination={"AccountId": ""}),
+                _inventory_config(destination={"Encryption": {}}), _inventory_config(Filter={"Prefix": ""}),
+                _inventory_config(destination={"Encryption": {"SSEKMS": {"KeyId": ""}}}),
+                _inventory_config(destination={"Encryption": {"SSES3": {}, "SSEKMS": {"KeyId": "arn:aws:kms:x"}}})):
+            assert put(config)[:2] == (400, "MalformedXML"), config
+        document = (
+            '<InventoryConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Id>c</Id>'
+            "<IsEnabled>true</IsEnabled><IncludedObjectVersions>All</IncludedObjectVersions>"
+            "<Schedule><Frequency>Daily</Frequency></Schedule><Destination><S3BucketDestination><Format>CSV</Format>"
+            "<Bucket>arn:aws:s3:::reports</Bucket></S3BucketDestination></Destination></InventoryConfiguration>")
+        end = "</InventoryConfiguration>"
+        for old, new in (
+                (document, "not XML"), ("<IsEnabled>true</IsEnabled>", ""),
+                ("<IncludedObjectVersions>All</IncludedObjectVersions>", ""),
+                ("<Schedule><Frequency>Daily</Frequency></Schedule>", ""),
+                ("<Bucket>arn:aws:s3:::reports</Bucket>", ""),
+                (' xmlns="http://s3.amazonaws.com/doc/2006-03-01/"', ""), ("2006-03-01", "other"),
+                ('2006-03-01/"', '2006-03-01/" a="b"'),
+                ("InventoryConfiguration", "Other"), ("true", "TRUE"), ("</Id>", "</Id>x"),
+                ("<Format>CSV</Format>", "<Format>CSV</Format><Format>ORC</Format>"),
+                (end, f"<Field>Size</Field>{end}"),
+                (end, f"<Filter><Prefix>p</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></Filter>{end}"),
+                ("</S3Buck", "<Encryption><SSE-S3>x</SSE-S3></Encryption></S3Buck")):
+            resp = requests.put(f"{ENDPOINT}/{bucket}?inventory&id=c", data=document.replace(old, new))
+            assert (resp.status_code, "<Code>MalformedXML</Code>" in resp.text) == (400, True), (old, new)
+        no_id = requests.put(f"{ENDPOINT}/{bucket}?inventory", data=document)
+        assert (no_id.status_code, "Missing required parameter for this request: id" in no_id.text) == (400, True)
+        assert put(_inventory_config("other"), "c") == (
+            400, "IdMismatch", "Document ID does not match the specified configuration ID.")
+        for arn, message in (("reports", "Invalid bucket ARN."), ("arn:aws:s3:::", "Invalid bucket ARN."),
+                             ("arn:aws:sqs:us-east-1:123456789012:q", "Bucket ARN must have the s3 service."),
+                             ("arn::s3:::reports", "Invalid bucket ARN."),
+                             ("arn:aws:s3:us-east-1::reports", "Bucket ARN should not specify a region."),
+                             ("arn:aws:s3::123456789012:reports", "Bucket ARN should not specify a namespace."),
+                             ("arn:aws:s3:::ab", "Invalid Bucket Name: ab"),
+                             ("arn:aws:s3:::reports/key", "Invalid Bucket Name: reports/key")):
+            assert put(_inventory_config(destination={"Bucket": arn})) == (400, "InvalidS3DestinationBucket", message)
+        for key, message in (("x", "Invalid kms key id ARN."),
+                             ("arn:aws:s3:::reports", "Kms key id ARN must have the kms service."),
+                             ("arn:aws:kms:::key/x", "Kms key id ARN should specify a region.")):
+            assert put(_inventory_config(destination={"Encryption": {"SSEKMS": {"KeyId": key}}})) == (
+                400, "InvalidKmskeyId", message)
+        assert put(_inventory_config(destination={"Prefix": "p" * 513})) == (
+            400, "InvalidS3DestinationBucketPrefix", "S3BucketDestination Prefix cannot be longer than 512 bytes.")
+        assert put(_inventory_config(destination={"Bucket": "reports"}, Filter={"Prefix": "p" * 1025})) == (
+            400, "InvalidFilterPrefix", "Filter Prefix cannot be longer than 1024 bytes.")
+        assert "InventoryConfigurationList" not in s3.list_bucket_inventory_configurations(Bucket=bucket)
+        for config in (_inventory_config("x" * 64, {"Bucket": "arn:aws:s3:::" + "a" * 255}),
+                       _inventory_config("name", {"Bucket": "arn:aws:s3:::Re_ports", "Prefix": "p" * 512}),
+                       _inventory_config("filter", {"Bucket": "arn:aws:s3:::-ab"}, Filter={"Prefix": "p" * 1024})):
+            s3.put_bucket_inventory_configuration(Bucket=bucket, Id=config["Id"], InventoryConfiguration=config)
+        assert requests.put(f"{ENDPOINT}/{bucket}?inventory&id=c",
+                            data=document.replace("true", " 1 ")).status_code == 204
+        assert "<IsEnabled>true</IsEnabled>" in requests.get(f"{ENDPOINT}/{bucket}?inventory&id=c").text
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_inventory_configuration_pages_and_limit(s3):
+    """Recorded on AWS (us-west-2, 2026-12-28): 100 configurations a page, 1,000 a bucket."""
+    bucket = f"inventory-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+
+    def put(config_id):
+        s3.put_bucket_inventory_configuration(
+            Bucket=bucket, Id=config_id, InventoryConfiguration=_inventory_config(config_id))
+
+    ids = [f"n{i:04}" for i in range(1000)]
+    try:
+        for config_id in ids:
+            put(config_id)
+        assert _it_error(lambda: put("one-more")) == (
+            400, "TooManyConfigurations", "You have attempted to create more configurations than the 1000 allowed.")
+        put(ids[0])
+        listed, token = [], {}
+        for end in range(100, 1001, 100):
+            page = s3.list_bucket_inventory_configurations(Bucket=bucket, **token)
+            listed += [c["Id"] for c in page["InventoryConfigurationList"]]
+            assert listed == ids[:end]
+            assert page.get("ContinuationToken") == token.get("ContinuationToken")
+            assert (page["IsTruncated"], "NextContinuationToken" in page) == (end < 1000, end < 1000)
+            token = {"ContinuationToken": page.get("NextContinuationToken")}
+    finally:
+        s3.delete_bucket(Bucket=bucket)

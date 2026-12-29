@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **S3 — bucket inventory configuration** — `PutBucketInventoryConfiguration`, `GetBucketInventoryConfiguration`, `DeleteBucketInventoryConfiguration` and `ListBucketInventoryConfigurations`, with 100 configurations a page, 1,000 a bucket and the errors of AWS (us-west-2). Before, the delete removed an empty bucket itself and the put could create one. The configuration is stored only: no inventory report is delivered. Contributed by @yyoungjin.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
