@@ -31,7 +31,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from ministack.core import container_reaper, persistence
 from ministack.core.arn import ArnParseError, parse_arn
@@ -57,7 +57,6 @@ _MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
 
 DOCKER_NETWORK = os.environ.get("DOCKER_NETWORK", "")
 DATAPLANE_ENABLED = os.environ.get("OPENSEARCH_DATAPLANE", "0") == "1"
-OPENSEARCH_PERSIST = os.environ.get("OPENSEARCH_PERSIST", "0").lower() in ("1", "true", "yes")
 DASHBOARDS_ENABLED = os.environ.get("OPENSEARCH_DASHBOARDS", "0") == "1"
 BASE_PORT = int(os.environ.get("OPENSEARCH_BASE_PORT", "14571"))
 DASHBOARDS_BASE_PORT = int(os.environ.get("OPENSEARCH_DASHBOARDS_BASE_PORT", "15601"))
@@ -67,7 +66,8 @@ _OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE = os.environ.get("OPENSEARCH_DASHBOARDS_IM
 DASHBOARDS_IMAGE = _OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE or "opensearchproject/opensearch-dashboards:2.15.0"
 ENDPOINT_OVERRIDE = os.environ.get("MINISTACK_OPENSEARCH_ENDPOINT", "")
 _PROCESSING_WAIT_SECONDS = 900
-_UPGRADE_READY_TIMEOUT = float(os.environ.get("OPENSEARCH_UPGRADE_READY_TIMEOUT", "60"))
+_UPGRADE_READY_TIMEOUT = 60.0
+ENGINE_DATA_DIR = "/usr/share/opensearch/data"
 
 # Versions returned by ListVersions (captured from real AWS us-east-1, 2026-12-28).
 _SUPPORTED_VERSIONS = [
@@ -237,18 +237,8 @@ class OpenSearchServiceError(ValueError):
         self.message = message
 
 
-def _collect_domain_volumes() -> set[str]:
-    volume_names = set()
-    for (account_id, region, name), rec in list(_domains.all_items()):
-        scope = hashlib.sha1(f"{account_id}:{region}".encode()).hexdigest()[:12]
-        volume_names.add(f"ministack-opensearch-data-{scope}-{name}")
-        if rec.get("_DataVolumeName"):
-            volume_names.add(rec["_DataVolumeName"])
-    return volume_names
-
-
 def reset():
-    volume_names = _collect_domain_volumes()
+    volume_names = {rec["_DataVolumeName"] for _key, rec in _domains.all_items() if rec.get("_DataVolumeName")}
     _domains.clear()
     _tags.clear()
     _change_progress.clear()
@@ -315,7 +305,6 @@ def _restore_state(data):
     )
     _restore_package_store(_packages, data.get("packages", {}), package_regions)
     _tags.update(data.get("tags", {}))
-    _recover_interrupted_upgrades()
 
 
 def _fail_interrupted_upgrade(name: str, rec: dict) -> None:
@@ -335,26 +324,7 @@ def _fail_interrupted_upgrade(name: str, rec: dict) -> None:
     if not isinstance(cpd, dict):
         return
     if cpd.get("ConfigChangeStatus") == "Pending" and cpd.get("ChangeId"):
-        _fail_change(name, rec, cpd["ChangeId"])
-
-
-def _recover_interrupted_upgrades() -> None:
-    original_account = get_account_id()
-    original_region = get_region()
-    try:
-        for (account_id, region, name), rec in list(_domains.all_items()):
-            in_flight = rec.get("UpgradeProcessing") or (
-                isinstance(rec.get("_UpgradeStatus"), dict)
-                and rec["_UpgradeStatus"].get("StepStatus") == "IN_PROGRESS"
-            )
-            if not in_flight:
-                continue
-            set_request_account_id(account_id)
-            set_request_region(region)
-            _fail_interrupted_upgrade(name, rec)
-    finally:
-        set_request_account_id(original_account)
-        set_request_region(original_region)
+        _record_change(name, rec, change_id=cpd["ChangeId"], status="FAILED")
 
 
 def _legacy_items(restored):
@@ -524,23 +494,8 @@ def _container_name(domain_name: str) -> str:
     return f"ministack-opensearch-{_scope()}-{domain_name}"
 
 
-_ENGINE_DATA_DIR = "/usr/share/opensearch/data"
-
-
 def _dashboards_container_name(domain_name: str) -> str:
     return f"ministack-opensearch-dashboards-{_scope()}-{domain_name}"
-
-
-@dataclass(frozen=True)
-class _SpawnOptions:
-    volume_name: str = ""
-    host_port: int | None = None
-    dash_port: int | None = None
-
-
-_spawn_options_var: contextvars.ContextVar[_SpawnOptions] = contextvars.ContextVar(
-    "_opensearch_spawn_options", default=_SpawnOptions()
-)
 
 
 def _endpoint_port(endpoint: str | None) -> int | None:
@@ -556,7 +511,7 @@ def _data_volume_name(domain_name: str, generation: str = "") -> str:
 
 
 def _initial_data_volume_name(domain_name: str) -> str:
-    return _data_volume_name(domain_name) if OPENSEARCH_PERSIST else _data_volume_name(domain_name, new_uuid()[:8])
+    return _data_volume_name(domain_name) if persistence.PERSIST_STATE else _data_volume_name(domain_name, new_uuid()[:8])
 
 
 def _ensure_data_volume(docker, volume_name: str, domain_name: str) -> None:
@@ -581,10 +536,10 @@ def _copy_data_volume(docker, source_volume: str, target_volume: str, image: str
             name=f"{target_volume}-copy",
             user="0",
             entrypoint=["/bin/sh", "-c"],
-            command=[f"cp -a /tmp/src-data/. {_ENGINE_DATA_DIR}/"],
+            command=[f"cp -a /tmp/src-data/. {ENGINE_DATA_DIR}/"],
             volumes={
                 source_volume: {"bind": "/tmp/src-data", "mode": "ro"},
-                target_volume: {"bind": _ENGINE_DATA_DIR, "mode": "rw"},
+                target_volume: {"bind": ENGINE_DATA_DIR, "mode": "rw"},
             },
             labels=container_reaper.own_labels("opensearch"),
             remove=True,
@@ -621,14 +576,15 @@ def _ensure_image_local(docker_client, image: str) -> bool:
         return False
 
 
-def _remove_volume_by_name(volume_name: str) -> None:
-    docker = _get_docker()
+def _remove_volume_by_name(volume_name: str, docker=None) -> None:
+    """Best-effort removal of a named data volume."""
+    docker = docker or _get_docker()
     if not docker or not volume_name:
         return
     try:
         docker.volumes.get(volume_name).remove()
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("OpenSearch: failed to remove volume %s: %s", volume_name, e)
 
 
 def _remove_container_by_id(cid: str) -> None:
@@ -654,77 +610,58 @@ def _next_free_port(counter):
         return port
 
 
+def _versioned_image(repository: str, override: str, default: str, engine_version: str) -> str:
+    """The image tag matching an OpenSearch_X.Y EngineVersion, unless the image is overridden."""
+    match = None if override else _OPENSEARCH_VERSION_RE.match(engine_version or "")
+    return f"{repository}:{match.group(1)}.0" if match else default
+
+
 def _image_for_engine_version(engine_version: str) -> str:
-    """Resolve the Docker image for an OpenSearch EngineVersion."""
-    if _OPENSEARCH_IMAGE_OVERRIDE:
-        return DEFAULT_IMAGE
-    match = _OPENSEARCH_VERSION_RE.match(engine_version or "")
-    if match:
-        return f"opensearchproject/opensearch:{match.group(1)}.0"
-    return DEFAULT_IMAGE
+    return _versioned_image("opensearchproject/opensearch", _OPENSEARCH_IMAGE_OVERRIDE, DEFAULT_IMAGE, engine_version)
 
 
 def _dashboards_image_for_engine_version(engine_version: str) -> str:
-    """Resolve the Docker image for OpenSearch Dashboards matching EngineVersion."""
-    if _OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE:
-        return DASHBOARDS_IMAGE
-    match = _OPENSEARCH_VERSION_RE.match(engine_version or "")
-    if match:
-        return f"opensearchproject/opensearch-dashboards:{match.group(1)}.0"
-    return DASHBOARDS_IMAGE
+    return _versioned_image(
+        "opensearchproject/opensearch-dashboards", _OPENSEARCH_DASHBOARDS_IMAGE_OVERRIDE, DASHBOARDS_IMAGE, engine_version
+    )
 
 
-def _container_has_exited(docker, cid: str) -> bool:
-    try:
-        container = docker.containers.get(cid)
-        container.reload()
-        return getattr(container, "status", "") in ("exited", "dead")
-    except Exception:
-        return False
-
-
-def _engine_http_ready(host: str, port: int) -> bool:
-    conn = None
-    try:
-        conn = http.client.HTTPConnection(host, port, timeout=2)
-        conn.request("GET", "/")
-        return conn.getresponse().status == 200
-    except (OSError, http.client.HTTPException):
-        return False
-    finally:
-        if conn is not None:
+def wait_for_engine(host, port, deadline, docker=None, cid=None):
+    """Poll the engine's HTTP API until it answers 200, the deadline passes or its container exits."""
+    while time.monotonic() < deadline:
+        if docker is not None and cid:
             try:
-                conn.close()
+                if docker.containers.get(cid).status in ("exited", "dead"):
+                    return False
             except Exception:
                 pass
-
-
-def _wait_for_engine_ready(docker, cid: str, host: str, port: int) -> bool:
-    deadline = time.monotonic() + _UPGRADE_READY_TIMEOUT
-    while time.monotonic() < deadline:
-        if _container_has_exited(docker, cid):
-            return False
-        if _engine_http_ready(host, port):
-            return True
-        time.sleep(0.5)
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=2)
+            conn.request("GET", "/")
+            ok = conn.getresponse().status == 200
+            conn.close()
+            if ok:
+                return True
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(1)
     return False
 
 
-@dataclass(frozen=True)
-class _EngineContainerSpec:
-    name: str
-    labels: dict
-    host_port: int | None = None
-    volumes: dict | None = None
-    image: str = DEFAULT_IMAGE
+def start_engine_container(docker, name: str, labels: dict, host_port=None, volumes=None, image=DEFAULT_IMAGE):
+    """Run one single-node OpenSearch engine container.
 
-
-def _container_run_kwargs(spec: _EngineContainerSpec) -> dict:
+    Returns ``(container_id, host, port)`` for reaching its HTTP API. With
+    ``host_port=None`` Docker picks the published port. ``volumes``, if given,
+    is passed through to ``containers.run`` unchanged (a named volume bound to
+    the data dir, so data survives a container restart). Raises on failure.
+    Shared with the OpenSearch Serverless data plane.
+    """
     run_kwargs = dict(
-        image=apply_image_prefix(spec.image or DEFAULT_IMAGE), detach=True,
-        ports={"9200/tcp": container_reaper.published_port(spec.host_port)},
-        name=spec.name,
-        labels=spec.labels,
+        image=apply_image_prefix(image), detach=True,
+        ports={"9200/tcp": container_reaper.published_port(host_port)},
+        name=name,
+        labels=labels,
         environment={
             "discovery.type": "single-node",
             # Disable security plugin so test code can talk to the cluster
@@ -737,74 +674,32 @@ def _container_run_kwargs(spec: _EngineContainerSpec) -> dict:
         },
         ulimits=[{"Name": "memlock", "Soft": -1, "Hard": -1}],
     )
-    if spec.volumes is not None:
-        run_kwargs["volumes"] = spec.volumes
+    if volumes is not None:
+        run_kwargs["volumes"] = volumes
     if DOCKER_NETWORK:
         run_kwargs["network"] = DOCKER_NETWORK
-    return run_kwargs
-
-
-def _resolve_container_endpoint(container, host_port):
-    host, port = _MINISTACK_HOST, host_port
-    settings = {}
-    if DOCKER_NETWORK or host_port is None:
-        container.reload()
-        settings = container.attrs.get("NetworkSettings", {})
-    if DOCKER_NETWORK:
-        ip = settings.get("Networks", {}).get(DOCKER_NETWORK, {}).get("IPAddress", "")
-        if ip:
-            host, port = ip, 9200
-    if port is None:
-        bindings = (settings.get("Ports") or {}).get("9200/tcp") or []
-        port = int(bindings[0]["HostPort"])
-    return host, port
-
-
-def _start_container(docker, spec: _EngineContainerSpec):
-    run_kwargs = _container_run_kwargs(spec)
     container, host_port = container_reaper.run_on_free_port(
         docker, lambda kwargs: docker.containers.run(**kwargs), run_kwargs, lambda: _next_free_port(_port_counter))
     try:
-        host, port = _resolve_container_endpoint(container, host_port)
+        host, port = _MINISTACK_HOST, host_port
+        if DOCKER_NETWORK or host_port is None:
+            container.reload()
+            settings = container.attrs.get("NetworkSettings", {})
+        if DOCKER_NETWORK:
+            ip = settings.get("Networks", {}).get(DOCKER_NETWORK, {}).get("IPAddress", "")
+            if ip:
+                host, port = ip, 9200
+        if port is None:
+            bindings = (settings.get("Ports") or {}).get("9200/tcp") or []
+            port = int(bindings[0]["HostPort"])
     except Exception:
         _remove_container_by_id(container.id)
         raise
     return container.id, host, port
 
 
-def start_engine_container(docker, name: str, labels: dict, host_port=None, volumes=None):
-    """Run one single-node OpenSearch engine container.
-
-    Returns ``(container_id, host, port)`` for reaching its HTTP API. With
-    ``host_port=None`` Docker picks the published port. ``volumes``, if given,
-    is passed through to ``containers.run`` unchanged (a named volume bound to
-    the data dir, so data survives a container restart). Raises on failure.
-    Shared with the OpenSearch Serverless data plane.
-    """
-    return _start_container(
-        docker,
-        _EngineContainerSpec(name=name, labels=labels, host_port=host_port, volumes=volumes),
-    )
-
-
-def _resolve_spawn_volume(domain_name: str, volume_name: str | None) -> str:
-    return volume_name or _spawn_options_var.get().volume_name or _data_volume_name(domain_name)
-
-
-def _resolve_spawn_port() -> int:
-    return _spawn_options_var.get().host_port or _next_free_port(_port_counter)
-
-
-def _spawn_dataplane_with_options(domain_name: str, engine_version: str, options: _SpawnOptions) -> tuple:
-    token = _spawn_options_var.set(options)
-    try:
-        return _spawn_dataplane(domain_name, engine_version)
-    finally:
-        _spawn_options_var.reset(token)
-
-
-def _spawn_dashboards_container(docker, domain_name: str, engine_version: str, labels: dict) -> tuple:
-    dash_host_port = _spawn_options_var.get().dash_port or _next_free_port(_dashboards_port_counter)
+def _spawn_dashboards_container(docker, domain_name: str, engine_version: str, labels: dict, dash_port=None) -> tuple:
+    dash_host_port = dash_port or _next_free_port(_dashboards_port_counter)
     try:
         dash_kwargs = dict(
             image=apply_image_prefix(_dashboards_image_for_engine_version(engine_version)),
@@ -829,7 +724,7 @@ def _spawn_dashboards_container(docker, domain_name: str, engine_version: str, l
         return None, None
 
 
-def _spawn_dataplane(domain_name: str, engine_version: str, volume_name: str | None = None):
+def _spawn_dataplane(domain_name: str, engine_version: str, volume_name: str = "", host_port=None, dash_port=None):
     """Spawn an OpenSearch container.
 
     Returns ``(host, port, container_id, dashboards_endpoint, dashboards_cid)``.
@@ -853,8 +748,8 @@ def _spawn_dataplane(domain_name: str, engine_version: str, volume_name: str | N
         )
         return stub_host, stub_port, None, None, None
 
-    host_port = _resolve_spawn_port()
-    vol_name = _resolve_spawn_volume(domain_name, volume_name)
+    host_port = host_port or _next_free_port(_port_counter)
+    vol_name = volume_name or _data_volume_name(domain_name)
     _ensure_data_volume(docker, vol_name, domain_name)
 
     labels = {
@@ -867,15 +762,10 @@ def _spawn_dataplane(domain_name: str, engine_version: str, volume_name: str | N
         "com.docker.compose.project": "ministack",
     }
     try:
-        cid, endpoint_host, endpoint_port = _start_container(
-            docker,
-            _EngineContainerSpec(
-                name=_container_name(domain_name),
-                labels=labels,
-                host_port=host_port,
-                volumes={vol_name: {"bind": _ENGINE_DATA_DIR, "mode": "rw"}},
-                image=_image_for_engine_version(engine_version),
-            ),
+        cid, endpoint_host, endpoint_port = start_engine_container(
+            docker, _container_name(domain_name), labels, host_port,
+            volumes={vol_name: {"bind": ENGINE_DATA_DIR, "mode": "rw"}},
+            image=_image_for_engine_version(engine_version),
         )
         logger.info(
             "OpenSearch: started container %s at %s:%s",
@@ -886,7 +776,7 @@ def _spawn_dataplane(domain_name: str, engine_version: str, volume_name: str | N
         return stub_host, stub_port, None, None, None
 
     dash_endpoint, dash_cid = (
-        _spawn_dashboards_container(docker, domain_name, engine_version, labels)
+        _spawn_dashboards_container(docker, domain_name, engine_version, labels, dash_port)
         if DASHBOARDS_ENABLED
         else (None, None)
     )
@@ -931,6 +821,8 @@ def _restore_domain_dataplanes() -> None:
                 continue
             set_request_account_id(account_id)
             set_request_region(region)
+            if rec.get("UpgradeProcessing") or (rec.get("_UpgradeStatus") or {}).get("StepStatus") == "IN_PROGRESS":
+                _fail_interrupted_upgrade(name, rec)
             _teardown_dataplane(rec)
             _teardown_named_dataplane(name)
             rec.pop("_ContainerId", None)
@@ -938,8 +830,8 @@ def _restore_domain_dataplanes() -> None:
             rec.pop("DashboardEndpoint", None)
             vol_name = rec.get("_DataVolumeName") or _initial_data_volume_name(name)
             rec["_DataVolumeName"] = vol_name
-            host, port, cid, dash_endpoint, dash_cid = _spawn_dataplane_with_options(
-                name, rec.get("EngineVersion", _DEFAULT_VERSION), _SpawnOptions(volume_name=vol_name)
+            host, port, cid, dash_endpoint, dash_cid = _spawn_dataplane(
+                name, rec.get("EngineVersion", _DEFAULT_VERSION), vol_name
             )
             rec["_Endpoint"] = f"{host}:{port}"
             rec["_ContainerId"] = cid
@@ -1206,9 +1098,7 @@ def _new_domain_record(name, payload):
         # Processing=True and provisions asynchronously; do the same.
         host, port, cid, dash_endpoint, dash_cid = "localhost", BASE_PORT, None, None, None
     else:
-        host, port, cid, dash_endpoint, dash_cid = _spawn_dataplane_with_options(
-            name, engine_version, _SpawnOptions(volume_name=data_volume)
-        )
+        host, port, cid, dash_endpoint, dash_cid = _spawn_dataplane(name, engine_version, data_volume)
     endpoint = f"{host}:{port}"
 
     rec = {
@@ -1281,9 +1171,7 @@ def _new_domain_record(name, payload):
 
         def _finish_domain_start():
             try:
-                spawned = _spawn_dataplane_with_options(
-                    name, engine_version, _SpawnOptions(volume_name=data_volume)
-                )
+                spawned = _spawn_dataplane(name, engine_version, data_volume)
             except Exception:
                 logger.warning("OpenSearch: deferred dataplane start failed for %s", name)
                 spawned = (None, None, None, None, None)
@@ -1535,66 +1423,13 @@ def _change_property_entries(rec, key):
     return [f"{key} : {value}"]
 
 
-def _record_pending_change(name, rec, pending_entries):
-    """Register an in-flight change in _Changes and _change_progress so polling
-    DescribeDomainChangeProgress with the returned ChangeId reports PENDING."""
-    now = _now()
-    change_id = new_uuid()
-    progress = {
-        "ChangeId": change_id,
-        "StartTime": now,
-        "LastUpdatedTime": now,
-        "Status": "PENDING",
-        "PendingProperties": list(pending_entries),
-        "CompletedProperties": [],
-        "TotalNumberOfStages": 0,
-        "ConfigChangeStatus": "Pending",
-        "InitiatedBy": "CUSTOMER",
-    }
-    _change_progress[name] = progress
-    rec.setdefault("_Changes", {})[change_id] = progress
-    rec["ChangeProgressDetails"] = {
-        "ChangeId": change_id,
-        "ConfigChangeStatus": "Pending",
-        "InitiatedBy": "CUSTOMER",
-        "StartTime": now,
-        "LastUpdatedTime": now,
-    }
-    return change_id
-
-
-def _fail_change(name, rec, change_id):
-    now = _now()
-    existing = (rec.get("_Changes") or {}).get(change_id) or {}
-    start_time = existing.get("StartTime", now)
-    progress = {
-        "ChangeId": change_id,
-        "StartTime": start_time,
-        "LastUpdatedTime": now,
-        "Status": "FAILED",
-        "PendingProperties": [],
-        "CompletedProperties": [],
-        "TotalNumberOfStages": 0,
-        "ConfigChangeStatus": "Failed",
-        "InitiatedBy": "CUSTOMER",
-    }
-    _change_progress[name] = progress
-    rec.setdefault("_Changes", {})[change_id] = progress
-    rec["ChangeProgressDetails"] = {
-        "ChangeId": change_id,
-        "ConfigChangeStatus": "Failed",
-        "InitiatedBy": "CUSTOMER",
-        "StartTime": start_time,
-        "LastUpdatedTime": now,
-    }
-
-
-def _apply_change_progress(rec, completed_properties, change_id=None):
-    """Apply a completed configuration change to `rec` and return its progress record."""
+def _record_change(name, rec, completed_properties=(), change_id=None, status="COMPLETED", pending_properties=()):
+    """Record a configuration change, reported by DescribeDomainChangeProgress and
+    summarized on the domain's ChangeProgressDetails under the same ChangeId. Earlier changes
+    stay readable by their ChangeId (real AWS, us-west-2)."""
     now = _now()
     change_id = change_id or new_uuid()
-    existing = (rec.get("_Changes") or {}).get(change_id) or {}
-    start_time = existing.get("StartTime", now)
+    start_time = ((rec.get("_Changes") or {}).get(change_id) or {}).get("StartTime", now)
     entries = []
     for key in completed_properties:
         entries.extend(_change_property_entries(rec, key))
@@ -1602,14 +1437,14 @@ def _apply_change_progress(rec, completed_properties, change_id=None):
         "ChangeId": change_id,
         "StartTime": start_time,
         "LastUpdatedTime": now,
-        "Status": "COMPLETED",
-        "PendingProperties": [],
+        "Status": status,
+        "PendingProperties": list(pending_properties),
         "CompletedProperties": entries,
         "TotalNumberOfStages": 0,
-        "ConfigChangeStatus": "Completed",
+        "ConfigChangeStatus": status.capitalize(),
         "InitiatedBy": "CUSTOMER",
     }
-    if len(completed_properties) == 1 and completed_properties[0] in _CHANGE_STAGES:
+    if status == "COMPLETED" and len(completed_properties) == 1 and completed_properties[0] in _CHANGE_STAGES:
         stage_name, description = _CHANGE_STAGES[completed_properties[0]]
         progress["ChangeProgressStages"] = [
             {"Name": "Validation", "Status": "COMPLETED", "Description": "Validation Succeeded.",
@@ -1617,22 +1452,16 @@ def _apply_change_progress(rec, completed_properties, change_id=None):
             {"Name": stage_name, "Status": "COMPLETED", "Description": description, "LastUpdated": now},
         ]
         progress["TotalNumberOfStages"] = 2
+    _change_progress[name] = progress
     rec.setdefault("_Changes", {})[change_id] = progress
     rec["ChangeProgressDetails"] = {
         "ChangeId": change_id,
-        "ConfigChangeStatus": "Completed",
+        "ConfigChangeStatus": status.capitalize(),
         "InitiatedBy": "CUSTOMER",
         "StartTime": start_time,
         "LastUpdatedTime": now,
     }
-    return progress
-
-
-def _record_change(name, rec, completed_properties, change_id=None):
-    """Record a completed configuration change, reported by DescribeDomainChangeProgress and
-    summarized on the domain's ChangeProgressDetails under the same ChangeId. Earlier changes
-    stay readable by their ChangeId (real AWS, us-west-2)."""
-    _change_progress[name] = _apply_change_progress(rec, completed_properties, change_id=change_id)
+    return change_id
 
 
 def delete_domain_record(name, missing_ok=False):
@@ -2076,42 +1905,42 @@ def _upgrade_response(job: _UpgradeJob, change_details=None):
     return _json(200, out)
 
 
-def _record_check_only_upgrade(rec: dict, job: _UpgradeJob, now: int) -> None:
+def _set_upgrade_state(rec: dict, job: _UpgradeJob, status: str, now: int, issues=None, history=True) -> None:
+    """Write the upgrade's GetUpgradeStatus answer and its GetUpgradeHistory entry."""
+    check_only = job.perform_check_only
     rec["_UpgradeStatus"] = {
-        "UpgradeStep": "PRE_UPGRADE_CHECK",
-        "StepStatus": "SUCCEEDED",
+        "UpgradeStep": "PRE_UPGRADE_CHECK" if check_only else "UPGRADE",
+        "StepStatus": status,
         "UpgradeName": job.upgrade_name,
     }
+    rec["_LastUpgradeWasCheckOnly"] = check_only
+    if not history:
+        return
+    if job.history_entry is None:
+        job.history_entry = {"UpgradeName": job.upgrade_name, "StartTimestamp": now}
+        rec.setdefault("_UpgradeHistory", []).append(job.history_entry)
+    job.history_entry["UpgradeStatus"] = status
+    job.history_entry["StepsList"] = _upgrade_steps(check_only, status, issues)
+
+
+def _record_check_only_upgrade(rec: dict, job: _UpgradeJob, now: int) -> None:
     # Real AWS collapses consecutive PerformCheckOnly eligibility checks into
     # the first entry in GetUpgradeHistory (observed by aws-emulator-evaluation-suite).
-    if not rec.get("_LastUpgradeWasCheckOnly"):
-        rec.setdefault("_UpgradeHistory", []).append({
-            "UpgradeName": job.upgrade_name,
-            "StartTimestamp": now,
-            "UpgradeStatus": "SUCCEEDED",
-            "StepsList": _upgrade_steps(True, "SUCCEEDED"),
-        })
-        rec["_LastUpgradeWasCheckOnly"] = True
+    _set_upgrade_state(rec, job, "SUCCEEDED", now, history=not rec.get("_LastUpgradeWasCheckOnly"))
 
 
 def _apply_spawned_dataplane(rec: dict, spawned) -> None:
     host, port, cid, dash_endpoint, dash_cid = spawned
     if host is not None and port is not None:
-        endpoint = f"{host}:{port}"
-        rec["_Endpoint"] = endpoint
-        if rec.get("VPCOptions"):
-            rec["Endpoints"] = {"vpc": endpoint}
-            rec.pop("Endpoint", None)
-        else:
-            rec["Endpoint"] = endpoint
-            rec.pop("Endpoints", None)
+        rec["_Endpoint"] = f"{host}:{port}"
+        _set_vpc_options(rec, rec.get("VPCOptions"))
     rec["_ContainerId"] = cid
     rec["_DashboardsContainerId"] = dash_cid
     if dash_endpoint:
         rec["DashboardEndpoint"] = dash_endpoint
 
 
-def _apply_completed_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> dict:
+def _complete_domain_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> None:
     rec["EngineVersion"] = job.target
     if job.adv_opts:
         rec["AdvancedOptions"] = _merge_option_dict(rec.get("AdvancedOptions"), job.adv_opts)
@@ -2123,28 +1952,8 @@ def _apply_completed_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None
     rec["Processing"] = False
     rec["UpgradeProcessing"] = False
     rec["DomainProcessingStatus"] = "Active"
-    rec["_UpgradeStatus"] = {
-        "UpgradeStep": "UPGRADE",
-        "StepStatus": "SUCCEEDED",
-        "UpgradeName": job.upgrade_name,
-    }
-    rec["_LastUpgradeWasCheckOnly"] = False
-    completed_steps = _upgrade_steps(False, "SUCCEEDED")
-    if job.history_entry is not None:
-        job.history_entry["UpgradeStatus"] = "SUCCEEDED"
-        job.history_entry["StepsList"] = completed_steps
-    else:
-        rec.setdefault("_UpgradeHistory", []).append({
-            "UpgradeName": job.upgrade_name,
-            "StartTimestamp": now,
-            "UpgradeStatus": "SUCCEEDED",
-            "StepsList": completed_steps,
-        })
-    return _apply_change_progress(rec, ["EngineVersion"], change_id=job.change_id or None)
-
-
-def _complete_domain_upgrade(rec: dict, job: _UpgradeJob, now: int, spawned=None) -> None:
-    _change_progress[job.name] = _apply_completed_upgrade(rec, job, now, spawned=spawned)
+    _set_upgrade_state(rec, job, "SUCCEEDED", now)
+    _record_change(job.name, rec, ["EngineVersion"], change_id=job.change_id or None)
 
 
 def _fail_domain_upgrade(rec: dict, job: _UpgradeJob, reason: str, restored=None) -> None:
@@ -2158,18 +1967,9 @@ def _fail_domain_upgrade(rec: dict, job: _UpgradeJob, reason: str, restored=None
     rec["Processing"] = False
     rec["UpgradeProcessing"] = False
     rec["DomainProcessingStatus"] = "Active"
-    rec["_UpgradeStatus"] = {
-        "UpgradeStep": "UPGRADE",
-        "StepStatus": "FAILED",
-        "UpgradeName": job.upgrade_name,
-    }
-    rec["_LastUpgradeWasCheckOnly"] = False
-    failed_steps = _upgrade_steps(False, "FAILED", issues=[reason])
-    if job.history_entry is not None:
-        job.history_entry["UpgradeStatus"] = "FAILED"
-        job.history_entry["StepsList"] = failed_steps
+    _set_upgrade_state(rec, job, "FAILED", _now(), issues=[reason])
     if job.change_id:
-        _fail_change(job.name, rec, job.change_id)
+        _record_change(job.name, rec, change_id=job.change_id, status="FAILED")
 
 
 def _remove_dataplane_containers(cids: tuple) -> None:
@@ -2183,21 +1983,19 @@ def _domain_is_live(name: str, expected_rec: dict) -> bool:
         return _domains.get(name) is expected_rec
 
 
-def _spawn_dataplane_safe(domain_name: str, engine_version: str, options: _SpawnOptions) -> tuple:
+def _spawn_dataplane_safe(job: _UpgradeJob, engine_version: str, volume_name: str) -> tuple:
     try:
-        return _spawn_dataplane_with_options(domain_name, engine_version, options)
+        return _spawn_dataplane(job.name, engine_version, volume_name, job.host_port, job.dash_port)
     except Exception:
-        logger.warning("OpenSearch: dataplane spawn failed for %s (%s)", domain_name, engine_version)
+        logger.warning("OpenSearch: dataplane spawn failed for %s (%s)", job.name, engine_version)
         return (None, None, None, None, None)
 
 
 def _rollback_dataplane(job: _UpgradeJob) -> tuple[tuple, str]:
-    docker = _get_docker()
-    opts = _SpawnOptions(volume_name=job.source_volume, host_port=job.host_port, dash_port=job.dash_port)
-    restored = _spawn_dataplane_safe(job.name, job.source, opts)
+    restored = _spawn_dataplane_safe(job, job.source, job.source_volume)
     if not restored[2]:
         return restored, f"; rollback spawn failed for {job.source}"
-    if docker is not None and _wait_for_engine_ready(docker, restored[2], restored[0], restored[1]):
+    if wait_for_engine(restored[0], restored[1], time.monotonic() + _UPGRADE_READY_TIMEOUT, _get_docker(), restored[2]):
         return restored, ""
     _remove_dataplane_containers((restored[2], restored[4]))
     return (None, None, None, None, None), f"; rollback engine failed readiness check for {job.source}"
@@ -2230,58 +2028,16 @@ def _prepare_target_volume(docker, job: _UpgradeJob, target_image: str) -> str |
     return None
 
 
-def _snapshot_completed_state(
-    expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str
-) -> dict | None:
-    """Snapshot service state with the completed upgrade for durable persistence."""
-    with resource_lock("opensearch", job.name):
-        if _domains.get(job.name) is not expected_rec:
-            return None
-        state = get_state()
-    saved = state["domains"].get(job.name)
-    if not isinstance(saved, dict):
-        return None
-    saved["_DataVolumeName"] = target_volume
-    history = saved.get("_UpgradeHistory")
-    saved_entry = history[-1] if isinstance(history, list) and history else None
-    saved_job = replace(job, history_entry=saved_entry)
-    state["change_progress"][job.name] = _apply_completed_upgrade(saved, saved_job, _now(), spawned=spawned)
-    return state
-
-
-def _persist_volume_transition(state: dict, name: str, target_volume: str) -> bool:
-    """Persist the active volume swap before deleting the superseded volume."""
-    persistence.save_state("opensearch", state)
-    persisted = persistence.load_state("opensearch")
-    domains = persisted.get("domains") if isinstance(persisted, dict) else None
-    if not isinstance(domains, AccountRegionScopedDict):
-        return False
-    saved = domains.get(name)
-    return isinstance(saved, dict) and saved.get("_DataVolumeName") == target_volume
-
-
-def _cleanup_superseded_volume(
-    expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str
-) -> None:
-    if not job.source_volume or job.source_volume == target_volume:
-        return
-    if persistence.PERSIST_STATE and OPENSEARCH_PERSIST:
-        state = _snapshot_completed_state(expected_rec, job, spawned, target_volume)
-        if state is None or not _persist_volume_transition(state, job.name, target_volume):
-            return
-    elif not _domain_is_live(job.name, expected_rec):
-        return
-    _remove_volume_by_name(job.source_volume)
-
-
 def _publish_completed_upgrade(expected_rec: dict, job: _UpgradeJob, spawned: tuple, target_volume: str) -> None:
-    _cleanup_superseded_volume(expected_rec, job, spawned, target_volume)
     with resource_lock("opensearch", job.name):
-        live = _domains.get(job.name)
-        if live is expected_rec:
-            live["_DataVolumeName"] = target_volume
-            _complete_domain_upgrade(live, job, _now(), spawned=spawned)
-            return
+        live = _domains.get(job.name) is expected_rec
+        if live:
+            expected_rec["_DataVolumeName"] = target_volume
+            _complete_domain_upgrade(expected_rec, job, _now(), spawned=spawned)
+    if live:
+        if job.source_volume and job.source_volume != target_volume:
+            _remove_volume_by_name(job.source_volume)
+        return
     _remove_dataplane_containers((spawned[2], spawned[4]))
     _remove_volume_by_name(target_volume)
 
@@ -2301,9 +2057,10 @@ def _run_dataplane_upgrade(expected_rec: dict, old_cids: tuple, job: _UpgradeJob
     if target_volume is None:
         _finish_failed_upgrade(expected_rec, job, f"Failed to copy data volume for {job.target}", rollback=True)
         return
-    opts = _SpawnOptions(volume_name=target_volume, host_port=job.host_port, dash_port=job.dash_port)
-    spawned = _spawn_dataplane_safe(job.name, job.target, opts)
-    if not spawned[2] or not _wait_for_engine_ready(docker, spawned[2], spawned[0], spawned[1]):
+    spawned = _spawn_dataplane_safe(job, job.target, target_volume)
+    if not spawned[2] or not wait_for_engine(
+        spawned[0], spawned[1], time.monotonic() + _UPGRADE_READY_TIMEOUT, docker, spawned[2]
+    ):
         _remove_dataplane_containers((spawned[2], spawned[4]))
         _remove_volume_by_name(target_volume)
         _finish_failed_upgrade(expected_rec, job, f"Engine failed readiness check for {job.target}", rollback=True)
@@ -2344,20 +2101,8 @@ def _begin_dataplane_upgrade(rec: dict, job: _UpgradeJob, now: int) -> tuple:
     rec["Processing"] = True
     rec["UpgradeProcessing"] = True
     rec["DomainProcessingStatus"] = "UpgradingEngineVersion"
-    job.history_entry = {
-        "UpgradeName": job.upgrade_name,
-        "StartTimestamp": now,
-        "UpgradeStatus": "IN_PROGRESS",
-        "StepsList": _upgrade_steps(False, "IN_PROGRESS"),
-    }
-    rec.setdefault("_UpgradeHistory", []).append(job.history_entry)
-    rec["_UpgradeStatus"] = {
-        "UpgradeStep": "UPGRADE",
-        "StepStatus": "IN_PROGRESS",
-        "UpgradeName": job.upgrade_name,
-    }
-    rec["_LastUpgradeWasCheckOnly"] = False
-    job.change_id = _record_pending_change(job.name, rec, [f"EngineVersion : {job.target}"])
+    _set_upgrade_state(rec, job, "IN_PROGRESS", now)
+    job.change_id = _record_change(job.name, rec, status="PENDING", pending_properties=[f"EngineVersion : {job.target}"])
     job.change_details = copy.deepcopy(rec["ChangeProgressDetails"])
     return old_cids
 
@@ -2607,38 +2352,6 @@ def _list_packages_for_domain(domain_name, query_params):
 # Dispatcher
 # ---------------------------------------------------------------------------
 
-async def _dispatch_upgrade_request(method, path, payload, query_params):
-    if method == "POST" and _UPGRADE_DOMAIN_RE.match(path):
-        return await run_offloop(_upgrade_domain, payload)
-    m = _UPGRADE_STATUS_RE.match(path)
-    if method == "GET" and m:
-        return _get_upgrade_status(m.group("name"))
-    m = _UPGRADE_HISTORY_RE.match(path)
-    if method == "GET" and m:
-        return _get_upgrade_history(m.group("name"), query_params)
-    return None
-
-
-_PACKAGE_ROUTES = (
-    ("POST", _PACKAGES_UPDATE_RE, lambda m, p, q: _update_package(p)),
-    ("POST", _PACKAGES_DESCRIBE_RE, lambda m, p, q: _describe_packages(p)),
-    ("POST", _PACKAGES_ASSOCIATE_RE, lambda m, p, q: _associate_package(m.group("pid"), m.group("domain"))),
-    ("POST", _PACKAGES_DISSOCIATE_RE, lambda m, p, q: _dissociate_package(m.group("pid"), m.group("domain"))),
-    ("DELETE", _PACKAGE_RE, lambda m, p, q: _delete_package(m.group("pid"))),
-    ("POST", _PACKAGES_RE, lambda m, p, q: _create_package(p)),
-    ("GET", _DOMAIN_PACKAGES_RE, lambda m, p, q: _list_packages_for_domain(m.group("name"), q)),
-)
-
-
-def _dispatch_package_request(method, path, payload, query_params):
-    for route_method, pattern, handler in _PACKAGE_ROUTES:
-        if method == route_method:
-            m = pattern.match(path)
-            if m:
-                return handler(m, payload, query_params)
-    return None
-
-
 async def handle_request(method, path, headers, body_bytes, query_params):
     body_text = body_bytes.decode("utf-8") if body_bytes else ""
     try:
@@ -2652,14 +2365,21 @@ async def handle_request(method, path, headers, body_bytes, query_params):
 
     if method == "GET" and p == "/2021-01-01/domain":
         return _list_domain_names(query_params)
+
     if method == "GET" and _VERSIONS_RE.match(path):
         return _list_versions(query_params)
+
     if method == "GET" and _COMPAT_RE.match(path):
         return _get_compatible_versions(query_params)
 
-    res = await _dispatch_upgrade_request(method, path, payload, query_params)
-    if res is not None:
-        return res
+    if method == "POST" and _UPGRADE_DOMAIN_RE.match(path):
+        return await run_offloop(_upgrade_domain, payload)
+    m = _UPGRADE_STATUS_RE.match(path)
+    if method == "GET" and m:
+        return _get_upgrade_status(m.group("name"))
+    m = _UPGRADE_HISTORY_RE.match(path)
+    if method == "GET" and m:
+        return _get_upgrade_history(m.group("name"), query_params)
 
     if _TAGS_REMOVAL_RE.match(path) and method == "POST":
         return _remove_tags(payload)
@@ -2672,9 +2392,25 @@ async def handle_request(method, path, headers, body_bytes, query_params):
     if method == "POST" and _DOMAIN_INFO_RE.match(path):
         return _describe_domains(payload)
 
-    res = _dispatch_package_request(method, path, payload, query_params)
-    if res is not None:
-        return res
+    # Packages — literal sub-paths before the generic packages/{PackageID}.
+    if method == "POST" and _PACKAGES_UPDATE_RE.match(path):
+        return _update_package(payload)
+    if method == "POST" and _PACKAGES_DESCRIBE_RE.match(path):
+        return _describe_packages(payload)
+    m = _PACKAGES_ASSOCIATE_RE.match(path)
+    if method == "POST" and m:
+        return _associate_package(m.group("pid"), m.group("domain"))
+    m = _PACKAGES_DISSOCIATE_RE.match(path)
+    if method == "POST" and m:
+        return _dissociate_package(m.group("pid"), m.group("domain"))
+    m = _PACKAGE_RE.match(path)
+    if method == "DELETE" and m:
+        return _delete_package(m.group("pid"))
+    if method == "POST" and _PACKAGES_RE.match(path):
+        return _create_package(payload)
+    m = _DOMAIN_PACKAGES_RE.match(path)
+    if method == "GET" and m:
+        return _list_packages_for_domain(m.group("name"), query_params)
 
     m = _DOMAIN_CONFIG_RE.match(path)
     if m:

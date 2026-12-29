@@ -120,23 +120,28 @@ async def _urlopen_async(request_or_url, timeout_seconds: float):
     return await asyncio.to_thread(_urlopen_sync, request_or_url, timeout_seconds)
 
 
-# Built by hand to leave out urllib's redirect and error handlers: every backend response comes back as it is.
-_http_proxy_opener = urllib.request.OpenerDirector()
-for _handler in (urllib.request.ProxyHandler, urllib.request.HTTPHandler, urllib.request.HTTPSHandler,
-                 urllib.request.UnknownHandler):
-    _http_proxy_opener.add_handler(_handler())
+def _http_backend(request, timeout_seconds: float):
+    """``(status, headers, body)`` of an HTTP backend, every status as it is. A repeated header, such as Set-Cookie,
+    is a list."""
+    from ministack.services.eventbridge import _http_open  # follows no redirect
+
+    try:
+        resp = _http_open(request, timeout=timeout_seconds)
+    except urllib.error.HTTPError as e:
+        resp = e
+    with resp:
+        headers = {}
+        for name in {n.lower(): n for n in resp.headers}.values():
+            values = resp.headers.get_all(name)
+            headers[name] = values if len(values) > 1 else values[0]
+        return resp.status, headers, resp.read()
 
 
 def _open_http_proxy(request, timeout_seconds: float):
-    """``(status, headers, body)`` of an HTTP API's backend. A repeated header, such as Set-Cookie, is a list."""
-    with _http_proxy_opener.open(request, timeout=timeout_seconds) as resp:
-        headers = {}
-        for name in {n.lower(): n for n in resp.headers}.values():
-            # The connection's own headers stay on it, and the API names its own request id.
-            if name.lower() not in ("connection", "keep-alive", "transfer-encoding", "apigw-requestid"):
-                values = resp.headers.get_all(name)
-                headers[name] = values if len(values) > 1 else values[0]
-        return resp.status, headers, resp.read()
+    """An HTTP API's backend response. The connection's own headers stay on it, and the API names its own request id."""
+    status, headers, body = _http_backend(request, timeout_seconds)
+    return status, {name: value for name, value in headers.items() if name.lower() not in (
+        "connection", "keep-alive", "transfer-encoding", "apigw-requestid")}, body
 
 
 _PROXY_TIMEOUT_SECONDS = _timeout_from_env("MINISTACK_APIGW_PROXY_TIMEOUT_SECONDS", 30.0)
@@ -1287,17 +1292,25 @@ def _resolve_mapping_value(value, *, request_headers: dict, request_query: dict,
             return "" if resolved is None else str(resolved)
 
         return re.sub(r"\$\{([^}]+)\}", _sub, value)
-    if value.startswith("$"):
+    # An unbraced variable runs to the next whitespace, also after literal text, and one that
+    # does not resolve drops the whole mapping (AWS, eu-north-1, 2026-12-29).
+    missing = False
+
+    def _unbraced(match):
+        nonlocal missing
         resolved = _resolve_mapping_atom(
-            value,
+            match[0],
             request_headers=request_headers,
             request_query=request_query,
             path_params=path_params,
             context_vars=context_vars,
             stage_vars=stage_vars,
         )
-        return None if resolved is None else str(resolved)
-    return value
+        missing = missing or resolved is None
+        return "" if resolved is None else str(resolved)
+
+    value = re.sub(r"\$[A-Za-z]\S*", _unbraced, value)
+    return None if missing else value
 
 
 def _apply_request_parameter_mappings(
@@ -1306,6 +1319,7 @@ def _apply_request_parameter_mappings(
     request_headers: dict,
     request_query: dict,
     request_path: str,
+    client_path: str,
     path_params: dict,
     context_vars: dict,
     stage_vars: dict,
@@ -1319,9 +1333,6 @@ def _apply_request_parameter_mappings(
         if ":" not in key:
             continue
         op, location = key.split(":", 1)
-        if location == "path":
-            # A path variable after literal text resolves without braces too: /o/$request.path.id
-            value = re.sub(r"(?<=.)\$(request\.path\.\w+)", r"${\1}", str(value))
         resolved = _resolve_mapping_value(
             value,
             request_headers=request_headers,
@@ -1351,8 +1362,9 @@ def _apply_request_parameter_mappings(
                     out_query.setdefault(query_name, []).append(resolved)
                 else:
                     out_query[query_name] = [resolved]
-        elif location == "path" and op == "overwrite" and resolved is not None:
-            out_path = resolved if resolved.startswith("/") else "/" + resolved
+        elif location == "path" and op == "overwrite":
+            # A path mapping that does not resolve sends the client's own path (AWS, eu-north-1, 2026-12-29).
+            out_path = client_path if resolved is None else resolved if resolved.startswith("/") else "/" + resolved
 
     return out_headers, out_query, out_path
 
@@ -1508,6 +1520,7 @@ async def _handle_execute_in_scope(
             request_headers=request_headers,
             request_query=query_params or {},
             request_path=uri_path,
+            client_path=path,
             path_params=path_params or {},
             context_vars=context_vars,
             stage_vars=stage_vars,
@@ -1832,7 +1845,7 @@ async def _invoke_http_proxy(integration, path, method, headers, body, query_par
                     pairs.append((key, val))
             else:
                 pairs.append((key, vals))
-        qs = urllib.parse.urlencode(pairs, doseq=True)
+        qs = urllib.parse.urlencode(pairs, doseq=True, safe="$")  # AWS sends a mapped $ as it is
     # The request path arrives decoded, except %25.
     url = target._replace(path=urllib.parse.quote(path, safe="/%!$&'()*+,;=:@"),
                           query="&".join(q for q in (target.query, qs) if q)).geturl()
