@@ -1544,6 +1544,8 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
             "--read-only=ON",
             "--super-read-only=ON",
         ])
+    if engine == "aurora-postgresql" and _logical_replication_enabled(cluster):
+        container_kwargs["command"] = ["postgres", "-c", "wal_level=logical"]
     if ms_network:
         container_kwargs["network"] = ms_network
     # Aurora storage belongs to the cluster, not to any member instance. Use a
@@ -8219,6 +8221,12 @@ def _cluster_param_group(name):
         return pg
     pg = _db_cluster_param_groups[name] = _default_cluster_param_group(name[len("default."):])
     return pg
+
+
+def _logical_replication_enabled(cluster):
+    group = _cluster_param_group(cluster.get("DBClusterParameterGroup")) or {}
+    param = (group.get("Parameters") or {}).get("rds.logical_replication") or {}
+    return param.get("ParameterValue") == "1"
 
 
 def _is_default_cluster_param_group(name):
