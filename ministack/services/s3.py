@@ -9103,7 +9103,7 @@ def _list_bucket_inventory(bucket_name: str, query_params: dict):
     for config_id in page:
         _inventory_xml(SubElement(root, "InventoryConfiguration"), configs[config_id])
     SubElement(root, "IsTruncated").text = "true" if len(ids) > len(page) else "false"
-    if token:
+    if "continuation-token" in query_params:
         SubElement(root, "ContinuationToken").text = token
     if len(ids) > len(page):
         SubElement(root, "NextContinuationToken").text = base64.urlsafe_b64encode(f"after:{page[-1]}".encode()).decode()

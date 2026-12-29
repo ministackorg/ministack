@@ -1705,6 +1705,44 @@ def test_lambda_esm_filter_criteria_stored_on_create(lam, sqs):
 
 
 
+@pytest.mark.parametrize(("pattern", "refused"), [
+    ("{bad", True),
+    (json.dumps({"body": {"status": "active"}}), True),
+    ("{}", True),
+    (json.dumps({"body": {"status": []}}), True),
+    (json.dumps({"body": {"status": [{"nope": "x"}]}}), True),
+    (json.dumps({"body": {"status": [{"exists": "yes"}]}}), True),
+    (json.dumps({"body": {"status": [{"wildcard": "act*"}]}}), False),
+    (json.dumps({"body": {"$or": [{"a": ["1"]}, {"b": ["2"]}]}}), False),
+])
+def test_lambda_esm_refuses_invalid_filter_pattern(lam, sqs, pattern, refused):
+    """CreateEventSourceMapping and UpdateEventSourceMapping refuse what EventBridge refuses (eu-north-1)."""
+    fn = f"esm-badfc-{_uuid_mod.uuid4().hex[:8]}"
+    lam.create_function(FunctionName=fn, Runtime="python3.12", Role=_LAMBDA_ROLE,
+                        Handler="index.handler", Code={"ZipFile": _make_zip(_LAMBDA_CODE)})
+    q_url = sqs.create_queue(QueueName=fn)["QueueUrl"]
+    q_arn = sqs.get_queue_attributes(QueueUrl=q_url, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+    fc = {"Filters": [{"Pattern": pattern}]}
+    try:
+        if refused:
+            with pytest.raises(ClientError) as exc:
+                lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fn, FilterCriteria=fc)
+            assert exc.value.response["Error"] == {"Code": "InvalidParameterValueException",
+                                                   "Message": "Invalid filter pattern definition."}
+            esm_uuid = lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fn)["UUID"]
+            with pytest.raises(ClientError) as exc:
+                lam.update_event_source_mapping(UUID=esm_uuid, FilterCriteria=fc)
+            assert exc.value.response["Error"]["Code"] == "InvalidParameterValueException"
+            assert "FilterCriteria" not in lam.get_event_source_mapping(UUID=esm_uuid)
+        else:
+            esm_uuid = lam.create_event_source_mapping(EventSourceArn=q_arn, FunctionName=fn, FilterCriteria=fc)["UUID"]
+            assert lam.get_event_source_mapping(UUID=esm_uuid)["FilterCriteria"] == fc
+        lam.delete_event_source_mapping(UUID=esm_uuid)
+    finally:
+        lam.delete_function(FunctionName=fn)
+        sqs.delete_queue(QueueUrl=q_url)
+
+
 def test_lambda_event_source_mapping_rejects_missing_function_qualifier(lam, sqs):
     fn_name = f"esm-missing-qualifier-{_uuid_mod.uuid4().hex[:8]}"
     created = lam.create_function(
