@@ -126,6 +126,7 @@ from ministack.services.apigateway import (
     _urlopen_async,
     _verify_rs256_signature,
 )
+from ministack.services.apigateway import _http_backend as _open_http_proxy
 
 
 def _now_unix():
@@ -3665,27 +3666,15 @@ async def _invoke_sns_v1(
         integration, backend_status, backend_text, accept, params_map, vtl_context)
 
 
-# Built by hand to leave out urllib's redirect and error handlers: every backend response comes back as it is.
-_http_proxy_opener = urllib.request.OpenerDirector()
-for _handler in (urllib.request.ProxyHandler, urllib.request.HTTPHandler, urllib.request.HTTPSHandler,
-                 urllib.request.UnknownHandler):
-    _http_proxy_opener.add_handler(_handler())
-
-
-def _open_http_proxy(req, timeout_seconds):
-    with _http_proxy_opener.open(req, timeout=timeout_seconds) as resp:
-        # A repeated header, such as Set-Cookie, keeps all its values as a list.
-        headers = {name: values[0] if len(values := resp.headers.get_all(name)) == 1 else values
-                   for name in resp.headers}
-        return resp.status, headers, resp.read()
-
-
-# Backend response headers the gateway answers with its own value; the backend's comes back as x-amzn-Remapped-*.
-_REMAPPED_PROXY_HEADERS = {"connection", "content-length", "date", "x-amzn-requestid"}
-# Backend response headers not returned: its connection's, the ones that would clash with the gateway's own,
-# and Server and WWW-Authenticate, whose names on AWS are not known.
-_DROPPED_PROXY_HEADERS = {"keep-alive", "server", "trailer", "transfer-encoding", "upgrade", "www-authenticate",
-                          "x-amz-apigw-id"}
+# Backend response headers the gateway renames to x-amzn-Remapped-*.
+_REMAPPED_PROXY_HEADERS = {"authorization", "connection", "content-length", "content-md5", "date", "max-forwards",
+                           "server", "user-agent", "www-authenticate", "x-amzn-requestid"}
+# Client request headers the gateway does not send to an HTTP backend.
+_DROPPED_REQUEST_HEADERS = {"content-length", "content-md5", "expect", "host", "max-forwards", "proxy-authenticate",
+                            "server", "te", "trailer", "transfer-encoding", "upgrade", "via", "www-authenticate"}
+# Backend response headers the gateway drops, or answers with its own.
+_DROPPED_PROXY_HEADERS = {"expect", "host", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding",
+                          "upgrade", "x-amz-apigw-id"}
 
 
 def _http_proxy_response_headers(backend_headers, request_id):
@@ -3744,7 +3733,10 @@ async def _invoke_http_proxy_v1(integration, path, method, headers, body, query_
 
     req = urllib.request.Request(uri, data=body or None, method=method)
     for k, v in headers.items():
-        if k.lower() not in ("host", "content-length"):
+        lower = k.lower()
+        # A SigV4 Authorization is the gateway's own and stays with it.
+        if lower not in _DROPPED_REQUEST_HEADERS and not (
+                lower == "authorization" and str(v).startswith("AWS4-HMAC-SHA256")):
             req.add_header(k, v)
     if is_proxy:
         for dest, src in req_params.items():

@@ -5710,7 +5710,7 @@ def test_opensearch_load_recreates_dataplane_in_domain_region(monkeypatch):
             store._data[(account, key)] = value
         return store
 
-    def fake_spawn(domain, engine_version):
+    def fake_spawn(domain, engine_version, *_a):
         calls.append((get_account_id(), get_region(), domain, engine_version))
         return (
             f"{domain}.{get_region()}.ministack.local",

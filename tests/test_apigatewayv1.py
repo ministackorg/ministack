@@ -2761,7 +2761,7 @@ def test_apigwv1_http_proxy_unreachable_backend_is_not_a_timeout(apigw_v1):
 
 
 @contextlib.contextmanager
-def _echo_upstream(chunked=False):
+def _echo_upstream(chunked=False, extra=()):
     """An HTTP/1.1 backend answering /<status> with the request headers it received. Its own
     response headers are the ones a Lambda function URL sent API Gateway on AWS."""
     import threading
@@ -2784,7 +2784,7 @@ def _echo_upstream(chunked=False):
                 ("Connection", "keep-alive"), ("x-amzn-RequestId", "backend-request-id"),
                 ("X-Amzn-Trace-Id", "Root=1-backend"), ("x-probe", "echo"), ("location", "https://example.com/"),
                 ("apigw-requestid", "mine"), ("x-amz-apigw-id", "mine"), ("x-amzn-Remapped-server", "probe"),
-                ("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "b=2"),
+                ("Set-Cookie", "a=1; Path=/"), ("Set-Cookie", "b=2"), *extra,
             ]:
                 self.send_header(name, value)
             self.end_headers()
@@ -2846,6 +2846,37 @@ def test_apigwv1_http_proxy_returns_the_backend_status_and_headers(apigw_v1, bac
     assert len(headers.get_all("x-amz-apigw-id")) == 1
     assert re.fullmatch(r"[A-Za-z0-9+/]{15}=", headers["x-amz-apigw-id"])
     assert headers["x-amz-request-id"] is None
+
+
+def test_apigwv1_http_proxy_remaps_and_drops_headers_as_the_aws_header_table(apigw_v1):
+    """AWS's header table for REST APIs, HTTP_PROXY response column, and the capture (eu-north-1, 2026-12-29):
+    these come back remapped, as they are, or not at all."""
+    remapped = ["Authorization", "Content-MD5", "Max-Forwards", "Server", "User-Agent", "WWW-Authenticate"]
+    dropped = ["Proxy-Authenticate", "TE"]
+    kept = ["Via", "Accept", "Age", "Content-Encoding"]
+    with _echo_upstream(extra=[(name, f"v-{name}") for name in remapped + dropped + kept]) as uri:
+        _, status, headers, _ = _get_through_http_proxy(apigw_v1, f"{uri}/401")
+    assert status == 401
+    for name in kept:
+        assert headers[name] == f"v-{name}"
+    for name in remapped:
+        assert headers[f"x-amzn-Remapped-{name}"] == f"v-{name}"
+        assert headers[name] != f"v-{name}"
+    for name in dropped:
+        assert headers[name] is None
+        assert headers[f"x-amzn-Remapped-{name}"] is None
+
+
+def test_apigwv1_http_proxy_drops_request_headers_as_the_aws_header_table(apigw_v1):
+    """AWS's header table for REST APIs, HTTP_PROXY request column: these never reach the backend."""
+    dropped = {"Content-MD5": "x", "Expect": "x", "Max-Forwards": "3", "Proxy-Authenticate": "x", "Server": "x",
+               "Via": "1.1 x", "WWW-Authenticate": "x", "Authorization": "AWS4-HMAC-SHA256 Credential=x"}
+    with _echo_upstream() as uri:
+        _, _, _, body = _get_through_http_proxy(apigw_v1, f"{uri}/200", {**dropped, "X-Kept": "k"})
+    received = json.loads(body)
+    assert received["x-kept"] == "k"
+    for name in dropped:
+        assert name.lower() not in received
 
 
 def test_apigwv1_http_proxy_chunked_backend_gets_a_content_length(apigw_v1):

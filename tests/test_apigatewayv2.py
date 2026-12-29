@@ -2479,6 +2479,31 @@ def test_apigw_http_proxy_request_mappings(
         assert headers["x-added"] == request_parameters.get("append:header.x-added")
 
 
+@pytest.mark.parametrize("key, value, expected_target, expected_header", [
+    ("overwrite:header.x-m", "$request.header.h1", "/base/ID7?q=QV", "H1V"),
+    ("overwrite:header.x-m", "pre-$request.header.h1", "/base/ID7?q=QV", "pre-H1V"),
+    ("overwrite:header.x-m", "pre-${request.header.h1}", "/base/ID7?q=QV", "pre-H1V"),
+    ("overwrite:header.x-m", "$request.header.h1-post", "/base/ID7?q=QV", None),
+    ("overwrite:header.x-m", "$request.header.h1 $request.header.h2", "/base/ID7?q=QV", "H1V H2V"),
+    ("overwrite:header.x-m", "pre-$request.querystring.q", "/base/ID7?q=QV", "pre-QV"),
+    ("overwrite:header.x-m", "pre-$request.path.id", "/base/ID7?q=QV", "pre-ID7"),
+    ("overwrite:header.x-m", "pre-$context.stage", "/base/ID7?q=QV", "pre-$default"),
+    ("overwrite:querystring.m", "pre-$request.header.h1", "/base/ID7?q=QV&m=pre-H1V", None),
+    ("overwrite:querystring.m", "pre-$context.stage", "/base/ID7?q=QV&m=pre-$default", None),
+    ("overwrite:path", "/o/$request.path.id", "/o/ID7?q=QV", None),
+    ("overwrite:path", "/o/$request.path.id/x", "/c/ID7?q=QV", None),
+    ("overwrite:path", "/o/$request.header.h1", "/o/H1V?q=QV", None),
+    ("overwrite:path", "/o/$request.querystring.q", "/o/QV?q=QV", None),
+])
+def test_apigw_http_proxy_unbraced_mapping_variables(apigw, key, value, expected_target, expected_header):
+    """Captured on AWS (eu-north-1, 2026-12-29): an unbraced variable resolves after literal text and runs to the
+    next whitespace; one that doesn't resolve drops the mapping."""
+    with _http_proxy_api(apigw, "GET /c/{id}", "/base/{id}", request_parameters={key: value}) as (call, received):
+        assert call("/c/ID7?q=QV", h1="H1V", h2="H2V")[0] == 200
+        [(target, headers)] = received
+        assert (target, headers.get("x-m")) == (expected_target, expected_header)
+
+
 def test_apigw_http_proxy_request_headers(apigw):
     with _http_proxy_api(apigw, "GET /fixed") as (call, received):
         call("/fixed", Via="1.1 caller")
