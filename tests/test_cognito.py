@@ -16000,6 +16000,10 @@ class _CimdPool:
         self.query = {k: v for k, v in query.items() if v is not None}
         status, headers, body = self.mod.handle_oauth2_authorize(
             "GET", "/oauth2/authorize", {"host": host or self.host}, self.query)
+        if status == 302 and headers["Location"].startswith("/error?"):
+            error_page = _parse_qs(urlparse(headers["Location"]).query)
+            assert error_page["client_id"] == [client_id]
+            return f"error: {error_page['error'][0]}", verifier
         if status == 302:
             return headers["Location"], verifier
         error = re.search(r'class="error">([^<]*)', body.decode())
@@ -16544,10 +16548,10 @@ def test_cimd_federated_sign_in_and_logout(monkeypatch, metadata_site):
     assert pool.authorize(url)[0].startswith("https://idp.example.com/authorize?")
     assert pool.authorize(url, redirect_uri="https://bad.example.com/x")[0] == "error: redirect_mismatch"
 
-    # A logout_uri is not followed for these clients: AWS redirects to its own /login.
+    # A logout_uri is not followed for these clients: AWS redirects to its own /login with the query as sent.
     status, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host}, {
         "client_id": url, "logout_uri": "https://base.example.com/out"})
-    assert (status, urlparse(headers["Location"]).path) == (302, "/oauth2/authorize")
+    assert (status, headers["Location"]) == (302, f"/login?client_id={url}&logout_uri=https://base.example.com/out")
     assert "Set-Cookie" not in headers
     _, headers, _ = pool.mod.handle_logout("GET", "/logout", {"host": pool.host, "cookie": "cognito=x"}, {"client_id": url})
     assert headers["Set-Cookie"].startswith('cognito="";')
@@ -16666,3 +16670,39 @@ def test_cimd_state_survives_a_restart(_enable_persistence, monkeypatch, metadat
     _cognito_round_trip(pool.mod)
     metadata_site.answers.clear()
     assert pool.refresh(url, token)[0] == 200
+
+
+def test_cimd_classic_hosted_ui_refuses_the_address(monkeypatch, metadata_site):
+    """A classic hosted UI domain refuses a metadata address (eu-north-1, 2026-12-29)."""
+    pool = _CimdPool(monkeypatch)
+    pool.call("UpdateUserPoolDomain", UserPoolId=pool.id, Domain=pool.domain, ManagedLoginVersion=1)
+    pool.policy(f"{metadata_site.base}/*")
+    assert pool.authorize(metadata_site.url("/client.json"))[0] == "error: invalid_request"
+    assert pool.authorize(pool.client, redirect_uri="https://base.example.com/cb")[0] == "sign-in"
+
+
+def test_cimd_document_is_fetched_as_idp_config(monkeypatch, metadata_site):
+    """AWS fetches the document with the User-Agent Amazon/IdPConfig (eu-north-1, 2026-12-29)."""
+    agents = []
+    real = urllib.request.Request
+
+    def request(url, *args, headers=None, **kwargs):
+        agents.append((headers or {}).get("User-Agent"))
+        return real(url, *args, headers=headers or {}, **kwargs)
+
+    pool = _CimdPool(monkeypatch)
+    pool.policy(f"{metadata_site.base}/*")
+    monkeypatch.setattr(urllib.request, "Request", request)
+    assert pool.authorize(metadata_site.url("/client.json"))[0] == "sign-in"
+    assert agents == ["Amazon/IdPConfig"]
+
+
+def test_cimd_error_and_login_pages_on_the_server():
+    """/error and /login answer on the gateway for a client_id, and stay S3 paths without one."""
+    status, _, body = _get(f"{ENDPOINT}/error?error=redirect_mismatch&client_id=https%3A%2F%2Fx.example.com%2Fa.json")
+    assert status == 400 and "redirect_mismatch" in body.decode()
+    status, headers, _ = _get(f"{ENDPOINT}/login?client_id=https://x.example.com/a.json&response_type=code",
+                              follow_redirects=False)
+    assert (status, headers["location"]) == (
+        302, "/error?error=invalid_request&client_id=https%3A%2F%2Fx.example.com%2Fa.json")
+    assert b"An error was encountered" not in _get(f"{ENDPOINT}/error")[2]

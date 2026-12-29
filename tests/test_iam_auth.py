@@ -278,6 +278,57 @@ class TestEvaluate:
         assert evaluate(_ctx(resource="arn:aws:s3:::public/key"), [stmts]).decision == "Allow"
         assert evaluate(_ctx(resource="arn:aws:s3:::secret-bucket/key"), [stmts]).decision == "ImplicitDeny"
 
+    @pytest.mark.parametrize("version,statement,resource,context,decision", [
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${aws:username}/*"}, "arn:aws:s3:::b/bob/k", {}, "Allow"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${aws:username}/*"}, "arn:aws:s3:::b/eve/k", {}, "ImplicitDeny"),
+        (None, {"Resource": "arn:aws:s3:::b/${aws:username}/*"}, "arn:aws:s3:::b/bob/k", {}, "ImplicitDeny"),
+        ("2008-10-17", {"Resource": "arn:aws:s3:::b/${aws:username}/*"}, "arn:aws:s3:::b/bob/k", {}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${aws:PrincipalTag/none}/*"}, "arn:aws:s3:::b//k", {}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${aws:PrincipalTag/none, 'bob'}/*"}, "arn:aws:s3:::b/bob/k", {}, "Allow"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${*}"}, "arn:aws:s3:::b/k", {}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${*}${?}${$}"}, "arn:aws:s3:::b/*?$", {}, "Allow"),
+        ("2012-10-17", {"Resource": "arn:aws:s3:::b/${aws:PrincipalTag/team}"}, "arn:aws:s3:::b/k",
+         {"aws:principaltag/team": "*"}, "ImplicitDeny"),
+        ("2012-10-17", {"NotResource": "arn:aws:s3:::b/${aws:PrincipalTag/none}"}, "arn:aws:s3:::b/k", {}, "Allow"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"StringLike": {"s3:prefix": "home/${aws:username}/*"}}},
+         "*", {"s3:prefix": "home/bob/x"}, "Allow"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"StringLike": {"s3:prefix": "home/${aws:username}/*"}}},
+         "*", {"s3:prefix": "home/eve/x"}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"StringEquals": {"s3:prefix": "${aws:PrincipalTag/none}"}}},
+         "*", {"s3:prefix": "x"}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"StringNotEquals": {"s3:prefix": "${aws:PrincipalTag/none}"}}},
+         "*", {"s3:prefix": "x"}, "Allow"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"NumericEquals": {"s3:max-keys": "${aws:username}"}}},
+         "*", {"s3:max-keys": "5"}, "ImplicitDeny"),
+        ("2012-10-17", {"Resource": "*", "Condition": {"ArnLike": {"aws:SourceArn": "arn:aws:sns:*:*:${aws:username}"}}},
+         "*", {"aws:sourcearn": "arn:aws:sns:us-east-1:1:bob"}, "Allow"),
+    ])
+    def test_policy_variables(self, version, statement, resource, context, decision):
+        """reference_policies_variables: Resource and string/ARN Condition values, 2012-10-17 only."""
+        doc = {"Statement": [{"Effect": "Allow", "Action": "s3:GetObject", **statement}]}
+        if version:
+            doc["Version"] = version
+        ctx = _ctx(action="s3:GetObject", resource=resource)
+        ctx.principal_keys = {"aws:username": "bob", **{k: v for k, v in context.items() if k.startswith("aws:principal")}}
+        ctx.service_context = {k: v for k, v in context.items() if not k.startswith("aws:principal")}
+        assert evaluate(ctx, [parse_policy_document(doc)]).decision == decision
+
+    @pytest.mark.parametrize("condition,user_agent,decision", [
+        ({"StringLike": {"aws:UserAgent": "*"}}, "Boto3/1.40", "Deny"),
+        ({"StringLike": {"aws:UserAgent": "*"}}, "", "Deny"),
+        ({"StringLike": {"aws:UserAgent": "aws-cli*"}}, "Boto3/1.40", "Allow"),
+        ({"Bool": {"aws:ViaAWSService": "false"}}, "Boto3/1.40", "Deny"),
+        ({"Bool": {"aws:ViaAWSService": "true"}}, "Boto3/1.40", "Allow"),
+    ])
+    def test_always_present_request_keys(self, condition, user_agent, decision):
+        """reference_policies_condition-keys: aws:UserAgent and aws:ViaAWSService are always in the request context."""
+        stmts = parse_policy_document({"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"},
+            {"Effect": "Deny", "Action": "s3:GetObject", "Resource": "*", "Condition": condition}]})
+        ctx = _ctx(action="s3:GetObject")
+        ctx.user_agent = user_agent
+        assert evaluate(ctx, [stmts]).decision == decision
+
     def test_multiple_policies_union(self):
         """AWS: identity-based policies are unioned."""
         p1 = parse_policy_document(
@@ -1530,10 +1581,10 @@ class TestGlobalConditionKeys:
         assert b"<EvalDecision>explicitDeny</EvalDecision>" in contextvars.copy_context().run(simulate)
 
     @pytest.mark.parametrize("auth,scheme,headers,origin", [
-        (True, "https", [], ("10.9.8.7", True)),
-        (True, "http", [], ("10.9.8.7", False)),
-        (True, "http", [(b"x-forwarded-proto", b"https")], ("10.9.8.7", True)),
-        (False, "https", [], ("127.0.0.1", False)),
+        (True, "https", [], ("10.9.8.7", True, "")),
+        (True, "http", [], ("10.9.8.7", False, "")),
+        (True, "http", [(b"x-forwarded-proto", b"https"), (b"user-agent", b"aws-cli/2")], ("10.9.8.7", True, "aws-cli/2")),
+        (False, "https", [], ("127.0.0.1", False, None)),
     ])
     def test_http_request_pins_the_client_address_and_scheme(self, monkeypatch, auth, scheme, headers, origin):
         from ministack import app as app_mod
@@ -1541,7 +1592,7 @@ class TestGlobalConditionKeys:
 
         async def capture(*args):
             ctx = EvalContext("", "", "", "", "*", "us-east-1")
-            seen.append((ctx.source_ip, ctx.secure_transport))
+            seen.append((ctx.source_ip, ctx.secure_transport, ctx.user_agent))
             return 200, {}, b"ok"
 
         async def receive():

@@ -155,8 +155,9 @@ def test_user_auth_session_belongs_to_one_user_and_client(pool):
     del request["Session"]
     assert _error(p.idp.respond_to_auth_challenge, **request) == (
         "InvalidParameterException", "Missing required parameter Session")
-    # It cannot be redeemed as a custom challenge either.
-    assert _error(p.respond, session=session, challenge="CUSTOM_CHALLENGE", ANSWER="x")[0] == "InvalidParameterException"
+    # It cannot be redeemed as a custom challenge either (eu-north-1 capture).
+    assert _error(p.respond, session=session, challenge="CUSTOM_CHALLENGE", ANSWER="x") == (
+        "NotAuthorizedException", "Invalid session for the user.")
 
 
 def test_user_auth_accepts_an_alias_and_the_username_it_resolves_to(pool):
@@ -186,7 +187,13 @@ def test_user_auth_request_errors(pool):
     assert _error(p.initiate, username="off") == disabled
     assert _error(p.respond, session=session, username="off", ANSWER="PASSWORD", PASSWORD=PASSWORD) == disabled
     p.idp.sign_up(ClientId=p.client, Username="new", Password=PASSWORD)
-    assert _error(p.initiate, username="new") == ("UserNotConfirmedException", "User is not confirmed.")
+    unconfirmed = ("UserNotConfirmedException", "User is not confirmed.")
+    assert _error(p.initiate, username="new") == unconfirmed
+    # A client that hides users offers the choice, and refuses only the password (eu-north-1 capture).
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    assert p.initiate("new", client=hiding)["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+    assert _error(p.initiate, username="new", client=hiding, PREFERRED_CHALLENGE="PASSWORD",
+                  PASSWORD=PASSWORD) == unconfirmed
 
 
 def test_user_auth_hides_unknown_users(pool):
@@ -286,8 +293,7 @@ def test_user_without_a_password_cannot_sign_in_with_one(monkeypatch):
     assert call("AdminInitiateAuth", UserPoolId=pid, ClientId=cid, AuthFlow="ADMIN_USER_PASSWORD_AUTH",
                 AuthParameters={"USERNAME": "fed", **password}) == refused
     for params in (password, {"PREFERRED_CHALLENGE": "PASSWORD", **password}, {"PREFERRED_CHALLENGE": "PASSWORD_SRP", **srp}):
-        assert call("InitiateAuth", ClientId=cid, AuthFlow="USER_AUTH", AuthParameters={"USERNAME": "fed", **params}) == (
-            "InvalidParameterException", "MiniStack supports none of the user's first factors in USER_AUTH.")
+        assert call("InitiateAuth", ClientId=cid, AuthFlow="USER_AUTH", AuthParameters={"USERNAME": "fed", **params}) == refused
 
 
 def test_user_auth_temporary_password_asks_for_a_new_one(pool):
@@ -325,3 +331,29 @@ def test_user_auth_public_calls_need_no_credentials(cognito_idp):
         assert "AccessToken" in done["AuthenticationResult"]
     finally:
         cognito_idp.delete_user_pool(UserPoolId=p.id)
+
+
+def test_user_auth_email_otp_pool(pool):
+    """A pool with EMAIL_OTP offers it, starts it alone when it is the only factor (eu-north-1 capture)."""
+    p = pool(users=(), Policies={"SignInPolicy": {"AllowedFirstAuthFactors": ["PASSWORD", "EMAIL_OTP"]}})
+    email = [{"Name": "email", "Value": "ann@example.com"}, {"Name": "email_verified", "Value": "true"}]
+    p.idp.admin_create_user(UserPoolId=p.id, Username="ann", MessageAction="SUPPRESS", TemporaryPassword=PASSWORD,
+                            UserAttributes=email)
+    p.idp.admin_set_user_password(UserPoolId=p.id, Username="ann", Password=PASSWORD, Permanent=True)
+    started = p.initiate("ann")
+    assert started["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD", "EMAIL_OTP"]
+    otp = p.respond(started["Session"], username="ann", ANSWER="EMAIL_OTP")
+    assert otp["ChallengeName"] == "EMAIL_OTP"
+    assert otp["ChallengeParameters"] == {"CODE_DELIVERY_DELIVERY_MEDIUM": "EMAIL", "CODE_DELIVERY_DESTINATION": "a***@e***"}
+    assert _error(p.respond, session=otp["Session"], username="ann", challenge="EMAIL_OTP", EMAIL_OTP_CODE="000000") == (
+        "CodeMismatchException", "Invalid code or auth state for the user.")
+    done = p.respond(otp["Session"], username="ann", challenge="EMAIL_OTP", EMAIL_OTP_CODE="123456")
+    assert "AccessToken" in done["AuthenticationResult"]
+    assert _error(p.respond, session=otp["Session"], username="ann", challenge="EMAIL_OTP", EMAIL_OTP_CODE="123456") == (
+        "NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    ghost = p.initiate("ghost", client=hiding)
+    assert (ghost["ChallengeName"], ghost["AvailableChallenges"]) == ("EMAIL_OTP", ["EMAIL_OTP"])
+    assert ghost["ChallengeParameters"]["CODE_DELIVERY_DESTINATION"].startswith("g***@")
+    assert _error(p.respond, session=ghost["Session"], username="ghost", client=hiding, challenge="EMAIL_OTP",
+                  EMAIL_OTP_CODE="123456") == ("CodeMismatchException", "Invalid code or auth state for the user.")

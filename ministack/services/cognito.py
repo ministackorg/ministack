@@ -2151,8 +2151,8 @@ def _srp_proof_valid(pool_id: str, user: dict, state: dict, responses: dict) -> 
 
 
 def _awaits_password_proof(session: dict) -> bool:
-    """A USER_SRP_AUTH or USER_AUTH challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
-    return session.get("auth_flow") in ("USER_SRP_AUTH", "USER_AUTH") or bool(session.get("pending_builtin_challenge"))
+    """A USER_SRP_AUTH challenge, or a CUSTOM_WITH_SRP round still owing PASSWORD_VERIFIER."""
+    return session.get("auth_flow") == "USER_SRP_AUTH" or bool(session.get("pending_builtin_challenge"))
 
 
 def _return_custom_auth_password_verifier(token: str, session: dict, user: dict):
@@ -2616,19 +2616,19 @@ def _oauth2_revoke(method, headers, body):
     cid, csec = _authenticate_client(headers, form)
     _hosted_ui_host.set((headers or {}).get("host", ""))
     claims = _token_claims(token)
-    if _is_metadata_url(cid) or _is_metadata_url(claims.get("client_id")):
+    kind = claims.get("token_use")
+    metadata = _is_metadata_url(cid) or _is_metadata_url(claims.get("client_id"))
+    if metadata:
         client = _cimd_token_client(claims, cid, headers, form)
-        kind = claims.get("token_use")
-        if (not client or (kind == "refresh" and not _cimd_token_bound(claims, cid, client))
-                or (kind == "access" and claims.get("client_id") != cid)):
-            return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
-        if kind in ("access", "id"):
-            return _oauth2_error("unsupported_token_type")
-        _revoke_token({"Token": token})
-        return 200, {}, b""
-    _pid, _pool, client = _find_pool_by_client_id(cid)
-    if not client or (client.get("ClientSecret") and csec not in _client_secret_values(client)):
+        refused = (not client or (kind == "refresh" and not _cimd_token_bound(claims, cid, client))
+                   or (kind == "access" and claims.get("client_id") != cid))
+    else:
+        client = _find_pool_by_client_id(cid)[2]
+        refused = not client or (client.get("ClientSecret") and csec not in _client_secret_values(client))
+    if refused:
         return _oauth2_error("invalid_client", "Invalid client credentials in request", 401)
+    if metadata and kind in ("access", "id"):
+        return _oauth2_error("unsupported_token_type")
     _revoke_token({"Token": token})
     return 200, {}, b""
 
@@ -2682,11 +2682,18 @@ def _verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
     return computed == code_challenge
 
 
+def _pkce_refusal(code_challenge: str, code_challenge_method: str):
+    """Why Cognito refuses an authorize request's PKCE parameters, or None."""
+    if bool(code_challenge) != bool(code_challenge_method):
+        return "missing_required_code_challenge_parameter"
+    if code_challenge and code_challenge_method != "S256":
+        return "unsupported_code_challenge_method"
+    return None
+
+
 def _pkce_error_redirect(redirect_uri: str, code_challenge: str, code_challenge_method: str, state: str):
     """The invalid_request redirect for PKCE parameters Cognito refuses, or None."""
-    if not (code_challenge or code_challenge_method):
-        return None
-    if code_challenge and code_challenge_method == "S256":
+    if not _pkce_refusal(code_challenge, code_challenge_method):
         return None
     sep = "&" if "?" in redirect_uri else "?"
     location = f"{redirect_uri}{sep}error=invalid_request"
@@ -4171,8 +4178,9 @@ def _branding_out(branding, merged=False):
     return {"ManagedLoginBranding": out}
 
 
-def _branding_client_pool(data):
-    """The pool of a call naming a client, or the error AWS answers: it names the pool when that is missing."""
+def _branding_client_pool(data, named_elsewhere=False):
+    """The pool of a call naming a client, or the error AWS answers: it names the pool when that is missing, and
+    with named_elsewhere also when the client is another pool's."""
     pid, cid = data.get("UserPoolId"), data.get("ClientId")
     for value in (pid, cid):
         if value is not None and not isinstance(value, str):
@@ -4182,7 +4190,9 @@ def _branding_client_pool(data):
         return None, error_response_json(
             "ResourceNotFoundException", f"User pool client {cid} does not exist in user pool {pid}.", 400)
     if cid not in pool["_clients"]:
-        return None, error_response_json("ResourceNotFoundException", f"User pool client {cid} does not exist.", 400)
+        elsewhere = named_elsewhere and any(cid in p["_clients"] for p in _user_pools.values())
+        where = f" in user pool {pid}" if elsewhere else ""
+        return None, error_response_json("ResourceNotFoundException", f"User pool client {cid} does not exist{where}.", 400)
     return pool, None
 
 
@@ -4529,7 +4539,7 @@ def _fetch_client_metadata(address: str):
     """
     from ministack.services.eventbridge import _http_open  # follows no redirect
 
-    request = urllib.request.Request(address, headers={"User-Agent": "MiniStack"})
+    request = urllib.request.Request(address, headers={"User-Agent": "Amazon/IdPConfig"})
     try:
         response, document = _fetch_json(request, _CIMD_FETCH_SECONDS, _http_open, _CIMD_DOCUMENT_BYTES)
     except RecursionError:
@@ -4613,15 +4623,12 @@ def _find_metadata_client(address):
     domain asked, and so does this where the request's host is a pool's domain. MiniStack serves every pool on its
     own host too: there it is the closest match of a pool whose policy still has an app client."""
     host = _hosted_ui_host.get().split(":")[0].lower()
-    label, _, rest = host.partition(".")
+    region = re.fullmatch(r"[^.]+\.auth\.([a-z0-9-]+)\.amazoncognito\.com", host)
     pools = list(_user_pools.all_items())
-
-    def named(domain, region=None):
-        return [(key, pool) for key, pool in pools if region in (None, key[1])
-                and domain in {d.lower() for d in pool.get("_managed_login_versions") or {}}]
-
-    prefix = re.fullmatch(r"auth\.([a-z0-9-]+)\.amazoncognito\.com", rest)
-    found = [(best[0], key, pool) for key, pool in named(host) or named(label, prefix and prefix[1]) or pools
+    domains = [(_named_domain(pool, host), key, pool) for key, pool in pools]
+    exact = [(key, pool) for domain, key, pool in domains if domain == host]
+    labelled = [(key, pool) for domain, key, pool in domains if domain and (not region or region[1] == key[1])]
+    found = [(best[0], key, pool) for key, pool in exact or labelled or pools
              if (best := _cimd_best_match(pool, address)) and best[1]["ClientId"] in pool["_clients"]]
     if not found:
         return None, None, None
@@ -4685,16 +4692,14 @@ def _cimd_policy_missing(data):
 
 def _cimd_client_error(data):
     """(pool, error) for the app client a policy would use: the pool's plan first, then the client."""
-    pid, cid = data["UserPoolId"], data["ClientId"]
-    pool = _user_pools.get(pid)
+    cid = data["ClientId"]
+    pool = _user_pools.get(data["UserPoolId"])
     err = _cimd_tier_error(pool) if pool else None
     if err:
         return None, err
-    if not pool or cid not in pool["_clients"]:
-        elsewhere = not pool or any(cid in p["_clients"] for p in _user_pools.values())
-        where = f" in user pool {pid}" if elsewhere else ""
-        return None, error_response_json(
-            "ResourceNotFoundException", f"User pool client {cid} does not exist{where}.", 400)
+    pool, err = _branding_client_pool(data, named_elsewhere=True)
+    if err:
+        return None, err
     if pool["_clients"][cid].get("ClientSecret"):
         return None, _branding_invalid(
             f"User pool client {cid} has a client secret. A CIMD policy can only be assigned to a public client.")
@@ -6429,12 +6434,16 @@ def _missing_parameter(name: str):
 def _available_challenges(pool: dict, user: dict | None) -> list:
     """The first factors USER_AUTH offers this user; None is an unknown user of a client that hides them.
 
-    EMAIL_OTP and SMS_OTP are left out: this flow cannot answer them yet. AWS varies the list between unknown
-    users (measured).
+    The pool's AllowedFirstAuthFactors decide; an unknown user of a pool with EMAIL_OTP is offered only that
+    (eu-north-1 capture).
     """
-    if user is not None and not user.get("_password"):
-        return []
-    return ["PASSWORD_SRP", "PASSWORD"]
+    factors = _available_first_auth_factors(pool)
+    if user is None:
+        return ["EMAIL_OTP"] if "EMAIL_OTP" in factors else ["PASSWORD_SRP", "PASSWORD"]
+    available = ["PASSWORD_SRP", "PASSWORD"] if user.get("_password") else []
+    if "EMAIL_OTP" in factors and _attr_list_to_dict(user.get("Attributes", [])).get("email"):
+        available.append("EMAIL_OTP")
+    return available
 
 
 def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
@@ -6459,16 +6468,19 @@ def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
     disabled = user is not None and not user.get("Enabled", True)
     if disabled and not hides:
         return _user_disabled()
-    if user and not disabled and user.get("UserStatus") == "UNCONFIRMED":
+    # A client that hides users offers the choice first, and refuses only a password (AWS capture).
+    if user and not disabled and user.get("UserStatus") == "UNCONFIRMED" and (not hides or preferred == "PASSWORD"):
         return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
 
     # A client that hides users is told of a disabled one by the first factor's answer (measured).
     available = _available_challenges(pool, None if disabled else user)
     if not available:
-        return error_response_json("InvalidParameterException",
-                                   "MiniStack supports none of the user's first factors in USER_AUTH.", 400)
+        return error_response_json("InvalidParameterException", "Invalid input given", 400)
     if preferred in available:
         return _continue_user_auth(pool, pid, cid, user, username, preferred, params, data)
+    # A lone EMAIL_OTP starts at once, unless another challenge was preferred (eu-north-1 capture).
+    if available == ["EMAIL_OTP"] and not preferred:
+        return _start_email_otp(pool, pid, cid, None if disabled else user, username, offered=True)
     token, _session = _user_auth_session(pid, cid, user, username)
     return json_response({"ChallengeName": "SELECT_CHALLENGE", "Session": token, "ChallengeParameters": {},
                           "AvailableChallenges": available})
@@ -6485,9 +6497,50 @@ def _user_auth_session(pid: str, cid: str, user: dict | None, username: str) -> 
     return token, session
 
 
+def _start_email_otp(pool: dict, pid: str, cid: str, user: dict | None, username: str, offered: bool = False):
+    """Mail an EMAIL_OTP sign-in code and answer its challenge; an unknown user gets a made-up destination."""
+    token, session = _user_auth_session(pid, cid, user, username)
+    session["challenge"] = "EMAIL_OTP"
+    attrs = _attr_list_to_dict(user.get("Attributes", [])) if user else {}
+    if attrs.get("email"):
+        session["otp_code"] = _EMAIL_OTP_CODE
+        _send_email_otp(pool, user["Username"], attrs, _EMAIL_OTP_CODE, sender={
+            "trigger": "Authentication", "user_name": user["Username"], "user_status": user.get("UserStatus"),
+            "client_id": cid})
+        destination = _masked_destination(attrs["email"])
+    else:
+        destination = f"{username[:1]}***@{secrets.choice(string.ascii_lowercase)}***"
+    body = {"ChallengeName": "EMAIL_OTP", "Session": token,
+            "ChallengeParameters": {"CODE_DELIVERY_DELIVERY_MEDIUM": "EMAIL", "CODE_DELIVERY_DESTINATION": destination}}
+    if offered:
+        body["AvailableChallenges"] = ["EMAIL_OTP"]
+    return json_response(body)
+
+
+def _respond_to_email_otp(pool: dict, pid: str, cid: str, data: dict):
+    """EMAIL_OTP of a USER_AUTH sign-in: the mailed code signs the user in."""
+    session, user, err = _open_user_auth_session(pool, cid, data)
+    if err:
+        return err
+    if session.get("challenge") != "EMAIL_OTP":
+        return error_response_json("CodeMismatchException", "Invalid code/session provided", 400)
+    code = data["ChallengeResponses"].get("EMAIL_OTP_CODE")
+    if not code:
+        return _missing_parameter("EMAIL_OTP_CODE")
+    if user is None or not hmac.compare_digest(str(code), session.get("otp_code", "")):
+        return error_response_json("CodeMismatchException", "Invalid code or auth state for the user.", 400)
+    session["used"] = True
+    if not user.get("Enabled", True):
+        return _user_disabled()
+    return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
+        pid, cid, user, client_metadata=data.get("ClientMetadata"))})
+
+
 def _continue_user_auth(pool: dict, pid: str, cid: str, user: dict | None, username: str, challenge: str,
                         params: dict, data: dict, client_metadata: dict | None = None):
     """Go on with the chosen first factor, whose parameters came along with the choice."""
+    if challenge == "EMAIL_OTP":
+        return _start_email_otp(pool, pid, cid, user, username)
     if challenge == "PASSWORD_SRP":
         err = _srp_a_error(params.get("SRP_A"))
         if err:
@@ -6542,6 +6595,8 @@ def _respond_to_select_challenge(pool: dict, pid: str, cid: str, data: dict):
     session, user, err = _open_user_auth_session(pool, cid, data)
     if err:
         return err
+    if session.get("challenge"):
+        return error_response_json("CodeMismatchException", "Invalid code/session provided", 400)
     responses = data["ChallengeResponses"]
     answer = responses.get("ANSWER")
     if not answer:
@@ -6684,6 +6739,8 @@ def _admin_respond_to_auth_challenge(data):
 
         # Validate session; one awaiting a password proof is not a custom challenge.
         session, err = _get_challenge_session(token)
+        if not err and session.get("auth_flow") == "USER_AUTH":  # AWS capture
+            return error_response_json("NotAuthorizedException", "Invalid session for the user.", 400)
         if not err and _awaits_password_proof(session):
             err = "InvalidParameterException: Session does not exist"
         if err:
@@ -6745,6 +6802,9 @@ def _admin_respond_to_auth_challenge(data):
 
     if challenge_name == "SELECT_CHALLENGE":
         return _respond_to_select_challenge(pool, pid, cid, data)
+
+    if challenge_name == "EMAIL_OTP":
+        return _respond_to_email_otp(pool, pid, cid, data)
 
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
@@ -7068,6 +7128,8 @@ def _respond_to_auth_challenge(data):
 
         # Validate session; one awaiting a password proof is not a custom challenge.
         session, err = _get_challenge_session(token)
+        if not err and session.get("auth_flow") == "USER_AUTH":  # AWS capture
+            return error_response_json("NotAuthorizedException", "Invalid session for the user.", 400)
         if not err and _awaits_password_proof(session):
             err = "InvalidParameterException: Session does not exist"
         if err:
@@ -7129,6 +7191,9 @@ def _respond_to_auth_challenge(data):
 
     if challenge_name == "SELECT_CHALLENGE":
         return _respond_to_select_challenge(pool, pid, cid, data)
+
+    if challenge_name == "EMAIL_OTP":
+        return _respond_to_email_otp(pool, pid, cid, data)
 
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
@@ -8778,10 +8843,15 @@ def _oauth2_error(error: str, description: str = "", status: int = 400):
     return status, {"Content-Type": "application/json"}, body
 
 
+def _unallowed_scope(client, scope) -> bool:
+    """Whether an authorize request asks for a scope the client does not allow."""
+    allowed_scopes = client.get("AllowedOAuthScopes") or []
+    return any(s not in allowed_scopes for s in (scope or "").split())
+
+
 def _invalid_scope_redirect(client, redirect_uri: str, scope: str, state: str):
     """The redirect back to the app for an authorize request with a scope the client does not allow, or None."""
-    allowed_scopes = client.get("AllowedOAuthScopes") or []
-    if not (redirect_uri and scope and allowed_scopes and any(s not in allowed_scopes for s in scope.split())):
+    if not (redirect_uri and client.get("AllowedOAuthScopes") and _unallowed_scope(client, scope)):
         return None
     sep = "&" if "?" in redirect_uri else "?"
     location = f"{redirect_uri}{sep}error=invalid_request&error_description=invalid_scope"
@@ -9196,48 +9266,61 @@ def _oauth2_authorize_federation(query_params):
     return 302, {"Location": redirect_url, "Content-Type": "text/html"}, b""
 
 
-def _managed_login(pool, headers):
-    """Whether the request is served by managed login (version 2) rather than the classic hosted UI.
-
-    MiniStack serves every domain on one host, so the domain is the request's host when it names one of
-    the pool's (a custom domain exactly, a prefix domain as its first label), else any of them.
-    """
-    versions = {d.lower(): v for d, v in (pool.get("_managed_login_versions") or {}).items()}
-    host = next((v for k, v in (headers or {}).items() if k.lower() == "host"), "").split(":")[0].lower()
-    if host in versions:
-        return versions[host] == 2
+def _named_domain(pool, host):
+    """The pool's domain a request's host names, a custom domain exactly and a prefix domain as its first label, or
+    None. MiniStack serves every domain on one host."""
+    host = (host or "").split(":")[0].lower()
+    domains = {d.lower() for d in (pool or {}).get("_managed_login_versions") or {}}
+    if host in domains:
+        return host
     label = host.split(".", 1)[0]
-    if label in versions:
-        return versions[label] == 2
-    return 2 in versions.values()
+    return label if label in domains else None
 
 
-def _cimd_authorize_refusal(query_params):
+def _managed_login(pool, headers):
+    """Whether the request is served by managed login (version 2) rather than the classic hosted UI: the domain
+    its host names, else any of the pool's."""
+    versions = {d.lower(): v for d, v in (pool.get("_managed_login_versions") or {}).items()}
+    domain = _named_domain(pool, next((v for k, v in (headers or {}).items() if k.lower() == "host"), ""))
+    return versions[domain] == 2 if domain else 2 in versions.values()
+
+
+def _error_page_redirect(error, client_id):
+    """Managed login's redirect to its /error page."""
+    return 302, {"Location": f"/error?{urlencode({'error': error, 'client_id': client_id})}",
+                 "Cache-Control": "no-store"}, b""
+
+
+def handle_error_page(method, path, headers, query_params):
+    """GET /error, the page managed login sends a refused request to."""
+    return _hosted_error_page(_qp(query_params, "error"))
+
+
+def _cimd_authorize_refusal(query_params, headers):
     """What AWS answers an authorize request whose client_id is a metadata address it does not accept as sent, or
-    None: an error page until the redirect URI is known to be the document's, then a redirect with the error."""
+    None: its /error page until the redirect URI is known to be the document's, then a redirect with the error.
+    The classic hosted UI accepts no metadata address."""
     response_type, redirect_uri = _qp(query_params, "response_type"), _qp(query_params, "redirect_uri")
     if not response_type:
         return _hosted_error_page("Required parameters missing")
-    client = _find_pool_by_client_id(_qp(query_params, "client_id"))[2]
+    client_id = _qp(query_params, "client_id")
+    _pid, pool, client = _find_pool_by_client_id(client_id)
     grant = {"code": "authorization_code", "token": "implicit"}.get(response_type)
-    if not client or not grant:
-        return _hosted_error_page("invalid_request")
+    if not client or not grant or not _managed_login(pool, headers):
+        return _error_page_redirect("invalid_request", client_id)
     if grant not in client["_cimd_grants"]:
-        return _hosted_error_page("unauthorized_client")
+        return _error_page_redirect("unauthorized_client", client_id)
     if not _redirect_uri_allowed(client, redirect_uri):
-        return _hosted_error_page("redirect_mismatch")
+        return _error_page_redirect("redirect_mismatch", client_id)
     if response_type != "code":
         return None
-    challenge, challenge_method = _qp(query_params, "code_challenge"), _qp(query_params, "code_challenge_method")
-    allowed_scopes = client.get("AllowedOAuthScopes") or []
+    pkce = _pkce_refusal(_qp(query_params, "code_challenge"), _qp(query_params, "code_challenge_method"))
     if "code" not in (client.get("AllowedOAuthFlows") or []):
         error, description = "invalid_request", "unauthorized_client"
-    elif any(s not in allowed_scopes for s in _qp(query_params, "scope").split()):
+    elif _unallowed_scope(client, _qp(query_params, "scope")):
         error, description = "invalid_scope", "invalid_scope"
-    elif bool(challenge) != bool(challenge_method):
-        error, description = "invalid_request", "missing_required_code_challenge_parameter"
-    elif challenge and challenge_method != "S256":
-        error, description = "invalid_request", "unsupported_code_challenge_method"
+    elif pkce:
+        error, description = "invalid_request", pkce
     else:
         return None
     location = _error_location(redirect_uri, _qp(query_params, "state"), description, error)
@@ -9249,7 +9332,7 @@ def handle_oauth2_authorize(method, path, headers, query_params):
     otherwise show managed login form."""
     _hosted_ui_host.set((headers or {}).get("host", ""))
     if _is_metadata_url(_qp(query_params, "client_id")):
-        refusal = _cimd_authorize_refusal(query_params)
+        refusal = _cimd_authorize_refusal(query_params, headers)
         if refusal:
             return refusal
     # Federation redirect (SAML / OIDC external IdP)
@@ -10414,6 +10497,28 @@ def _cimd_token_bound(issued, cid, client) -> bool:
     return issued.get("client_id") == cid and issued.get("app_client_id") == client["ClientId"]
 
 
+def _code_mismatch(issued, cid, redirect_uri, code_verifier):
+    """How a token request differs from the code it redeems: "client", "redirect", "no verifier", "verifier" or None."""
+    if issued.get("client_id") != cid:
+        return "client"
+    if issued.get("redirect_uri") and issued["redirect_uri"] != redirect_uri:
+        return "redirect"
+    challenge = issued.get("code_challenge")
+    if challenge and not code_verifier:
+        return "no verifier"
+    if challenge and not _verify_pkce(code_verifier, challenge, issued.get("code_challenge_method", "")):
+        return "verifier"
+    return None
+
+
+_CODE_MISMATCH_CIMD = {"client": ("unauthorized_client", "invalid_client"),
+                       "redirect": ("unauthorized_client", "invalid_redirect"),
+                       "no verifier": ("invalid_request", "invalid_code_verifier"), "verifier": ("invalid_request", "")}
+_CODE_MISMATCH = {"client": ("invalid_grant", "client_id mismatch."), "redirect": ("invalid_grant", "redirect_uri mismatch."),
+                  "no verifier": ("invalid_grant", "code_verifier is required."),
+                  "verifier": ("invalid_grant", "PKCE verification failed.")}
+
+
 def _cimd_token_refusal(form, cid, headers):
     """What AWS answers a token request that names a metadata address, or uses a code or refresh token issued to
     one, and does not match it, or None. AWS spends a code sent with another client, redirect URI or verifier."""
@@ -10443,19 +10548,14 @@ def _cimd_token_refusal(form, cid, headers):
         return _oauth2_error("unauthorized_client" if grant_type else "invalid_request")
     if "redirect_uri" not in form:
         return _oauth2_error("invalid_request", "invalid_redirect")
-    challenge = issued.get("code_challenge")
     if not issued or issued.get("expires_at", float("inf")) < time.time():
         refusal = _oauth2_error("invalid_grant")
-    elif not client or not _cimd_token_bound(issued, cid, client):
-        refusal = _oauth2_error("unauthorized_client", "invalid_client")
-    elif issued["redirect_uri"] != form["redirect_uri"]:
-        refusal = _oauth2_error("unauthorized_client", "invalid_redirect")
-    elif challenge and not form.get("code_verifier"):
-        refusal = _oauth2_error("invalid_request", "invalid_code_verifier")
-    elif challenge and not _verify_pkce(form["code_verifier"], challenge, issued.get("code_challenge_method", "")):
-        refusal = _oauth2_error("invalid_request")
     else:
-        return None
+        mismatch = ("client" if not client or not _cimd_token_bound(issued, cid, client)
+                    else _code_mismatch(issued, cid, form["redirect_uri"], form.get("code_verifier")))
+        if not mismatch:
+            return None
+        refusal = _oauth2_error(*_CODE_MISMATCH_CIMD[mismatch])
     _authorization_codes.pop(code, None)
     _auth_codes.pop(code, None)
     return refusal
@@ -10535,19 +10635,9 @@ def _oauth2_token(data, query_params, raw_body: bytes = b"", headers: dict | Non
         _cleanup_expired_codes()
         entry = _authorization_codes.get(code)
         if entry:
-            # Validate
-            if entry["client_id"] != cid:
-                return _oauth2_error("invalid_grant", "client_id mismatch.")
-            if entry["redirect_uri"] and entry["redirect_uri"] != redirect_uri:
-                return _oauth2_error("invalid_grant", "redirect_uri mismatch.")
-
-            # PKCE verification
-            if entry.get("code_challenge"):
-                if not code_verifier:
-                    return _oauth2_error("invalid_grant", "code_verifier is required.")
-                method = entry.get("code_challenge_method", "")
-                if not _verify_pkce(code_verifier, entry["code_challenge"], method):
-                    return _oauth2_error("invalid_grant", "PKCE verification failed.")
+            mismatch = _code_mismatch(entry, cid, redirect_uri, code_verifier)
+            if mismatch:
+                return _oauth2_error(*_CODE_MISMATCH[mismatch])
 
             # Validate client secret BEFORE consuming the code. AWS rejects bad
             # client authentication without invalidating the single-use code, so
@@ -10915,15 +11005,14 @@ def handle_logout(method, path, headers, query_params):
     if not client_id:
         return _oauth2_error("invalid_request", "client_id is required.")
     if _is_metadata_url(client_id):
-        # AWS signs the browser out and sends it to /login, which is /oauth2/authorize here, with the same query:
-        # a logout_uri is not followed, even one the policy's app client registers.
+        # AWS signs the browser out and sends it to /login with the same query: a logout_uri is not followed.
         _hosted_ui_host.set((headers or {}).get("host", ""))
         if not _find_pool_by_client_id(client_id)[2]:
             return _hosted_error_page("invalid_request")
         session = _session_token(headers)
         _hosted_sessions.pop(session, None)
-        query = urlencode({k: _qp(query_params, k) for k in query_params})
-        return _cookie_domain((302, {"Location": f"/oauth2/authorize?{query}", "Cache-Control": "no-store",
+        query = "&".join(f"{k}={_qp(query_params, k)}" for k in query_params)
+        return _cookie_domain((302, {"Location": f"/login?{query}", "Cache-Control": "no-store",
                                      **({"Set-Cookie": _session_cookie()} if session else {})}, b""), headers)
     if not logout_uri:
         return _oauth2_error("invalid_request", "logout_uri is required.")

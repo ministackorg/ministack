@@ -1108,7 +1108,9 @@ async def _handle_cognito_get_request(method: str, path: str, headers: dict, que
                     return cognito.well_known_openid_configuration(
                         pool_id, region, host, scheme)
 
-    if path == "/oauth2/authorize" and method == "GET":
+    if path == "/error" and method == "GET" and "client_id" in query_params:
+        return _get_module("cognito").handle_error_page(method, path, headers, query_params)
+    if (path == "/oauth2/authorize" or path == "/login" and "client_id" in query_params) and method == "GET":
         # A client metadata document or an OIDC provider's discovery may be fetched, so it stays off the event loop.
         return await run_reentrant(_get_module("cognito").handle_oauth2_authorize, method, path, headers,
                                    query_params, thread_name="ministack-cognito-authorize")
@@ -3809,7 +3811,8 @@ async def app(scope, receive, send):
     set_request_client_ip((scope.get("client") or ("127.0.0.1",))[0])
     if AUTH:
         pin_request_origin((scope.get("client") or ("127.0.0.1",))[0],
-                           headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https")
+                           headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https",
+                           headers.get("user-agent", ""))
 
     request_id = str(uuid.uuid4())
     set_request_id(request_id)
