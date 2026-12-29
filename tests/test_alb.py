@@ -514,6 +514,145 @@ def test_elbv2_target_health_follows_the_health_checks(elbv2):
         silent.close()
 
 
+def _start_grpc_health_server(grpc_status="0", http_status="200", trailers_only=False):
+    """Minimal HTTP/2 prior-knowledge gRPC server for ELBv2 gRPC health check tests."""
+    import socket
+    import threading
+
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    seen = []
+
+    def serve(sock):
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        conn.initiate_connection()
+        try:
+            sock.sendall(conn.data_to_send())
+            requests = {}
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    return
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        requests[event.stream_id] = {"headers": dict(event.headers), "body": b""}
+                    elif isinstance(event, h2.events.DataReceived):
+                        requests[event.stream_id]["body"] += event.data
+                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                    elif isinstance(event, h2.events.StreamEnded):
+                        seen.append(requests.pop(event.stream_id))
+                        if trailers_only:
+                            conn.send_headers(
+                                event.stream_id,
+                                [(":status", http_status), ("content-type", "application/grpc"),
+                                 ("grpc-status", grpc_status)],
+                                end_stream=True,
+                            )
+                        else:
+                            conn.send_headers(
+                                event.stream_id,
+                                [(":status", http_status), ("content-type", "application/grpc")],
+                            )
+                            conn.send_data(event.stream_id, b"\x00\x00\x00\x00\x00")
+                            conn.send_headers(event.stream_id, [("grpc-status", grpc_status)], end_stream=True)
+                out = conn.data_to_send()
+                if out:
+                    sock.sendall(out)
+        except OSError:
+            return
+        finally:
+            sock.close()
+
+    def accept():
+        while True:
+            try:
+                sock, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(sock,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener, seen
+
+
+def test_elbv2_grpc_target_health_follows_the_health_checks(elbv2):
+    import socket
+
+    ok_trailers, seen_trailers = _start_grpc_health_server(grpc_status="0", trailers_only=False)
+    ok_default, seen_default = _start_grpc_health_server(grpc_status="12", trailers_only=True)
+    mismatch, _ = _start_grpc_health_server(grpc_status="14", trailers_only=False)
+    bad_http, _ = _start_grpc_health_server(grpc_status="0", http_status="503", trailers_only=True)
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(8)
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    refused_port = closed.getsockname()[1]
+    closed.close()
+
+    specs = {
+        "ok_trailers": (ok_trailers.getsockname()[1], {"HealthCheckPath": "/grpc.health.v1.Health/Check",
+                                                       "Matcher": {"GrpcCode": "0"}}),
+        "ok_default": (ok_default.getsockname()[1], {}),
+        "mismatch": (mismatch.getsockname()[1], {"Matcher": {"GrpcCode": "0"}}),
+        "bad_http": (bad_http.getsockname()[1], {"Matcher": {"GrpcCode": "0"}}),
+        "timeout": (silent.getsockname()[1], {"Matcher": {"GrpcCode": "0"}}),
+        "refused": (refused_port, {"Matcher": {"GrpcCode": "0"}}),
+    }
+    lb_arn = elbv2.create_load_balancer(Name="qa-grpc-health")["LoadBalancers"][0]["LoadBalancerArn"]
+    groups = {}
+    for name, (port, extra) in specs.items():
+        groups[name] = elbv2.create_target_group(
+            Name=f"qa-grpc-{name.replace('_', '-')}", Protocol="HTTP", ProtocolVersion="GRPC",
+            Port=80, VpcId="vpc-00000001", TargetType="ip",
+            HealthCheckIntervalSeconds=5, HealthCheckTimeoutSeconds=2, HealthyThresholdCount=2,
+            UnhealthyThresholdCount=2, **extra)["TargetGroups"][0]["TargetGroupArn"]
+        elbv2.register_targets(TargetGroupArn=groups[name], Targets=[{"Id": "127.0.0.1", "Port": port}])
+    l_arn = elbv2.create_listener(LoadBalancerArn=lb_arn, Protocol="HTTP", Port=80, DefaultActions=[
+        {"Type": "forward", "ForwardConfig": {"TargetGroups": [
+            {"TargetGroupArn": arn, "Weight": 1} for arn in groups.values()]}}])["Listeners"][0]["ListenerArn"]
+
+    def health():
+        return {name: [d["TargetHealth"] for d in elbv2.describe_target_health(
+                    TargetGroupArn=arn)["TargetHealthDescriptions"]] for name, arn in groups.items()}
+
+    try:
+        expected = {
+            "ok_trailers": [{"State": "healthy"}],
+            "ok_default": [{"State": "healthy"}],
+            "mismatch": [{"State": "unhealthy", "Reason": "Target.ResponseCodeMismatch",
+                          "Description": "Health checks failed with these codes: [14]"}],
+            "bad_http": [{"State": "unhealthy", "Reason": "Target.ResponseCodeMismatch",
+                          "Description": "Health checks failed with these codes: [503]"}],
+            "timeout": [{"State": "unhealthy", "Reason": "Target.Timeout", "Description": "Request timed out"}],
+            "refused": [{"State": "unhealthy", "Reason": "Target.FailedHealthChecks",
+                         "Description": "Health checks failed"}],
+        }
+        deadline = time.time() + 30
+        while health() != expected and time.time() < deadline:
+            time.sleep(1)
+        assert health() == expected
+        assert seen_trailers[0]["headers"][":method"] == "POST"
+        assert seen_trailers[0]["headers"][":path"] == "/grpc.health.v1.Health/Check"
+        assert seen_trailers[0]["headers"]["content-type"] == "application/grpc"
+        assert seen_trailers[0]["headers"]["te"] == "trailers"
+        assert seen_trailers[0]["body"] == b"\x00\x00\x00\x00\x00"
+        assert seen_default[0]["headers"][":path"] == "/AWS.ALB/healthcheck"
+    finally:
+        elbv2.delete_listener(ListenerArn=l_arn)
+        for arn in groups.values():
+            elbv2.delete_target_group(TargetGroupArn=arn)
+        elbv2.delete_load_balancer(LoadBalancerArn=lb_arn)
+        for server in (ok_trailers, ok_default, mismatch, bad_http, silent):
+            server.close()
+
+
 def test_elbv2_tags(elbv2):
     lb_arn = elbv2.create_load_balancer(
         Name="qa-alb-tags",

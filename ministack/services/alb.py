@@ -2035,9 +2035,9 @@ def _current_draining(tg_arn):
 
 
 def _probed(tg):
-    """Health checks MiniStack runs itself: HTTP and HTTPS ones on instance and ip targets."""
+    """Health checks MiniStack runs itself: HTTP, HTTPS, and gRPC ones on instance and ip targets."""
     return (tg.get("HealthCheckEnabled", True) and tg.get("TargetType", "instance") in ("instance", "ip")
-            and tg.get("HealthCheckProtocol") in ("HTTP", "HTTPS") and tg.get("ProtocolVersion") != "GRPC")
+            and tg.get("HealthCheckProtocol") in ("HTTP", "HTTPS"))
 
 
 def _health_port(tg, target):
@@ -2053,12 +2053,99 @@ def _code_matches(code, matcher):
     return False
 
 
+def _probe_grpc(tg, host, port, timeout):
+    """One gRPC health check over HTTP/2: None when it passes, else (reason, description)."""
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    tls = tg.get("HealthCheckProtocol") == "HTTPS"
+    deadline = time.monotonic() + timeout
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        if tls:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            context.set_alpn_protocols(["h2"])
+            sock.settimeout(max(0.001, deadline - time.monotonic()))
+            sock = context.wrap_socket(sock, server_hostname=host)
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+        conn.initiate_connection()
+        path = tg.get("HealthCheckPath") or "/AWS.ALB/healthcheck"
+        authority_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        conn.send_headers(1, [
+            (":method", "POST"),
+            (":scheme", "https" if tls else "http"),
+            (":authority", f"{authority_host}:{port}"),
+            (":path", path),
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+            ("user-agent", "ELB-HealthChecker/2.0"),
+        ])
+        conn.send_data(1, b"\x00\x00\x00\x00\x00", end_stream=True)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _TIMED_OUT
+        sock.settimeout(remaining)
+        sock.sendall(conn.data_to_send())
+        headers, trailers, ended = {}, {}, False
+        while not ended:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _TIMED_OUT
+            sock.settimeout(remaining)
+            chunk = sock.recv(65536)
+            if not chunk:
+                return _FAILED
+            for event in conn.receive_data(chunk):
+                if isinstance(event, h2.events.ResponseReceived) and event.stream_id == 1:
+                    headers = {k.lower(): v for k, v in event.headers}
+                elif isinstance(event, h2.events.DataReceived) and event.stream_id == 1:
+                    conn.acknowledge_received_data(event.flow_controlled_length, 1)
+                elif isinstance(event, h2.events.TrailersReceived) and event.stream_id == 1:
+                    trailers = {k.lower(): v for k, v in event.headers}
+                elif isinstance(event, h2.events.StreamEnded) and event.stream_id == 1:
+                    ended = True
+                    break
+                elif isinstance(event, (h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                    return _FAILED
+            if not ended:
+                out = conn.data_to_send()
+                if out:
+                    sock.sendall(out)
+    except (TimeoutError, socket.timeout):
+        return _TIMED_OUT
+    except Exception:
+        return _FAILED
+    finally:
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.close()
+
+    http_status = headers.get(":status")
+    if http_status != "200":
+        if http_status and http_status.isdigit():
+            return "Target.ResponseCodeMismatch", f"Health checks failed with these codes: [{http_status}]"
+        return _FAILED
+    grpc_status = trailers.get("grpc-status") if "grpc-status" in trailers else headers.get("grpc-status")
+    grpc_status = None if grpc_status is None else str(grpc_status).strip()
+    if not grpc_status or not grpc_status.isdigit():
+        return _FAILED
+    if _code_matches(int(grpc_status), (tg.get("Matcher") or {}).get("GrpcCode") or "12"):
+        return None
+    return "Target.ResponseCodeMismatch", f"Health checks failed with these codes: [{grpc_status}]"
+
+
 def _probe(tg, target):
     """One health check: None when it passes, else (reason, description)."""
     import http.client
 
     timeout = float(tg.get("HealthCheckTimeoutSeconds") or 5)
     host, port = str(target["Id"]), int(_health_port(tg, target))
+    if tg.get("ProtocolVersion") == "GRPC":
+        return _probe_grpc(tg, host, port, timeout)
     if tg.get("HealthCheckProtocol") == "HTTPS":
         context = ssl.create_default_context()
         context.check_hostname = False
