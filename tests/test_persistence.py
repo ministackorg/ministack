@@ -718,6 +718,23 @@ def test_s3_access_points_round_trip_every_tenant():
     _round_trip("s3", "s3", populate, observe)
 
 
+def test_s3_inventory_configurations_round_trip_every_account():
+    """Inventory configurations are scoped by account; a restart keeps them all, a reset none."""
+    accounts = ("111111111111", "222222222222")
+
+    def populate(mod):
+        for account in accounts:
+            mod._bucket_inventory.set_scoped(account, "us-east-1", "data", {"c": {"Id": account}})
+
+    def observe(mod):
+        for account in accounts:
+            assert mod._bucket_inventory.get_scoped(account, "us-east-1", "data") == {"c": {"Id": account}}
+        mod.reset()
+        assert not mod._bucket_inventory._data
+
+    _round_trip("s3", "s3", populate, observe)
+
+
 def test_s3_object_lambda_access_points_round_trip_without_pending_requests():
     """Object Lambda Access Points outlive a restart; requests waiting for a
     WriteGetObjectResponse are in flight only and are never saved."""
