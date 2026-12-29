@@ -1748,7 +1748,7 @@ def _use_connection(monkeypatch, engine, connection, timeout=0.2):
     monkeypatch.setattr(rds_data, "_resolve_target",
                         lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
     monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("user", "password", None))
     monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
     monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
     monkeypatch.setattr(rds_data, "_transactions", {
@@ -1893,25 +1893,29 @@ def test_rds_data_other_calls_have_no_deadline(monkeypatch, engine, path, fields
     assert not connection.cancelled
 
 
-def test_rds_data_calls_on_one_transaction_run_one_at_a_time(monkeypatch):
-    """They share a connection, and a PyMySQL connection breaks when two threads use it."""
+@pytest.mark.parametrize("engine", ("aurora-mysql", "aurora-postgresql"))
+@pytest.mark.parametrize("path", ("/Execute", "/BatchExecute", "/CommitTransaction", "/RollbackTransaction"))
+def test_rds_data_call_on_a_busy_transaction_fails_at_once(monkeypatch, engine, path):
+    """As captured on AWS (eu-north-1): a second call while the transaction runs one gets this at once."""
     connection = _BlockedConnection()
-    _use_connection(monkeypatch, "aurora-mysql", connection)
-    running, most = [], []
-
-    def _execute(*_args):
-        running.append(1)
-        most.append(len(running))
-        connection.finish.wait(0.1)
-        running.pop()
-
-    connection._execute = _execute
+    _use_connection(monkeypatch, engine, connection, timeout=30)
 
     async def _main():
-        return await asyncio.gather(*(_call("/Execute", transactionId="txn") for _ in range(3)))
+        first = asyncio.ensure_future(_call("/Execute", transactionId="txn"))
+        await asyncio.to_thread(connection.started.wait, 5)
+        second = await asyncio.wait_for(_call(path, transactionId="txn"), 2)
+        connection.finish.set()
+        return second, await first
 
-    assert [status for status, _headers, _body in asyncio.run(_main())] == [200, 200, 200]
-    assert most == [1, 1, 1]
+    (status, headers, body), (first_status, _h, _b) = asyncio.run(_main())
+    assert (status, first_status) == (400, 200)
+    assert headers["x-amzn-errortype"] == (
+        "DatabaseErrorException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/")
+    assert body == b'{"message":"Transaction is still running a query"}'
+    status, _headers, _body = asyncio.run(_call("/Execute", transactionId="txn"))
+    assert status == 200
+
+
 # ---------------------------------------------------------------------------
 # PostgreSQL replies, as captured on AWS (Aurora PostgreSQL 17, us-east-1).
 # ---------------------------------------------------------------------------
@@ -2028,7 +2032,9 @@ class _PgError(Exception):
      'ERROR: relation "no_such_table" does not exist; Position: 15; SQLState: 42P01'),
     ("postgres", _PgError("division by zero", "22012"), "DatabaseErrorException",
      "ERROR: division by zero; SQLState: 22012"),
-    ("postgres", _PgError("canceling statement due to statement timeout", "57014"), "StatementTimeoutException", None),
+    ("postgres", _PgError("canceling statement due to statement timeout", "57014"),
+     "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+     "canceling statement due to statement timeout"),
     ("postgres", _PgError("cursor already closed", None), "BadRequestException", None),
     ("mysql", Exception(1146, "Table 'no_such_table' doesn't exist"), "BadRequestException", None),
 ], ids=("pg", "pg-no-position", "pg-timeout", "pg-no-sqlstate", "mysql"))
@@ -2150,3 +2156,16 @@ def test_rds_data_pg_json_keeps_nan_as_text(monkeypatch):
         monkeypatch, "aurora-postgresql", 1, "SELECT 1", [(float("nan"),)], columns=[("v", 701)],
         formatRecordsAs="JSON")
     assert result["formattedRecords"] == '[{"v":"NaN"}]'
+
+
+@pytest.mark.parametrize("path, status_text", [
+    ("/CommitTransaction", "Transaction Committed"),
+    ("/RollbackTransaction", "Rollback complete"),
+])
+def test_rds_data_transaction_end_status(monkeypatch, path, status_text):
+    """CommitTransaction as in the AWS CLI reference, RollbackTransaction as captured on AWS (eu-north-1)."""
+    _use_connection(monkeypatch, "aurora-postgresql", Mock())
+
+    status, _headers, body = asyncio.run(_call(path, transactionId="txn"))
+
+    assert (status, json.loads(body)) == (200, {"transactionStatus": status_text})

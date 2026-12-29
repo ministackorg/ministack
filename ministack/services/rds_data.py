@@ -7,7 +7,6 @@ Routes SQL to real database containers managed by the RDS service emulator.
 """
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -15,9 +14,8 @@ import re
 import threading
 import uuid
 
-from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.concurrency import run_reentrant
 from ministack.core.arn import ArnParseError, is_arn, parse_arn
+from ministack.core.concurrency import run_reentrant
 from ministack.core.responses import (
     AccountRegionScopedDict,
     error_response_json,
@@ -28,10 +26,9 @@ from ministack.core.responses import (
 
 logger = logging.getLogger("rds-data")
 
-# Active transactions: txn_id -> {conn, engine, resourceArn, database, lock}
 _PG_ENGINES = ("postgres", "aurora-postgresql")
 
-# Active transactions: txn_id -> {conn, engine, resourceArn, database}
+# Active transactions: txn_id -> {conn, engine, resourceArn, database, lock}
 _transactions: dict = {}
 _lock = threading.Lock()
 
@@ -405,7 +402,9 @@ def _is_statement_timeout_error(exc):
 
 def _sql_execution_error(exc):
     if _is_statement_timeout_error(exc):
-        return _error("StatementTimeoutException", f"Statement timed out: {exc}", 400)
+        diag = getattr(exc, "diag", None)
+        message = getattr(diag, "message_primary", None) or str(exc).strip()
+        return _coral_error("StatementTimeoutException", dbConnectionId=0, message=message)
     if isinstance(exc, _UnsupportedResult):
         return _error("UnsupportedResultException", str(exc))
     if getattr(exc, "pgcode", None):  # psycopg2: PostgreSQL itself refused the statement
@@ -544,7 +543,7 @@ def _connect(instance, engine, database=None, password=None,
 
 def _generated_fields(cursor, engine):
     """The AUTO_INCREMENT value MySQL assigned; Aurora PostgreSQL returns none (use RETURNING)."""
-    if engine in ("postgres", "aurora-postgresql") or not cursor.lastrowid:
+    if engine in _PG_ENGINES or not cursor.lastrowid:
         return []
     return [{"longValue": cursor.lastrowid}]
 
@@ -774,10 +773,15 @@ async def handle_request(method, path, headers, body, query_params):
 async def _run(handler, data, *args):
     """Run a call on its own thread: a statement can wait on a row lock that only another request releases."""
     def _call():
-        # Calls on one transaction share its connection, so they take turns.
         txn = _transactions.get(data.get("transactionId"))
-        with txn["lock"] if txn else contextlib.nullcontext():
+        if not txn:
             return handler(data, *args)
+        if not txn["lock"].acquire(blocking=False):
+            return _coral_error("DatabaseErrorException", message="Transaction is still running a query")
+        try:
+            return handler(data, *args)
+        finally:
+            txn["lock"].release()
 
     return await run_reentrant(_call, thread_name="ministack-rds-data")
 
@@ -791,7 +795,7 @@ async def _run_with_deadline(handler, data):
             return work.result()
 
     if handler is _execute_statement and data.get("continueAfterTimeout"):
-        return _statement_timeout_error("Request timed out", running["pid"])
+        return _coral_error("StatementTimeoutException", dbConnectionId=running["pid"], message="Request timed out")
     running["timed_out"] = True
     try:
         await asyncio.to_thread(running["conn"].cancel)
@@ -800,15 +804,16 @@ async def _run_with_deadline(handler, data):
     response = await work
     if response[0] == 200:
         return response  # it finished before the cancel reached it
-    return _statement_timeout_error("canceling statement due to statement timeout", 0)
+    return _coral_error("StatementTimeoutException", dbConnectionId=0,
+                        message="canceling statement due to statement timeout")
 
 
-def _statement_timeout_error(message, connection_id):
-    body = json.dumps({"dbConnectionId": connection_id, "message": message}, separators=(",", ":"))
+def _coral_error(code, **body):
+    """An error as AWS sends it for a running statement: no __type, the type in the header only."""
     return 400, {
         "Content-Type": "application/json",
-        "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
-    }, body.encode("utf-8")
+        "x-amzn-errortype": f"{code}:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    }, json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
 def _execute_statement(data, running=None):
@@ -870,7 +875,7 @@ def _execute_statement(data, running=None):
                                 username=secret_user)
                 own_conn = True
 
-        if running is not None and engine in ("postgres", "aurora-postgresql"):
+        if running is not None and engine in _PG_ENGINES:
             running.update(conn=conn, pid=conn.get_backend_pid())
         cursor = conn.cursor()
         cursor.execute(exec_sql, params or None)
@@ -996,7 +1001,7 @@ def _commit_transaction(data):
         return endpoint_error
     if not instance:
         return _missing_target_error(resource_arn, engine, cluster)
-    _secret_user, _password, secret_error = _require_secret_credentials(secret_arn)
+    _secret_user, _password, secret_error = _require_secret_credentials(secret_arn, engine)
     if secret_error:
         return secret_error
 
@@ -1035,7 +1040,7 @@ def _rollback_transaction(data):
         return endpoint_error
     if not instance:
         return _missing_target_error(resource_arn, engine, cluster)
-    _secret_user, _password, secret_error = _require_secret_credentials(secret_arn)
+    _secret_user, _password, secret_error = _require_secret_credentials(secret_arn, engine)
     if secret_error:
         return secret_error
 
@@ -1054,7 +1059,7 @@ def _rollback_transaction(data):
     except Exception as e:
         return _error("BadRequestException", f"Rollback failed: {e}")
 
-    return json_response({"transactionStatus": "Transaction Rolled Back"})
+    return json_response({"transactionStatus": "Rollback complete"})
 
 
 def _batch_execute_statement(data, running=None):
@@ -1099,7 +1104,7 @@ def _batch_execute_statement(data, running=None):
                                 username=secret_user)
                 own_conn = True
 
-        if running is not None and engine in ("postgres", "aurora-postgresql"):
+        if running is not None and engine in _PG_ENGINES:
             running.update(conn=conn, pid=conn.get_backend_pid())
         cursor = conn.cursor()
         update_results = []
