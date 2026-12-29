@@ -1800,6 +1800,7 @@ _CODE_INTERPRETER_OUTPUTS = {
     "Status": {"Fn::GetAtt": ["Ci", "Status"]},
     "CreatedAt": {"Fn::GetAtt": ["Ci", "CreatedAt"]},
     "LastUpdatedAt": {"Fn::GetAtt": ["Ci", "LastUpdatedAt"]},
+    "FailureReason": {"Fn::GetAtt": ["Ci", "FailureReason"]},
 }
 
 
@@ -1823,7 +1824,7 @@ def test_cfn_agentcore_code_interpreter_create_delete():
         assert got["name"] == name
         assert got["networkConfiguration"] == {"networkMode": "PUBLIC"}
         assert "executionRoleArn" not in got
-        assert (out["Id"], out["Status"]) == (cid, "READY")
+        assert (out["Id"], out["Status"], out["FailureReason"]) == (cid, "READY", "")
         assert parse_timestamp(out["CreatedAt"]) == got["createdAt"]
         assert parse_timestamp(out["LastUpdatedAt"]) == got["lastUpdatedAt"]
     finally:
@@ -1832,7 +1833,7 @@ def test_cfn_agentcore_code_interpreter_create_delete():
 
 
 def test_cfn_agentcore_code_interpreter_update():
-    """The API has no update operation: a changed property replaces the interpreter, changed Tags keep it."""
+    """Captured on AWS (us-east-1, 2026-12-29): a changed property replaces the interpreter, changed Tags keep it."""
     cfn = _client("cloudformation")
     ctl = _client("bedrock-agentcore-control")
     stack_name = f"cfn-ci-{_uuid_mod.uuid4().hex[:8]}"
@@ -1850,7 +1851,10 @@ def test_cfn_agentcore_code_interpreter_update():
 
         # The replacement is created first, so under a kept name it meets the old interpreter's name.
         assert deploy("update", "UPDATE_ROLLBACK_COMPLETE", name=name, Description="two") == first
-        assert "already exists in this account" in _failed_stack_reason(cfn, stack_name)
+        reason = _failed_stack_reason(cfn, stack_name)
+        assert ("Resource handler returned message: \"Resource of type 'AWS::BedrockAgentCore::CodeInterpreterCustom' "
+                f"with identifier '{name}' already exists.\" (RequestToken: ") in reason
+        assert "HandlerErrorCode: AlreadyExists)" in reason
         assert ctl.get_code_interpreter(codeInterpreterId=first["Ref"])["description"] == "one"
 
         renamed = deploy("update", "UPDATE_COMPLETE", name=f"{name}x", Description="two")

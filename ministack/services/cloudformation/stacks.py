@@ -661,17 +661,20 @@ def _validation_errors(resources_defs, ordered, param_values, conditions, mappin
                        previous_stack=None):
     """Pre-deployment validation errors as ``(logical_id, type, validation name,
     path, reason)``: properties outside their schema enum, ListenerRule
-    Transforms and AWS::Events::Archive properties that break the resource
-    schema, and AWS::S3::Bucket and AWS::Events::Archive names the stack can't
-    take (NAME_CONFLICT_VALIDATION, observed on AWS). A bucket the stack already
-    owns is not a conflict for its update, and an archive name is only checked
-    for an archive new to the stack: AWS lets a replacement onto a taken name
-    through to the handler, which refuses it."""
+    Transforms, AWS::Events::Archive and AWS::Scheduler::Schedule properties that
+    break the resource schema, and AWS::S3::Bucket, AWS::Events::Archive and
+    AWS::Scheduler::Schedule names the stack can't take (NAME_CONFLICT_VALIDATION,
+    observed on AWS). A bucket the stack already owns is not a conflict for its
+    update, and an archive or schedule name is only checked for one new to the
+    stack: AWS lets a replacement onto a taken name through to the handler, which
+    refuses it."""
     from ministack.services.cloudformation.provisioners import (
         eb_archive_name_conflict,
         eb_archive_schema_errors,
         listener_rule_transforms_schema_errors,
         s3_bucket_name_conflict,
+        scheduler_schedule_name_conflict,
+        scheduler_schedule_schema_errors,
     )
 
     previous = (previous_stack or {}).get("_resources", {})
@@ -726,6 +729,22 @@ def _validation_errors(resources_defs, ordered, param_values, conditions, mappin
                 errors.append((logical_id, rtype, "NAME_CONFLICT_VALIDATION", f"/Resources/{logical_id}", conflict))
             errors += [(logical_id, rtype, "PROPERTY_VALIDATION", property_path(logical_id, path), reason)
                        for path, reason in eb_archive_schema_errors(archive_props)]
+        if rtype == "AWS::Scheduler::Schedule":
+            schedule_props = {key: static(value) for key, value in raw_props.items()}
+            target = raw_props.get("Target")
+            if isinstance(target, dict) and not any(key == "Ref" or key.startswith("Fn::") for key in target):
+                # An Arn that refers to another resource must not hide a missing RoleArn.
+                schedule_props["Target"] = {key: value for key, raw in target.items()
+                                            if (value := static(raw)) is not _NO_VALUE}
+            schedule_props = {key: value for key, value in schedule_props.items() if value is not _NO_VALUE}
+            name, group = schedule_props.get("Name"), schedule_props.get("GroupName", "default")
+            conflict = (scheduler_schedule_name_conflict(name, group)
+                        if isinstance(name, str) and logical_id not in previous else None)
+            if conflict:
+                errors.append((logical_id, rtype, "NAME_CONFLICT_VALIDATION", f"/Resources/{logical_id}", conflict))
+            errors += [(logical_id, rtype, "PROPERTY_VALIDATION", property_path(logical_id, path), reason)
+                       for path, reason in scheduler_schedule_schema_errors(
+                           schedule_props, creating=logical_id not in previous)]
         if rtype == "AWS::S3::Bucket" and raw_props.get("BucketName"):
             name = static(raw_props["BucketName"])
             conflict = (s3_bucket_name_conflict(name)
