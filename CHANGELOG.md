@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **RDS Data API — PostgreSQL replies** — a `SELECT` now answers without `generatedFields`, with AWS's column metadata and values (`bytea`, arrays, JSON, timestamps and others), and `formatRecordsAs=JSON` returns `formattedRecords`. SQL errors answer `DatabaseErrorException` with position and SQLSTATE, `interval`, `NaN` and duplicate JSON columns `UnsupportedResultException`, an invalid cluster ARN `ValidationException`, and a missing secret AWS's message. Contributed by @hiddengearz.
+
 ## [1.6.5] — 2026-12-28
 
 ### Added
