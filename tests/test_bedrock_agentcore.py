@@ -1717,7 +1717,9 @@ def test_agentcore_code_interpreter_name_and_client_token_conflicts():
      "Member must satisfy regular expression pattern: [a-zA-Z][a-zA-Z0-9_]{0,47}"),
     ({"name": "ci_bad", "networkConfiguration": {"networkMode": "VPC"}},
      "VpcConfig is required for VPC mode"),
-], ids=["no-network", "bad-mode", "bad-name", "vpc-without-config"])
+    ({"name": "ci_bad", "networkConfiguration": {"networkMode": "ISOLATED"}},
+     "ISOLATED network mode is not supported for Code Interpreter"),
+], ids=["no-network", "bad-mode", "bad-name", "vpc-without-config", "isolated"])
 def test_agentcore_code_interpreter_validation(request_body, message):
     ctl = boto3.client(
         "bedrock-agentcore-control", endpoint_url=ENDPOINT, region_name="us-east-1",
