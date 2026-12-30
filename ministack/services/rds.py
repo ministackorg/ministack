@@ -1258,6 +1258,7 @@ def _rds_container_is_owned_by(
 # ---------------------------------------------------------------------------
 
 _PG_TLS_DIR = "/ministack-rds-tls"
+_PG_SERVER_FLAGS = "server.flags"
 _pg_ca_lock = threading.Lock()
 _pg_ca: tuple[str, str] | None = None
 
@@ -1300,7 +1301,7 @@ def _pg_server_material(names, ips) -> tuple[str, str]:
     return cert_pem, key_pem
 
 
-def _pg_tls_archive(cert_pem: str, key_pem: str, postgres: bool) -> bytes:
+def _pg_tls_archive(cert_pem: str, key_pem: str, postgres: bool, server_flags: str = "") -> bytes:
     """The cert and key as a tar for put_archive: no host path is shared with
     the daemon, and the key lands outside every data mount at 0600."""
     archive = io.BytesIO()
@@ -1309,7 +1310,10 @@ def _pg_tls_archive(cert_pem: str, key_pem: str, postgres: bool) -> bytes:
         entry.type = tarfile.DIRTYPE
         entry.mode = 0o700
         bundle.addfile(entry)
-        for filename, content in (("server.crt", cert_pem), ("server.key", key_pem)):
+        files = [("server.crt", cert_pem), ("server.key", key_pem)]
+        if postgres:
+            files.append((_PG_SERVER_FLAGS, server_flags))
+        for filename, content in files:
             data = content.encode()
             entry = tarfile.TarInfo(f"{_PG_TLS_DIR.lstrip('/')}/{filename}")
             entry.mode = 0o600
@@ -1345,7 +1349,7 @@ SQL
 """
 
 
-def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tls_ips=()):
+def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tls_ips=(), server_flags=""):
     """Start a backing container, with TLS enabled.
 
     PostgreSQL and MySQL get a certificate copied in before they start, so a
@@ -1371,7 +1375,7 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
         names += [n for n in ("localhost", _MINISTACK_HOST) if n and n not in names]
         ips = [i for i in dict.fromkeys(tuple(tls_ips) + ("127.0.0.1", "::1")) if i]
         cert_pem, key_pem = _pg_server_material(names, ips)
-        archive = _pg_tls_archive(cert_pem, key_pem, postgres)
+        archive = _pg_tls_archive(cert_pem, key_pem, postgres, server_flags)
 
         kwargs = dict(container_kwargs)
         if postgres:
@@ -1397,9 +1401,11 @@ def _run_rds_container(docker_client, engine, container_kwargs, tls_names=(), tl
         # entrypoint drops privileges. postgres refuses a group/world-readable
         # key, so the mode matters as much as the owner.
         kwargs["user"] = "0:0"
+        # Every start reads the server flags MiniStack last wrote (_write_pg_server_flags).
+        flags = f" $(cat {_PG_TLS_DIR}/{_PG_SERVER_FLAGS} 2>/dev/null)" if postgres else ""
         kwargs["entrypoint"] = [
             "sh", "-c",
-            f"chown -R {owner}:{owner} {_PG_TLS_DIR} && exec \"$@\"",
+            f"chown -R {owner}:{owner} {_PG_TLS_DIR} && exec \"$@\"{flags}",
             "ministack-pg-tls",
         ]
         kwargs["command"] = list(entrypoint) + command
@@ -1544,8 +1550,6 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
             "--read-only=ON",
             "--super-read-only=ON",
         ])
-    if engine == "aurora-postgresql" and _logical_replication_enabled(cluster):
-        container_kwargs["command"] = ["postgres", "-c", "wal_level=logical"]
     if ms_network:
         container_kwargs["network"] = ms_network
     # Aurora storage belongs to the cluster, not to any member instance. Use a
@@ -1596,7 +1600,7 @@ def _start_cluster_shared_container(cluster_id, cluster, remove_stale=False):
     try:
         container, host_port = container_reaper.run_on_free_port(
             docker_client, lambda kwargs: _run_rds_container(
-                docker_client, engine, kwargs,
+                docker_client, engine, kwargs, server_flags=_pg_server_flags(cluster),
                 # The first name becomes the CN, so the global name goes last.
                 tls_names=list(endpoint_aliases)
                 + [kwargs.get("name") or ""]
@@ -1832,7 +1836,7 @@ def _start_pg_reader_container(db_id, cluster):
     try:
         container, host_port = container_reaper.run_on_free_port(
             docker_client, lambda kwargs: _run_rds_container(
-                docker_client, engine, kwargs,
+                docker_client, engine, kwargs, server_flags=_pg_server_flags(cluster),
                 tls_names=_cluster_endpoint_aliases(cluster)
                 + [kwargs.get("name") or ""]
                 + _global_member_certificate_names(cluster),
@@ -2493,6 +2497,7 @@ def _restart_cluster_shared_container(cluster_id, cluster):
 
     try:
         container = docker_client.containers.get(container_id)
+        _write_pg_server_flags(container, cluster)
         container.start()
         container.reload()
     except Exception as e:
@@ -2713,7 +2718,7 @@ def _start_rds_container_for_instance(db_id, instance):
         moved_from = host_port
         container, host_port = container_reaper.run_on_free_port(
             docker_client, lambda kwargs: _run_rds_container(
-                docker_client, engine, kwargs,
+                docker_client, engine, kwargs, server_flags=_pg_server_flags(instance),
                 tls_names=[(instance.get("Endpoint") or {}).get("Address") or "",
                            kwargs.get("name") or ""],
             ), container_kwargs, _next_port)
@@ -5702,6 +5707,8 @@ def _create_db_instance_impl(p):
                 container, host_port = container_reaper.run_on_free_port(
                     docker_client, lambda kwargs: _run_rds_container(
                         docker_client, engine, kwargs,
+                        server_flags=_pg_server_flags({"DBParameterGroups": [
+                            {"DBParameterGroupName": param_group_name}]}),
                         tls_names=[endpoint_host or "",
                                    kwargs.get("name") or ""],
                     ), container_kwargs, _next_port)
@@ -6795,6 +6802,7 @@ def _finish_instance_reboot(instance, cluster):
             container.stop(timeout=5)
             if not current():
                 return
+            _write_pg_server_flags(container, cluster or instance)
             container.start()
             _refresh_restarted_container_address(client, container, instance, cluster)
 
@@ -8223,10 +8231,35 @@ def _cluster_param_group(name):
     return pg
 
 
-def _logical_replication_enabled(cluster):
-    group = _cluster_param_group(cluster.get("DBClusterParameterGroup")) or {}
+def _logical_replication_enabled(resource):
+    """rds.logical_replication of a cluster's parameter group, or of a standalone instance's."""
+    cluster = _clusters.get(resource.get("DBClusterIdentifier") or "") if "DBInstanceIdentifier" in resource else resource
+    if cluster is not None and "DBClusterParameterGroup" in cluster:
+        group = _cluster_param_group(cluster.get("DBClusterParameterGroup")) or {}
+    else:
+        group = _param_groups.get(((resource.get("DBParameterGroups") or [{}])[0]).get("DBParameterGroupName") or "") or {}
     param = (group.get("Parameters") or {}).get("rds.logical_replication") or {}
     return param.get("ParameterValue") == "1"
+
+
+def _pg_server_flags(resource):
+    """The PostgreSQL server flags a cluster's or instance's parameters set at start."""
+    return "-c wal_level=logical" if _logical_replication_enabled(resource) else ""
+
+
+def _write_pg_server_flags(container, resource):
+    """Rewrite the flags a PostgreSQL container reads at its next start; static parameters apply on restart."""
+    if not _is_postgres_engine(resource.get("Engine", "")) or not hasattr(container, "put_archive"):
+        return
+    data = _pg_server_flags(resource).encode()
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as bundle:
+        entry = tarfile.TarInfo(f"{_PG_TLS_DIR.lstrip('/')}/{_PG_SERVER_FLAGS}")
+        entry.mode = 0o600
+        entry.size = len(data)
+        bundle.addfile(entry, io.BytesIO(data))
+    if not container.put_archive("/", archive.getvalue()):
+        raise RuntimeError("Docker rejected the PostgreSQL server flags")
 
 
 def _is_default_cluster_param_group(name):

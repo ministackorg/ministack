@@ -17509,7 +17509,7 @@ def test_registration_accepts_loose_credentials(passkeys):
     assert listed(rawId="AAAA", id=5)["CredentialId"] == "AAAA"
     assert listed(attachment="foo")["AuthenticatorAttachment"] == "foo"
     assert listed(attachment="")["FriendlyCredentialName"] == "Passkey"
-    assert listed(transports=())["AuthenticatorTransports"] is None
+    assert listed(transports=())["AuthenticatorTransports"] == []
     assert listed(transports=("usb", "usb"))["AuthenticatorTransports"] == ["usb"]
     for cross_origin in (None, "false"):
         credential = _Authenticator().create(p.options(), crossOrigin=cross_origin)
