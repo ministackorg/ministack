@@ -7,10 +7,14 @@ Since no real DB containers are available in CI, these tests focus on:
 - Invalid resource ARN handling
 """
 
+import asyncio
+import datetime
 import json
 import os
+import threading
 import urllib.request
 import uuid
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -1001,7 +1005,7 @@ def test_transaction_is_bound_to_resource_arn(
     monkeypatch.setattr(
         rds_data,
         "_require_secret_credentials",
-        lambda _secret_arn: ("admin", "password", None),
+        lambda _secret_arn, *_a: ("admin", "password", None),
     )
     monkeypatch.setattr(rds_data, "_connect", lambda *_args, **_kwargs: connection)
     rds_data.reset()
@@ -1191,7 +1195,7 @@ def test_rds_data_real_endpoint_connection_failure_is_transient(monkeypatch):
         "_resolve_target",
         lambda _arn: (instance, "aurora-mysql", cluster),
     )
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("admin", "pw", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("admin", "pw", None))
 
     def _raise_connection_error(*_args, **_kwargs):
         raise OSError("Connection refused")
@@ -1311,7 +1315,7 @@ def test_rds_data_non_container_endpoint_keeps_stub_mode(monkeypatch):
         "_resolve_target",
         lambda _arn: (instance, "aurora-mysql", cluster),
     )
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("admin", "pw", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("admin", "pw", None))
 
     status, _headers, body = rds_data._execute_statement({
         "resourceArn": resource_arn,
@@ -1572,13 +1576,14 @@ _MYSQL_ENGINES = ("mysql", "aurora-mysql", "mariadb")
 
 
 def _execute_with_cursor(monkeypatch, engine, rowcount, status=None, rows=None,
-                         sql="SELECT 1", with_status=True, lastrowid=0):
+                         sql="SELECT 1", with_status=True, lastrowid=0,
+                         columns=(("value", 23),), **request):
     """Run _execute_statement against a stubbed driver cursor."""
     from ministack.services import rds_data
 
     cursor = SimpleNamespace(
         rowcount=rowcount, lastrowid=lastrowid,
-        description=([("value", 23, None, None, None, None, None)]
+        description=([(name, oid, None, *(size or (None, None, None)), None) for name, oid, *size in columns]
                      if rows is not None else None),
         execute=Mock(), fetchall=Mock(return_value=rows), close=Mock(),
     )
@@ -1591,13 +1596,13 @@ def _execute_with_cursor(monkeypatch, engine, rowcount, status=None, rows=None,
                         lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
     monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
     monkeypatch.setattr(rds_data, "_require_secret_credentials",
-                        lambda _arn: ("user", "password", None))
+                        lambda _arn, *_a: ("user", "password", None))
     monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
     monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
 
     status_code, _headers, body = rds_data._execute_statement({
         "resourceArn": "resource", "secretArn": "secret", "sql": sql,
-        "includeResultMetadata": True,
+        "includeResultMetadata": True, **request,
     })
     assert status_code == 200, body
     cursor.execute.assert_called_once_with(sql, None)
@@ -1662,7 +1667,7 @@ def test_rds_data_mysql_batch_insert_returns_each_auto_increment_id(monkeypatch)
     monkeypatch.setattr(rds_data, "_resolve_target",
                         lambda _arn: ({"DBInstanceIdentifier": "unit"}, "mysql", {}))
     monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
-    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("user", "password", None))
     monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
 
     status_code, _headers, body = rds_data._batch_execute_statement({
@@ -1702,3 +1707,465 @@ def test_rds_data_mysql_dml_keeps_its_count(monkeypatch, engine):
     result = _execute_with_cursor(monkeypatch, engine, 2, sql="UPDATE t SET name = 'b'")
     assert result["numberOfRecordsUpdated"] == 2
     assert result["generatedFields"] == []
+
+
+# ── Statements that run long ───────────────────────────────
+
+class _BlockedConnection:
+    """A database connection whose statement runs until it is cancelled or released."""
+
+    def __init__(self, cancel_error="canceling statement due to user request"):
+        self.started, self.finish, self.closed = threading.Event(), threading.Event(), threading.Event()
+        self.cancelled = False
+        self._cancel_error = cancel_error
+
+    def cursor(self):
+        return SimpleNamespace(execute=self._execute, close=Mock(), rowcount=0, lastrowid=0,
+                               description=None, statusmessage="UPDATE 0")
+
+    def _execute(self, *_args):
+        self.started.set()
+        self.finish.wait(5)
+        if self.cancelled and self._cancel_error:
+            raise RuntimeError(self._cancel_error)
+
+    commit = _execute
+
+    def get_backend_pid(self):
+        return 52893
+
+    def cancel(self):
+        self.cancelled = True
+        self.finish.set()
+
+    def close(self):
+        self.closed.set()
+
+
+def _use_connection(monkeypatch, engine, connection, timeout=0.2):
+    from ministack.services import rds_data
+
+    monkeypatch.setattr(rds_data, "_resolve_target",
+                        lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
+    monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
+    monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
+    monkeypatch.setattr(rds_data, "_transactions", {
+        "txn": {"conn": connection, "engine": engine, "resourceArn": "resource", "lock": threading.Lock()}})
+    monkeypatch.setattr(rds_data, "STATEMENT_TIMEOUT_SECONDS", timeout, raising=False)
+
+
+async def _call(path, **fields):
+    from ministack.services import rds_data
+
+    body = json.dumps({"resourceArn": "resource", "secretArn": "secret", "sql": "UPDATE t SET x = 1", **fields})
+    return await rds_data.handle_request("POST", path, {}, body.encode(), {})
+
+
+@pytest.mark.parametrize("path, fields", [
+    ("/Execute", {}),
+    ("/BatchExecute", {}),
+    ("/CommitTransaction", {"transactionId": "txn"}),
+])
+def test_rds_data_running_statement_leaves_the_event_loop_free(monkeypatch, path, fields):
+    """A statement waiting on a row lock must not keep the gateway from serving the request that releases it."""
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection, timeout=30)
+
+    async def _main():
+        waiting = asyncio.ensure_future(_call(path, **fields))
+        await asyncio.to_thread(connection.started.wait, 5)
+        served_meanwhile = not waiting.done()
+        connection.finish.set()
+        return served_meanwhile, await waiting
+
+    served_meanwhile, (status, _headers, body) = asyncio.run(_main())
+    assert served_meanwhile
+    assert status == 200, body
+
+
+@pytest.mark.parametrize("engine", _PG_ENGINES)
+@pytest.mark.parametrize("path", ("/Execute", "/BatchExecute"))
+@pytest.mark.parametrize("fields", ({}, {"transactionId": "txn"}), ids=("own-connection", "transaction"))
+def test_rds_data_pg_statement_timeout_cancels_the_statement(monkeypatch, engine, path, fields):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, engine, connection)
+
+    status, headers, body = asyncio.run(_call(path, **fields))
+
+    assert status == 400
+    assert headers == {
+        "Content-Type": "application/json",
+        "x-amzn-errortype": "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+    }
+    assert body == b'{"dbConnectionId":0,"message":"canceling statement due to statement timeout"}'
+    assert connection.cancelled
+    # The transaction stays open for the caller to roll back.
+    assert connection.closed.is_set() == (not fields)
+
+
+def test_rds_data_pg_batch_deadline_covers_all_its_parameter_sets(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection, timeout=0.5)
+    executed = []
+
+    def _execute(*_args):
+        executed.append(1)
+        if connection.finish.wait(0.3):
+            raise RuntimeError("canceling statement due to user request")
+
+    connection._execute = _execute
+    sets = [[{"name": "s", "value": {"doubleValue": 30}}]] * 5
+
+    status, _headers, body = asyncio.run(_call("/BatchExecute", sql="SELECT pg_sleep(:s)", parameterSets=sets))
+
+    assert status == 400, body
+    assert json.loads(body) == {"dbConnectionId": 0, "message": "canceling statement due to statement timeout"}
+    assert len(executed) < 5
+
+
+def test_rds_data_pg_batch_stops_when_the_cancel_falls_between_statements(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+    executed = []
+
+    def _execute(*_args):
+        executed.append(1)
+        threading.Event().wait(0.02)
+
+    connection._execute = _execute
+    sets = [[{"name": "x", "value": {"longValue": 1}}]] * 100
+
+    status, _headers, body = asyncio.run(_call("/BatchExecute", sql="INSERT INTO t VALUES (:x)", parameterSets=sets))
+
+    assert status == 400, body
+    assert len(executed) < 100
+
+
+def test_rds_data_pg_continue_after_timeout_leaves_the_statement_running(monkeypatch):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+
+    async def _main():
+        response = await _call("/Execute", continueAfterTimeout=True)
+        still_running = not connection.closed.is_set()
+        connection.finish.set()
+        return response, still_running, await asyncio.to_thread(connection.closed.wait, 5)
+
+    (status, headers, body), still_running, closed_when_finished = asyncio.run(_main())
+
+    assert status == 400
+    assert headers["x-amzn-errortype"].split(":")[0] == "StatementTimeoutException"
+    assert body == b'{"dbConnectionId":52893,"message":"Request timed out"}'
+    assert still_running and not connection.cancelled
+    assert closed_when_finished
+
+
+def test_rds_data_pg_statement_that_finishes_before_the_cancel_keeps_its_result(monkeypatch):
+    """A committed write must not be reported as timed out."""
+    connection = _BlockedConnection(cancel_error=None)
+    _use_connection(monkeypatch, "aurora-postgresql", connection)
+
+    status, _headers, body = asyncio.run(_call("/Execute"))
+
+    assert connection.cancelled
+    assert status == 200, body
+
+
+@pytest.mark.parametrize("engine, path, fields", [
+    ("aurora-mysql", "/Execute", {}),
+    ("aurora-mysql", "/BatchExecute", {}),
+    ("aurora-postgresql", "/CommitTransaction", {"transactionId": "txn"}),
+])
+def test_rds_data_other_calls_have_no_deadline(monkeypatch, engine, path, fields):
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, engine, connection, timeout=0.05)
+
+    async def _main():
+        waiting = asyncio.ensure_future(_call(path, **fields))
+        await asyncio.sleep(0.3)
+        connection.finish.set()
+        return await waiting
+
+    status, _headers, body = asyncio.run(_main())
+    assert status == 200, body
+    assert not connection.cancelled
+
+
+@pytest.mark.parametrize("engine", ("aurora-mysql", "aurora-postgresql"))
+@pytest.mark.parametrize("path", ("/Execute", "/BatchExecute", "/CommitTransaction", "/RollbackTransaction"))
+def test_rds_data_call_on_a_busy_transaction_fails_at_once(monkeypatch, engine, path):
+    """As captured on AWS (eu-north-1): a second call while the transaction runs one gets this at once."""
+    connection = _BlockedConnection()
+    _use_connection(monkeypatch, engine, connection, timeout=30)
+
+    async def _main():
+        first = asyncio.ensure_future(_call("/Execute", transactionId="txn"))
+        await asyncio.to_thread(connection.started.wait, 5)
+        second = await asyncio.wait_for(_call(path, transactionId="txn"), 2)
+        connection.finish.set()
+        return second, await first
+
+    (status, headers, body), (first_status, _h, _b) = asyncio.run(_main())
+    assert (status, first_status) == (400, 200)
+    assert headers["x-amzn-errortype"] == (
+        "DatabaseErrorException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/")
+    assert body == b'{"message":"Transaction is still running a query"}'
+    status, _headers, _body = asyncio.run(_call("/Execute", transactionId="txn"))
+    assert status == 200
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL replies, as captured on AWS (Aurora PostgreSQL 17, us-east-1).
+# ---------------------------------------------------------------------------
+
+_MAX = 2147483647
+_UTC = datetime.timezone.utc
+# SQL, (type OID, internal size, precision, scale) and value from psycopg2, then AWS's
+# (type, typeName, isSigned, isCaseSensitive, precision, scale), record field and JSON value.
+_PG_TYPES = [
+    ("1::int2", (21, 2, None, None), 1, (5, "int2", True, False, 5, 0), {"longValue": 1}, "1"),
+    ("1", (23, 4, None, None), 1, (4, "int4", True, False, 10, 0), {"longValue": 1}, "1"),
+    ("9007199254740993::int8", (20, 8, None, None), 9007199254740993,
+     (-5, "int8", True, False, 19, 0), {"longValue": 9007199254740993}, "9007199254740993"),
+    ("1.50::numeric", (1700, -1, 65535, 65535), Decimal("1.50"),
+     (2, "numeric", True, False, 0, 0), {"stringValue": "1.50"}, '"1.50"'),
+    ("1.5::numeric(10,2)", (1700, 10, 10, 2), Decimal("1.50"),
+     (2, "numeric", True, False, 10, 2), {"stringValue": "1.50"}, '"1.50"'),
+    ("1.5::float4", (700, 4, None, None), 1.5, (7, "float4", True, False, 8, 8), {"doubleValue": 1.5}, "1.5"),
+    ("false", (16, 1, None, None), False, (-7, "bool", False, False, 1, 0), {"booleanValue": False}, "false"),
+    ("NULL", (25, -1, None, None), None, (12, "text", False, True, _MAX, 0), {"isNull": True}, "null"),
+    ("'a'::varchar", (1043, -1, None, None), "a",
+     (12, "varchar", False, True, _MAX, 0), {"stringValue": "a"}, '"a"'),
+    ("'a'::varchar(10)", (1043, 10, None, None), "a",
+     (12, "varchar", False, True, 10, 0), {"stringValue": "a"}, '"a"'),
+    ("'a'::char(3)", (1042, 3, None, None), "a  ",
+     (1, "bpchar", False, True, 3, 0), {"stringValue": "a  "}, '"a  "'),
+    ("'n'::name", (19, 64, None, None), "n", (1111, "name", False, True, _MAX, 0), {"stringValue": "n"}, '"n"'),
+    ("1::oid", (26, 4, None, None), 1, (1111, "oid", False, True, _MAX, 0), {"stringValue": "1"}, '"1"'),
+    ("'10.0.0.1'::inet", (869, -1, None, None), "10.0.0.1",
+     (1111, "inet", False, True, _MAX, 0), {"stringValue": "10.0.0.1/32"}, '"10.0.0.1/32"'),
+    ("'11111111-2222-3333-4444-555555555555'::uuid", (2950, 16, None, None),
+     "11111111-2222-3333-4444-555555555555", (1111, "uuid", False, True, _MAX, 0),
+     {"stringValue": "11111111-2222-3333-4444-555555555555"}, '"11111111-2222-3333-4444-555555555555"'),
+    ("""'{"a": 1}'::json""", (114, -1, None, None), '{"a": 1}',
+     (1111, "json", False, True, _MAX, 0), {"stringValue": '{"a":1}'}, r'"{\"a\":1}"'),
+    ("""'{"a": 1}'::jsonb""", (3802, -1, None, None), '{"a": 1}',
+     (1111, "jsonb", False, True, _MAX, 0), {"stringValue": '{"a":1}'}, r'"{\"a\":1}"'),
+    ("'2026-01-02'::date", (1082, 4, None, None), datetime.date(2026, 1, 2),
+     (91, "date", False, False, 13, 0), {"stringValue": "2026-01-02"}, '"2026-01-02"'),
+    ("'03:04:05'::time", (1083, 8, None, None), datetime.time(3, 4, 5),
+     (92, "time", False, False, 15, 6), {"stringValue": "03:04:05"}, '"03:04:05"'),
+    ("'2026-01-02 03:04:05.678'::timestamp", (1114, 8, None, None),
+     datetime.datetime(2026, 1, 2, 3, 4, 5, 678000), (93, "timestamp", False, False, 29, 6),
+     {"stringValue": "2026-01-02 03:04:05.678"}, '"2026-01-02 03:04:05.678"'),
+    ("'2026-01-02 03:04:05.678+00'::timestamptz", (1184, 8, None, None),
+     datetime.datetime(2026, 1, 2, 3, 4, 5, 678000, tzinfo=_UTC), (1111, "timestamptz", False, False, 35, 6),
+     {"stringValue": "2026-01-02 03:04:05.678"}, '"2026-01-02 03:04:05.678"'),
+    (r"'\x0102'::bytea", (17, -1, None, None), memoryview(b"\x01\x02"),
+     (-2, "bytea", False, True, _MAX, 0), {"blobValue": "AQI="}, '"AQI="'),
+    ("ARRAY[1,2]", (1007, -1, None, None), [1, 2],
+     (2003, "_int4", True, False, 10, 0), {"arrayValue": {"longValues": [1, 2]}}, "[1,2]"),
+    ("ARRAY['a','b']", (1009, -1, None, None), ["a", "b"],
+     (2003, "_text", False, True, _MAX, 0), {"arrayValue": {"stringValues": ["a", "b"]}}, '["a","b"]'),
+]
+_PG_TYPE_IDS = [case[0] for case in _PG_TYPES]
+
+
+def _pg_column(name, jdbc_type, type_name, signed, case_sensitive, precision, scale):
+    return {
+        "name": name, "label": name, "type": jdbc_type, "typeName": type_name,
+        "schemaName": "", "tableName": "", "isAutoIncrement": False, "isSigned": signed,
+        "isCurrency": False, "isCaseSensitive": case_sensitive, "nullable": 1,
+        "precision": precision, "scale": scale, "arrayBaseColumnType": 0,
+    }
+
+
+@pytest.mark.parametrize("_sql, column, value, metadata, field, formatted", _PG_TYPES, ids=_PG_TYPE_IDS)
+def test_rds_data_pg_select_types(monkeypatch, _sql, column, value, metadata, field, formatted):
+    columns = [("v", *column)]
+    assert _execute_with_cursor(monkeypatch, "aurora-postgresql", 1, "SELECT 1", [(value,)], columns=columns) == {
+        "records": [[field]], "columnMetadata": [_pg_column("v", *metadata)], "numberOfRecordsUpdated": 0}
+    # JSON leaves the column metadata out even when it is asked for.
+    assert _execute_with_cursor(
+        monkeypatch, "aurora-postgresql", 1, "SELECT 1", [(value,)], columns=columns, formatRecordsAs="JSON",
+    ) == {"formattedRecords": f'[{{"v":{formatted}}}]', "numberOfRecordsUpdated": 0}
+
+
+@pytest.mark.parametrize("engine", _PG_ENGINES)
+@pytest.mark.parametrize("status", ("SELECT 1", "SHOW", "EXPLAIN"))
+def test_rds_data_pg_result_set_updates_and_generates_nothing(monkeypatch, engine, status):
+    result = _execute_with_cursor(
+        monkeypatch, engine, 1, status, [("x",)], columns=[("v", 25)], includeResultMetadata=False)
+    assert result == {"records": [[{"stringValue": "x"}]], "numberOfRecordsUpdated": 0}
+
+
+def test_rds_data_pg_json_without_rows(monkeypatch):
+    assert _execute_with_cursor(
+        monkeypatch, "aurora-postgresql", 0, "SELECT 0", [], formatRecordsAs="JSON",
+    ) == {"formattedRecords": "[]", "numberOfRecordsUpdated": 0}
+
+
+@pytest.mark.parametrize("engine, status", [("postgres", "INSERT 0 1"), ("mysql", None)])
+def test_rds_data_other_result_sets_keep_their_shape(monkeypatch, engine, status):
+    """INSERT ... RETURNING and MySQL keep their records and column metadata."""
+    result = _execute_with_cursor(monkeypatch, engine, 1, status, [(1,)], formatRecordsAs="JSON")
+    assert result["records"] == [[{"longValue": 1}]]
+    assert result["columnMetadata"][0]["typeName"] == "VARCHAR"
+    assert "formattedRecords" not in result
+    assert ("generatedFields" in result) == (engine == "postgres")
+
+
+class _PgError(Exception):
+    """The psycopg2.Error attributes the reply is built from."""
+
+    def __init__(self, primary, pgcode, position=None):
+        super().__init__(f"{primary}\nLINE 1: ...\n")
+        self.pgcode = pgcode
+        self.diag = SimpleNamespace(severity="ERROR", message_primary=primary, statement_position=position)
+
+
+@pytest.mark.parametrize("handler_name", ("_execute_statement", "_batch_execute_statement"))
+@pytest.mark.parametrize("engine, error, code, message", [
+    ("aurora-postgresql", _PgError('relation "no_such_table" does not exist', "42P01", "15"), "DatabaseErrorException",
+     'ERROR: relation "no_such_table" does not exist; Position: 15; SQLState: 42P01'),
+    ("postgres", _PgError("division by zero", "22012"), "DatabaseErrorException",
+     "ERROR: division by zero; SQLState: 22012"),
+    ("postgres", _PgError("canceling statement due to statement timeout", "57014"),
+     "StatementTimeoutException:http://internal.amazon.com/coral/com.amazon.rdsdataservice/",
+     "canceling statement due to statement timeout"),
+    ("postgres", _PgError("cursor already closed", None), "BadRequestException", None),
+    ("mysql", Exception(1146, "Table 'no_such_table' doesn't exist"), "BadRequestException", None),
+], ids=("pg", "pg-no-position", "pg-timeout", "pg-no-sqlstate", "mysql"))
+def test_rds_data_sql_errors(monkeypatch, handler_name, engine, error, code, message):
+    from ministack.services import rds_data
+
+    connection = Mock()
+    connection.cursor.return_value.execute.side_effect = error
+    monkeypatch.setattr(rds_data, "_resolve_target",
+                        lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {}))
+    monkeypatch.setattr(rds_data, "_validate_http_endpoint_enabled", lambda *_a, **_k: None)
+    monkeypatch.setattr(rds_data, "_require_secret_credentials", lambda _arn, *_a: ("user", "password", None))
+    monkeypatch.setattr(rds_data, "_has_real_endpoint", lambda *_a, **_k: True)
+    monkeypatch.setattr(rds_data, "_connect", lambda *_a, **_k: connection)
+    status, headers, body = getattr(rds_data, handler_name)({
+        "resourceArn": "resource", "secretArn": "secret", "sql": "SELECT * FROM no_such_table"})
+    connection.close.assert_called_once()
+    assert (status, headers["x-amzn-errortype"]) == (400, code)
+    if message:
+        assert json.loads(body)["message"] == message
+
+
+@pytest.mark.parametrize("handler_name", ("_execute_statement", "_batch_execute_statement", "_begin_transaction"))
+@pytest.mark.parametrize("engine, message", [
+    ("aurora-postgresql", f"The secret {FAKE_SECRET_ARN} wasn't found."),
+    ("aurora-mysql", f"Secret not found for ARN: {FAKE_SECRET_ARN}"),
+], ids=("pg", "mysql"))
+def test_rds_data_missing_secret_message(monkeypatch, handler_name, engine, message):
+    from ministack.services import rds_data
+
+    monkeypatch.setattr(rds_data, "_resolve_target",
+                        lambda _arn: ({"DBInstanceIdentifier": "unit"}, engine, {"HttpEndpointEnabled": True}))
+    status, headers, body = getattr(rds_data, handler_name)({
+        "resourceArn": "resource", "secretArn": FAKE_SECRET_ARN, "sql": "SELECT 1"})
+    assert (status, headers["x-amzn-errortype"]) == (400, "SecretsErrorException")
+    assert json.loads(body)["message"] == message
+
+
+@pytest.mark.parametrize("operation, resource_arn, message", [
+    ("execute_statement", "not-an-arn-at-all", "Invalid cluster arn: not-an-arn-at-all"),
+    ("execute_statement", "arn:aws:s3:::bucket", "Invalid cluster arn."),
+    ("execute_statement", f"arn:aws:rds:{REGION}:{ACCOUNT_ID}:db:no-such-instance", "Invalid cluster arn."),
+    ("batch_execute_statement", "not-an-arn-at-all", "Invalid cluster arn."),
+    ("begin_transaction", "not-an-arn-at-all", "Invalid cluster arn."),
+])
+def test_rds_data_invalid_cluster_arn(rds_data, operation, resource_arn, message):
+    sql = {} if operation == "begin_transaction" else {"sql": "SELECT 1"}
+    with pytest.raises(ClientError) as exc:
+        getattr(rds_data, operation)(resourceArn=resource_arn, secretArn=FAKE_SECRET_ARN, **sql)
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc.value.response["Error"] == {"Code": "ValidationException", "Message": message}
+
+
+@pytest.fixture(scope="module")
+def pg_execute(rds, sm, rds_data):
+    """ExecuteStatement on a cluster backed by a real PostgreSQL."""
+    cluster_id = f"data-api-{uuid.uuid4().hex[:8]}"
+    cluster_arn = rds.create_db_cluster(
+        DBClusterIdentifier=cluster_id, Engine="aurora-postgresql", EngineVersion="17.7",
+        DatabaseName="portal", EnableHttpEndpoint=True,
+        MasterUsername="dbuser", MasterUserPassword="testpass123",
+    )["DBCluster"]["DBClusterArn"]
+    secret_arn = sm.create_secret(
+        Name=cluster_id, SecretString='{"username":"dbuser","password":"testpass123"}')["ARN"]
+
+    def execute(sql, **kwargs):
+        result = rds_data.execute_statement(
+            resourceArn=cluster_arn, secretArn=secret_arn, database="portal", sql=sql, **kwargs)
+        del result["ResponseMetadata"]
+        return result
+
+    try:
+        rds.create_db_instance(
+            DBInstanceIdentifier=f"{cluster_id}-w", DBClusterIdentifier=cluster_id,
+            DBInstanceClass="db.r6g.large", Engine="aurora-postgresql")
+        rds.get_waiter("db_instance_available").wait(
+            DBInstanceIdentifier=f"{cluster_id}-w", WaiterConfig={"Delay": 2, "MaxAttempts": 60})
+        yield execute
+    finally:
+        rds.delete_db_instance(DBInstanceIdentifier=f"{cluster_id}-w", SkipFinalSnapshot=True)
+        rds.delete_db_cluster(DBClusterIdentifier=cluster_id, SkipFinalSnapshot=True)
+        sm.delete_secret(SecretId=secret_arn, ForceDeleteWithoutRecovery=True)
+
+
+@pytest.mark.data_plane
+@pytest.mark.skipif(not os.environ.get("DOCKER_NETWORK"), reason="DOCKER_NETWORK not set -- live Aurora")
+@pytest.mark.parametrize("sql, _column, _value, metadata, field, formatted", _PG_TYPES, ids=_PG_TYPE_IDS)
+def test_rds_data_pg_select_types_live(pg_execute, sql, _column, _value, metadata, field, formatted):
+    if "blobValue" in field:  # boto3 decodes it
+        field = {"blobValue": b"\x01\x02"}
+    assert pg_execute(f"SELECT {sql} AS v", includeResultMetadata=True) == {
+        "records": [[field]], "columnMetadata": [_pg_column("v", *metadata)], "numberOfRecordsUpdated": 0}
+    assert pg_execute(f"SELECT {sql} AS v", formatRecordsAs="JSON") == {
+        "formattedRecords": f'[{{"v":{formatted}}}]', "numberOfRecordsUpdated": 0}
+
+
+@pytest.mark.data_plane
+@pytest.mark.skipif(not os.environ.get("DOCKER_NETWORK"), reason="DOCKER_NETWORK not set -- live Aurora")
+@pytest.mark.parametrize("sql, kwargs, code, message", [
+    ("SELECT '1 day'::interval AS v", {}, "UnsupportedResultException",
+     "The result contains the unsupported data type INTERVAL."),
+    ("SELECT '1 day'::interval AS v", {"formatRecordsAs": "JSON"}, "UnsupportedResultException",
+     "The result contains the unsupported data type INTERVAL."),
+    ("SELECT 'NaN'::float8 AS v", {}, "UnsupportedResultException", "NaN and Infinity values are not supported"),
+    ("SELECT 1 AS a, 2 AS a", {"formatRecordsAs": "JSON"}, "UnsupportedResultException",
+     "The result can't be converted to JSON because it has a duplicate column."),
+    ("SELECT 'x'::int", {}, "DatabaseErrorException",
+     'ERROR: invalid input syntax for type integer: "x"; Position: 8; SQLState: 22P02'),
+    ("SELECT 1/0", {}, "DatabaseErrorException", "ERROR: division by zero; SQLState: 22012"),
+])
+def test_rds_data_pg_errors_live(pg_execute, sql, kwargs, code, message):
+    with pytest.raises(ClientError) as exc:
+        pg_execute(sql, **kwargs)
+    assert exc.value.response["Error"] == {"Code": code, "Message": message}
+
+
+def test_rds_data_pg_json_keeps_nan_as_text(monkeypatch):
+    result = _execute_with_cursor(
+        monkeypatch, "aurora-postgresql", 1, "SELECT 1", [(float("nan"),)], columns=[("v", 701)],
+        formatRecordsAs="JSON")
+    assert result["formattedRecords"] == '[{"v":"NaN"}]'
+
+
+@pytest.mark.parametrize("path, status_text", [
+    ("/CommitTransaction", "Transaction Committed"),
+    ("/RollbackTransaction", "Rollback complete"),
+])
+def test_rds_data_transaction_end_status(monkeypatch, path, status_text):
+    """CommitTransaction as in the AWS CLI reference, RollbackTransaction as captured on AWS (eu-north-1)."""
+    _use_connection(monkeypatch, "aurora-postgresql", Mock())
+
+    status, _headers, body = asyncio.run(_call(path, transactionId="txn"))
+
+    assert (status, json.loads(body)) == (200, {"transactionStatus": status_text})
