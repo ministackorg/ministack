@@ -2599,117 +2599,52 @@ def _zip_inline(source: str | None, handler: str, runtime: str = "python3.12") -
 
 
 def _lambda_create(logical_id, props, stack_name):
+    """Create the function through CreateFunction."""
     name = props.get("FunctionName") or _physical_name(stack_name, logical_id, max_len=64)
-    arn = f"arn:aws:lambda:{get_region()}:{get_account_id()}:function:{name}"
     code = props.get("Code", {})
-    image_uri = code.get("ImageUri")
-    # An Image-package function carries no Runtime/Handler on AWS — both are
-    # empty, exactly as the Lambda API's _build_config sets them. Only a Zip
-    # package gets the python3.12/index.handler defaults.
-    is_image = props.get("PackageType") == "Image" or bool(image_uri)
+    is_image = props.get("PackageType") == "Image" or bool(code.get("ImageUri"))
     runtime = props.get("Runtime", "" if is_image else "python3.12")
     handler = props.get("Handler", "" if is_image else "index.handler")
-    role = props.get("Role", f"arn:aws:iam::{get_account_id()}:role/dummy-role")
-    timeout = int(props.get("Timeout", 3))
-    memory = int(props.get("MemorySize", 128))
-    err = _lambda_svc._memory_size_error({"MemorySize": memory})
-    if err:
-        raise ValueError(f"AWS::Lambda::Function create failed: {err[2]!r}")
-    env_vars = props.get("Environment", {}).get("Variables", {})
-    description = props.get("Description", "")
-    # The Lambda API's own resolution, so a template cannot attach a foreign
-    # layer the API would refuse.
-    layers, err = _lambda_svc._normalize_layer_attachments(props.get("Layers"))
-    if err:
-        raise ValueError(f"AWS::Lambda::Function layer attachment failed: {err[2]!r}")
-
-    # Resolve the actual code bytes:
-    #  - inline ZipFile is wrapped to a real zip archive
-    #  - S3{Bucket,Key,ObjectVersion} fetches from the in-memory S3
-    #    service so AWS::Lambda::Function deployments backed by S3 work
-    #    end-to-end (matching real CFN). Falls back to inline if S3
-    #    fetch fails.
-    code_zip = _zip_inline(code.get("ZipFile"), handler, runtime)
-    if code_zip is None and code.get("S3Bucket") and code.get("S3Key"):
-        region_error = _lambda_svc.s3_code_region_message(code["S3Bucket"])
-        if region_error:
-            raise ValueError(region_error)
-        code_zip = _lambda_svc._fetch_code_from_s3(
-            code["S3Bucket"],
-            code["S3Key"],
-            version_id=code.get("S3ObjectVersion"),
-        )
-
-    code_size = len(code_zip) if code_zip else 0
-    code_sha = (
-        base64.b64encode(hashlib.sha256(code_zip).digest()).decode()
-        if code_zip else "cfn-deployed"
-    )
-
-    func = {
-        "config": {
-            "FunctionName": name,
-            "FunctionArn": arn,
-            "Runtime": runtime,
-            "Role": role,
-            "Handler": handler,
-            "CodeSize": code_size,
-            "Description": description,
-            "Timeout": timeout,
-            "MemorySize": memory,
-            "LastModified": now_iso(),
-            "CodeSha256": code_sha,
-            "Version": "$LATEST",
-            "Environment": {"Variables": env_vars},
-            "Layers": layers,
-            "State": "Active",
-            "LastUpdateStatus": "Successful",
-            "PackageType": "Image" if is_image else "Zip",
-            "Architectures": props.get("Architectures", ["x86_64"]),
-            "EphemeralStorage": {"Size": props.get("EphemeralStorage", {}).get("Size", 512)},
-            "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
-            "LoggingConfig": props.get("LoggingConfig", {"LogFormat": "Text", "LogGroup": f"/aws/lambda/{name}"}),
-            "SnapStart": _lambda_svc._snapstart_response(props.get("SnapStart")),
-            "VpcConfig": _lambda_svc._vpc_config_with_id(props.get("VpcConfig")),
-            "RevisionId": new_uuid(),
-        },
-        "code_zip": code_zip,
-        "code_s3_bucket": code.get("S3Bucket"),
-        "code_s3_key": code.get("S3Key"),
-        "code_s3_object_version": code.get("S3ObjectVersion"),
-        "versions": {},
-        "next_version": 1,
-        "tags": _tag_map(props.get("Tags")),
-        "policy": {"Version": "2012-10-17", "Id": "default", "Statement": []},
-        "event_invoke_config": None,
-        "event_invoke_configs": {},
-        "aliases": {},
-        "concurrency": None,
-        "provisioned_concurrency": {},
-        # As CreateFunction: only a template naming an architecture pins the container platform.
-        "architectures_declared": "Architectures" in props,
+    data = {
+        "FunctionName": name,
+        "Role": props.get("Role", f"arn:aws:iam::{get_account_id()}:role/dummy-role"),
+        "Timeout": int(props.get("Timeout", 3)),
+        "MemorySize": int(props.get("MemorySize", 128)),
+        "Description": props.get("Description", ""),
+        "Environment": {"Variables": props.get("Environment", {}).get("Variables", {})},
+        "EphemeralStorage": {"Size": props.get("EphemeralStorage", {}).get("Size", 512)},
+        "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
+        "Tags": _tag_map(props.get("Tags")),
     }
     if is_image:
-        # Mirror the Lambda API's image response: ImageUri echoed on the config,
-        # plus ImageConfigResponse when an ImageConfig (Command/EntryPoint/
-        # WorkingDirectory) is supplied. GetFunction reads these back.
-        func["config"]["ImageUri"] = image_uri
-        if props.get("ImageConfig"):
-            func["config"]["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
-    if props.get("CapacityProviderConfig"):
-        func["config"]["CapacityProviderConfig"] = props["CapacityProviderConfig"]
-    if "DurableConfig" in props:
-        func["config"]["DurableConfig"] = _lambda_svc.durable_config(props["DurableConfig"])
-    replaced = name in _lambda_svc._functions
-    _lambda_svc._functions[name] = func
-    # On a stack UPDATE this re-provisions over an existing function; recycle the
-    # warm worker + docker pool so the new code/config load on the next invoke
-    # (#897). No-op on first create (no worker spawned yet).
-    _lambda_svc.invalidate_worker(name)
-    _lambda_svc._pool_kill_function(get_account_id(), name)
-    if replaced:
-        _lambda_svc._sweep_extract_cache()
-    return name, {"Arn": arn}
+        data.update(PackageType="Image", Code={"ImageUri": code.get("ImageUri")})
+    else:
+        data.update(Runtime=runtime, Handler=handler)
+        zipped = _zip_inline(code.get("ZipFile"), handler, runtime)
+        if zipped is not None:
+            data["Code"] = {"ZipFile": base64.b64encode(zipped).decode()}
+        elif code.get("S3Bucket") and code.get("S3Key"):
+            data["Code"] = {k: code[k] for k in ("S3Bucket", "S3Key", "S3ObjectVersion") if code.get(k)}
+    for key in ("Architectures", "Layers", "LoggingConfig", "SnapStart", "VpcConfig", "ImageConfig",
+                "CapacityProviderConfig", "DurableConfig"):
+        if key in props:
+            data[key] = props[key]
+    status, _headers, body = _lambda_svc._create_function(data)
+    if status >= 400:
+        raise ValueError(f"AWS::Lambda::Function create failed: {body!r}")
+    _wait_lambda_ready(name)
+    return name, {"Arn": _lambda_svc._functions[name]["config"]["FunctionArn"]}
+
+
+def _wait_lambda_ready(name, timeout=30):
+    """CloudFormation completes a function once it is Active and its last update has finished."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        config = (_lambda_svc._functions.get(name) or {}).get("config", {})
+        if config.get("State") != "Pending" and config.get("LastUpdateStatus") != "InProgress":
+            return
+        time.sleep(0.1)
+    raise ValueError(f"AWS::Lambda::Function {name} did not become Active")
 
 
 def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=None):
@@ -2744,13 +2679,7 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
     is_image = new_props.get("PackageType") == "Image" or bool(image_uri)
     replacing = is_image != (func["config"].get("PackageType") == "Image")
     if replacing:
-        # The re-provision replaces the whole function record under the same
-        # name — a stale warm worker or pooled container would keep serving
-        # the old package. Invalidate both, the way _update_code does.
-        _lambda_svc.invalidate_worker(
-            name, account=get_account_id(), region=get_region()
-        )
-        _lambda_svc._pool_kill_function(get_account_id(), name)
+        _lambda_delete(name, old_props)
         return _lambda_create(logical_id or physical_id, new_props, stack_name)
 
     runtime = new_props.get("Runtime", "" if is_image else "python3.12")
@@ -2810,6 +2739,7 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
         _lambda_svc.invalidate_worker(name, qualifier="$LATEST")
         _lambda_svc._pool_kill_function(get_account_id(), name)
     _reconcile_tag_map(func.setdefault("tags", {}), old_props, new_props)
+    _wait_lambda_ready(name)
     return name, {"Arn": func["config"]["FunctionArn"]}
 
 
@@ -2819,12 +2749,7 @@ def _lambda_import(identifier):
 
 
 def _lambda_delete(physical_id, props):
-    _lambda_svc._functions.pop(physical_id, None)
-    # As DeleteFunction: a warm container would otherwise outlive the function.
-    _lambda_svc.invalidate_worker(physical_id, account=get_account_id(), region=get_region())
-    _lambda_svc._pool_kill_function(get_account_id(), physical_id)
-    # The function may have held the last reference to a deleted layer version.
-    _lambda_svc._sweep_extract_cache()
+    _lambda_svc._delete_function(physical_id, {})
 
 
 def _lambda_url_target(props):
@@ -2906,15 +2831,6 @@ def _validate_iam_role_trust_policy(props):
         raise ValueError(trust_err)
 
 
-def _iam_role_boundary(props, action):
-    """The template's permissions boundary, refused as CreateRole and PutRolePermissionsBoundary refuse it."""
-    boundary = props.get("PermissionsBoundary")
-    error = boundary and _iam._boundary_policy_error(boundary)
-    if error:
-        _rds_raise(error[0], error[2], "AWS::IAM::Role", action)
-    return boundary or None
-
-
 def _iam_role_create(logical_id, props, stack_name):
     _validate_iam_identity_tag_keys("AWS::IAM::Role", props.get("Tags") or [])
     _validate_iam_role_trust_policy(props)
@@ -2934,11 +2850,18 @@ def _iam_role_create(logical_id, props, stack_name):
         "AssumeRolePolicyDocument": assume_doc,
         "Description": props.get("Description", ""),
         "MaxSessionDuration": int(props.get("MaxSessionDuration", 3600)),
-        "PermissionsBoundary": _iam_role_boundary(props, "create"),
         "AttachedPolicies": [],
         "InlinePolicies": {},
         "Tags": [],
     }
+
+    _iam._roles[name] = role
+    if props.get("PermissionsBoundary"):
+        try:
+            _iam_role_set_boundary(name, None, props["PermissionsBoundary"], "create")
+        except ValueError:
+            _iam._roles.pop(name, None)
+            raise
 
     # ManagedPolicyArns. Attach through the IAM module so the record carries the
     # bare ARN every reader expects and AttachmentCount tracks, exactly as
@@ -2962,8 +2885,16 @@ def _iam_role_create(logical_id, props, stack_name):
     for t in tags:
         role["Tags"].append({"Key": t.get("Key", ""), "Value": t.get("Value", "")})
 
-    _iam._roles[name] = role
     return name, {"Arn": arn, "RoleId": role_id}
+
+
+def _iam_role_set_boundary(name, old, new, action):
+    """Set or remove the boundary as PutRolePermissionsBoundary and DeleteRolePermissionsBoundary do."""
+    if new and new != old:
+        _rds_call(_iam._put_role_permissions_boundary,
+                  {"RoleName": name, "PermissionsBoundary": new}, "AWS::IAM::Role", action)
+    elif old and not new:
+        _rds_call(_iam._delete_role_permissions_boundary, {"RoleName": name}, "AWS::IAM::Role", action)
 
 
 def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=None):
@@ -2986,8 +2917,7 @@ def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=N
     if replaced is not None:
         return replaced
 
-    if new_props.get("PermissionsBoundary") != old_props.get("PermissionsBoundary"):
-        role["PermissionsBoundary"] = _iam_role_boundary(new_props, "update")
+    _iam_role_set_boundary(name, old_props.get("PermissionsBoundary"), new_props.get("PermissionsBoundary"), "update")
     assume_doc = new_props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
         assume_doc = json.dumps(assume_doc)
@@ -13006,18 +12936,24 @@ def _rds_cluster_resource_id():
     return f"cluster-{new_uuid().replace('-', '')[:20].upper()}"
 
 
+def _rds_cluster_dns_name(cluster_id, kind, suffix):
+    return f"{cluster_id}.{kind}-{suffix}.{get_region()}.rds.amazonaws.com"
+
+
+def _rds_cluster_endpoint_attr(cluster, kind, field):
+    suffix = cluster.get("_EndpointSuffix")
+    return _rds_cluster_dns_name(cluster["DBClusterIdentifier"], kind, suffix) if suffix else cluster[field]
+
+
 def _rds_db_cluster_attrs(cluster):
     """The Fn::GetAtt attributes of a DB cluster record."""
     return {
         "Arn": cluster["DBClusterArn"],
         "DBClusterArn": cluster["DBClusterArn"],
         "DBClusterResourceId": cluster["DbClusterResourceId"],
-        # The DNS names the stack created the cluster with: once a member's database runs,
-        # CreateDBInstance points the record's endpoints at it, which must not change the
-        # attributes between a stack's create and its updates.
-        "Endpoint.Address": cluster.get("_CfnEndpoint", cluster["Endpoint"]),
+        "Endpoint.Address": _rds_cluster_endpoint_attr(cluster, "cluster", "Endpoint"),
         "Endpoint.Port": str(cluster["Port"]),
-        "ReadEndpoint.Address": cluster.get("_CfnReaderEndpoint", cluster["ReaderEndpoint"]),
+        "ReadEndpoint.Address": _rds_cluster_endpoint_attr(cluster, "cluster-ro", "ReaderEndpoint"),
     }
 
 
@@ -13036,10 +12972,9 @@ def _rds_db_cluster_create(logical_id, props, stack_name):
         "Status": "available",
         "MasterUsername": props.get("MasterUsername", "admin"),
         "DatabaseName": props.get("DatabaseName", ""),
-        "Endpoint": f"{cluster_id}.cluster-{suffix}.{get_region()}.rds.amazonaws.com",
-        "ReaderEndpoint": f"{cluster_id}.cluster-ro-{suffix}.{get_region()}.rds.amazonaws.com",
-        "_CfnEndpoint": f"{cluster_id}.cluster-{suffix}.{get_region()}.rds.amazonaws.com",
-        "_CfnReaderEndpoint": f"{cluster_id}.cluster-ro-{suffix}.{get_region()}.rds.amazonaws.com",
+        "Endpoint": _rds_cluster_dns_name(cluster_id, "cluster", suffix),
+        "ReaderEndpoint": _rds_cluster_dns_name(cluster_id, "cluster-ro", suffix),
+        "_EndpointSuffix": suffix,
         "MultiAZ": props.get("MultiAZ", False),
         "AvailabilityZones": [f"{get_region()}a", f"{get_region()}b", f"{get_region()}c"],
         "DBClusterMembers": [],
@@ -13168,32 +13103,50 @@ def _rds_db_instance_attrs(instance):
     }
 
 
-def _rds_aurora_member_create(db_id, props, parent):
-    """Create an Aurora cluster member through CreateDBInstance and wait for it.
+# Template properties CreateDBInstance takes under the same name.
+_RDS_CREATE_DB_INSTANCE_SCALARS = (
+    "DBClusterIdentifier", "DBInstanceClass", "EngineVersion", "MasterUsername", "MasterUserPassword", "DBName",
+    "Port", "AllocatedStorage", "MaxAllocatedStorage", "StorageType", "Iops", "StorageThroughput",
+    "StorageEncrypted", "KmsKeyId", "DBParameterGroupName", "OptionGroupName", "DBSubnetGroupName",
+    "AvailabilityZone", "MultiAZ", "PubliclyAccessible", "BackupRetentionPeriod", "PreferredBackupWindow",
+    "PreferredMaintenanceWindow", "AutoMinorVersionUpgrade", "CopyTagsToSnapshot", "MonitoringInterval",
+    "MonitoringRoleArn", "PromotionTier", "EnableIAMDatabaseAuthentication", "EnablePerformanceInsights",
+    "PerformanceInsightsKMSKeyId", "PerformanceInsightsRetentionPeriod", "DeletionProtection",
+    "CACertificateIdentifier", "NetworkType", "EngineLifecycleSupport", "DedicatedLogVolume", "LicenseModel",
+)
 
-    CloudFormation completes a DBInstance once it is available, with the
-    cluster's database running behind it. CreateDBInstance owns starting that
-    database, so the member comes from it; the template's own settings are
-    applied afterwards (`_rds_db_instance_create`).
+
+def _rds_create_db_instance_params(db_id, props, engine):
+    """The CreateDBInstance request for a template's DB instance."""
+    params = {"DBInstanceIdentifier": db_id, "Engine": engine}
+    for key in _RDS_CREATE_DB_INSTANCE_SCALARS:
+        value = props.get(key)
+        if value is not None and value != "":
+            params[key] = str(value).lower() if str(value).lower() in ("true", "false") else str(value)
+    params.setdefault("DBInstanceClass", "db.t3.micro")
+    vpc_sgs = props.get("VPCSecurityGroups") or props.get("VpcSecurityGroupIds") or []
+    for i, sg in enumerate([vpc_sgs] if isinstance(vpc_sgs, str) else vpc_sgs, 1):
+        params[f"VpcSecurityGroupIds.member.{i}"] = sg
+    for i, log in enumerate(props.get("EnableCloudwatchLogsExports") or [], 1):
+        params[f"EnableCloudwatchLogsExports.member.{i}"] = log
+    return params
+
+
+def _rds_db_instance_create_via_api(db_id, params):
+    """Create the instance through CreateDBInstance and wait until it is available.
+
+    CloudFormation completes a DBInstance once it is available, with its
+    database running behind it, and CreateDBInstance owns starting that database.
     """
-    params = {
-        "DBInstanceIdentifier": db_id,
-        "DBClusterIdentifier": props["DBClusterIdentifier"],
-        "DBInstanceClass": props.get("DBInstanceClass", "db.t3.micro"),
-        "Engine": props.get("Engine") or parent.get("Engine", "aurora-postgresql"),
-    }
-    if props.get("EngineVersion"):
-        params["EngineVersion"] = props["EngineVersion"]
-    if props.get("PromotionTier") is not None:
-        params["PromotionTier"] = str(props["PromotionTier"])
     _rds_call(_rds._create_db_instance, params, "AWS::RDS::DBInstance", "create")
-    # A cold image cache makes the first member wait for the database image to pull.
+    # A cold image cache makes the first instance wait for the database image to pull.
     deadline = time.time() + _RDS_MEMBER_AVAILABLE_TIMEOUT
     while True:
         status = (_rds._instances.get(db_id) or {}).get("DBInstanceStatus")
         if status == "available":
-            return
+            return _rds._instances[db_id]
         if status in (None, "failed") or time.time() > deadline:
+            _rds._instances.get(db_id, {}).pop("DeletionProtection", None)
             _rds._delete_db_instance({"DBInstanceIdentifier": db_id, "SkipFinalSnapshot": "true"})
             raise ValueError(
                 f"AWS::RDS::DBInstance {db_id} did not become available (status {status or 'missing'})")
@@ -13208,20 +13161,26 @@ _RDS_MEMBER_AVAILABLE_TIMEOUT = 900
 def _rds_db_instance_create(logical_id, props, stack_name):
     """Provision an AWS::RDS::DBInstance.
 
-    An Aurora cluster member is created by CreateDBInstance, which starts the
-    cluster's database (nothing runs SQL for the Data API otherwise). Any other
-    instance gets the same record shape written directly into rds._instances,
-    without a database container: CFN provisioning is metadata-only there, and
-    real connectivity happens via the CLI / SDK path.
+    A standalone instance or an Aurora cluster member is created by
+    CreateDBInstance, which starts its database. A member of another kind of
+    cluster gets its record written directly.
     """
     db_id = props.get("DBInstanceIdentifier") or _physical_name(
         stack_name, logical_id, lowercase=True, max_len=63
     )
     parent = _rds._clusters.get(props.get("DBClusterIdentifier") or "")
     if parent and parent.get("Engine") in _RDS_AURORA_ENGINES:
-        _rds_aurora_member_create(db_id, props, parent)
-        instance = _rds._instances[db_id]
+        params = {k: v for k, v in _rds_create_db_instance_params(
+            db_id, props, props.get("Engine") or parent["Engine"]).items()
+            if k in ("DBInstanceIdentifier", "DBClusterIdentifier", "DBInstanceClass", "Engine",
+                     "EngineVersion", "PromotionTier")}
+        instance = _rds_db_instance_create_via_api(db_id, params)
         instance.update(_rds_db_instance_fields(props))
+        instance["TagList"] = props.get("Tags", [])
+        return db_id, _rds_db_instance_attrs(instance)
+    if not props.get("DBClusterIdentifier"):
+        instance = _rds_db_instance_create_via_api(
+            db_id, _rds_create_db_instance_params(db_id, props, props.get("Engine", "postgres")))
         instance["TagList"] = props.get("Tags", [])
         return db_id, _rds_db_instance_attrs(instance)
     master_user = props.get("MasterUsername", "admin")
@@ -13329,8 +13288,8 @@ def _rds_db_instance_snapshot(physical_id, props):
 
 def _rds_db_instance_delete(physical_id, props):
     instance = _rds._instances.get(physical_id)
-    if instance and instance.get("_docker_container_id"):
-        # DeleteDBInstance stops the cluster's database with its last member.
+    if instance and (instance.get("_docker_container_id") or not instance.get("DBClusterIdentifier")):
+        # DeleteDBInstance stops the database, a cluster's with its last member.
         _rds_call(_rds._delete_db_instance,
                   {"DBInstanceIdentifier": physical_id, "SkipFinalSnapshot": "true"},
                   "AWS::RDS::DBInstance", "delete")

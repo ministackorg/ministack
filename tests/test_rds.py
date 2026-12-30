@@ -9695,6 +9695,68 @@ def test_rds_aurora_postgresql_applies_logical_replication(rds, value, wal_level
         rds.delete_db_cluster_parameter_group(DBClusterParameterGroupName=name)
 
 
+def _wal_level(endpoint):
+    with contextlib.closing(_pg_connect(endpoint)) as conn, conn.cursor() as cursor:
+        cursor.execute("SELECT current_setting('wal_level')")
+        return cursor.fetchone()[0]
+
+
+def _set_logical_replication(rds, group, value, cluster):
+    modify = rds.modify_db_cluster_parameter_group if cluster else rds.modify_db_parameter_group
+    key = "DBClusterParameterGroupName" if cluster else "DBParameterGroupName"
+    modify(**{key: group, "Parameters": [
+        {"ParameterName": "rds.logical_replication", "ParameterValue": value, "ApplyMethod": "pending-reboot"}]})
+
+
+@pytest.mark.data_plane
+@pytest.mark.parametrize("cluster", [True, False], ids=["aurora", "instance"])
+def test_rds_postgresql_logical_replication_applies_on_restart(rds, cluster):
+    name = f"walrestart-{uuid.uuid4().hex[:8]}"
+    if cluster:
+        rds.create_db_cluster_parameter_group(
+            DBClusterParameterGroupName=name, DBParameterGroupFamily="aurora-postgresql17", Description="test")
+        rds.create_db_cluster(
+            DBClusterIdentifier=name, Engine="aurora-postgresql", EngineVersion="17.4", MasterUsername="admin",
+            MasterUserPassword=PASSWORD, DatabaseName=DATABASE, DBClusterParameterGroupName=name)
+        rds.create_db_instance(DBInstanceIdentifier=name, DBClusterIdentifier=name, Engine="aurora-postgresql",
+                               DBInstanceClass="db.t4g.medium")
+    else:
+        rds.create_db_parameter_group(DBParameterGroupName=name, DBParameterGroupFamily="postgres17",
+                                      Description="test")
+        rds.create_db_instance(
+            DBInstanceIdentifier=name, Engine="postgres", DBInstanceClass="db.t3.micro", MasterUsername="admin",
+            MasterUserPassword=PASSWORD, DBName=DATABASE, DBParameterGroupName=name, AllocatedStorage=20)
+    try:
+        endpoint = _wait_for_instance(rds, name, timeout=180)["Endpoint"]
+        assert _wal_level(endpoint) == "replica"
+        _set_logical_replication(rds, name, "1", cluster)
+        # A static parameter waits for the next restart.
+        assert _wal_level(endpoint) == "replica"
+        rds.reboot_db_instance(DBInstanceIdentifier=name)
+        time.sleep(1)
+        endpoint = _wait_for_instance(rds, name, timeout=180)["Endpoint"]
+        assert _wal_level(endpoint) == "logical"
+        if cluster:
+            _set_logical_replication(rds, name, "0", cluster)
+            rds.stop_db_cluster(DBClusterIdentifier=name)
+            deadline = time.time() + 120
+            while rds.describe_db_clusters(DBClusterIdentifier=name)["DBClusters"][0]["Status"] != "stopped":
+                assert time.time() < deadline
+                time.sleep(1)
+            rds.start_db_cluster(DBClusterIdentifier=name)
+            endpoint = _wait_for_instance(rds, name, timeout=180)["Endpoint"]
+            assert _wal_level(endpoint) == "replica"
+    finally:
+        with contextlib.suppress(ClientError):
+            rds.delete_db_instance(DBInstanceIdentifier=name, SkipFinalSnapshot=True)
+        if cluster:
+            with contextlib.suppress(ClientError):
+                rds.delete_db_cluster(DBClusterIdentifier=name, SkipFinalSnapshot=True)
+            rds.delete_db_cluster_parameter_group(DBClusterParameterGroupName=name)
+        else:
+            rds.delete_db_parameter_group(DBParameterGroupName=name)
+
+
 @contextlib.contextmanager
 def _live_cluster(rds, engine_version=None):
     suffix = uuid.uuid4().hex[:10]
@@ -17757,7 +17819,7 @@ def test_rds_cluster_launch_carries_the_global_writer_alias(monkeypatch):
     m, _gc, clusters, *_ = _global_alias_world(monkeypatch)
     launches = {}
 
-    def run(_client, _engine, kwargs, tls_names=None):
+    def run(_client, _engine, kwargs, tls_names=None, server_flags=""):
         launches[kwargs["name"]] = kwargs["networking_config"]["net"]["Aliases"]
         raise RuntimeError("stop after launch")
 
@@ -17787,7 +17849,7 @@ def test_rds_every_global_member_certificate_lists_the_global_name(monkeypatch):
     m, gc, clusters, *_ = _global_alias_world(monkeypatch)
     names = {}
 
-    def run(_client, _engine, kwargs, tls_names=()):
+    def run(_client, _engine, kwargs, tls_names=(), server_flags=""):
         names[kwargs["name"]] = list(tls_names)
         raise RuntimeError("stop after launch")
 
@@ -17832,7 +17894,7 @@ def test_rds_pg_reader_certificate_lists_the_global_name(monkeypatch):
     m, _gc, clusters, *_ = _global_alias_world(monkeypatch)
     names = []
 
-    def run(_client, _engine, _kwargs, tls_names=()):
+    def run(_client, _engine, _kwargs, tls_names=(), server_flags=""):
         names.append(list(tls_names))
         raise RuntimeError("stop after launch")
 

@@ -95,7 +95,7 @@ from xml.etree.ElementTree import tostring as xml_tostring
 from defusedxml.ElementTree import fromstring as safe_xml_parse
 
 from ministack.core.arn import ArnParseError, parse_arn
-from ministack.core.concurrency import run_reentrant, spawn_background
+from ministack.core.concurrency import resource_lock, run_reentrant, spawn_background
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
@@ -7852,8 +7852,9 @@ _PASSKEY_REGISTRATION_ERRORS = {
 }
 
 
-# Registrations of one user can overlap: this guards what they and deletions change on the user.
-_passkeys_lock = threading.Lock()
+def _passkeys_lock(pool: dict):
+    """Registrations and deletions in one pool: a passkey's id is unique across the pool's users."""
+    return resource_lock("cognito-passkeys", pool["Id"])
 
 
 def _relying_party_id(pool: dict) -> str:
@@ -7935,7 +7936,7 @@ def _start_web_authn_registration(data):
     if err:
         return err
     challenge = _b64url(secrets.token_bytes(16))
-    with _passkeys_lock:
+    with _passkeys_lock(pool):
         user["_passkey_challenges"] = {**_open_passkey_challenges(user), challenge: {
             "expires_at": time.time() + _PASSKEY_CHALLENGE_TTL,
             "client_id": _token_claims(data["AccessToken"]).get("client_id"),
@@ -7980,7 +7981,7 @@ def _complete_web_authn_registration(data):
             data["Credential"], _relying_party_id(pool), challenge_clients, _user_verification(pool) == "required")
         if challenge_clients[verified["challenge"]] != client_id:
             raise _PasskeyError("client")
-        with _passkeys_lock:
+        with _passkeys_lock(pool):
             return _store_passkey(pool, user, client_id, verified)
     except _PasskeyError as e:
         return error_response_json(*_PASSKEY_REGISTRATION_ERRORS[e.reason], 400)
@@ -8012,8 +8013,7 @@ def _store_passkey(pool: dict, user: dict, client_id: str, verified: dict):
         "_public_key": base64.b64encode(verified["public_key"]).decode(),
         "_sign_count": verified["sign_count"],
     }
-    if verified["transports"]:
-        passkey["AuthenticatorTransports"] = verified["transports"]
+    passkey["AuthenticatorTransports"] = verified["transports"]
     if verified["attachment"] is not None:
         passkey["AuthenticatorAttachment"] = verified["attachment"]
     passkeys.append(passkey)
@@ -8046,7 +8046,7 @@ def _list_web_authn_credentials(data):
 
 
 def _delete_web_authn_credential(data):
-    user, _pool, err = _passkey_request(data)
+    user, pool, err = _passkey_request(data)
     if err:
         return err
     credential_id = data.get("CredentialId")
@@ -8054,7 +8054,7 @@ def _delete_web_authn_credential(data):
         return error_response_json(
             "InvalidParameterException", "1 validation error detected: Value null at 'credentialId' failed to satisfy "
             "constraint: Member must not be null", 400)
-    with _passkeys_lock:
+    with _passkeys_lock(pool):
         passkeys = user.get("_passkeys") or []
         passkey = next((c for c in passkeys if c["CredentialId"] == credential_id), None)
         if passkey is None:
