@@ -840,7 +840,7 @@ def _restore_domain_dataplanes() -> None:
                 rec["_DataplaneOwned"] = True
             if dash_endpoint:
                 rec["DashboardEndpoint"] = dash_endpoint
-            _set_vpc_options(rec, rec.get("VPCOptions"))
+            _sync_endpoint_shape(rec)
     finally:
         set_request_account_id(original_account)
         set_request_region(original_region)
@@ -1005,45 +1005,131 @@ def _normalise_access_policies(policy):
         return policy
 
 
+def _default_vpc_security_group(ec2_mod, vpc_id: str) -> str | None:
+    return next(
+        (
+            group["GroupId"]
+            for group in ec2_mod._security_groups.values()
+            if group.get("VpcId") == vpc_id and group.get("GroupName") == "default"
+        ),
+        None,
+    )
+
+
+def _validate_vpc_security_groups(
+    ec2_mod, vpc_id: str, security_group_ids: list[str]
+) -> list[str]:
+    if not security_group_ids:
+        default_sg = _default_vpc_security_group(ec2_mod, vpc_id)
+        return [default_sg] if default_sg else []
+    for sg_id in security_group_ids:
+        group = ec2_mod._security_groups.get(sg_id)
+        if group is not None and group.get("VpcId") != vpc_id:
+            raise OpenSearchServiceError(
+                400,
+                "ValidationException",
+                "Subnets and security groups must be in the same VPC.",
+            )
+    return security_group_ids
+
+
+def _validate_ec2_subnets(found: list[dict]) -> tuple[str | None, list[str]]:
+    vpc_ids = {record["VpcId"] for record in found if record.get("VpcId")}
+    if len(vpc_ids) > 1:
+        raise OpenSearchServiceError(
+            400, "ValidationException", "The subnets must be in the same VPC."
+        )
+    region_default_az = f"{get_region()}a"
+    azs = [record.get("AvailabilityZone") or region_default_az for record in found]
+    if len(set(azs)) != len(azs):
+        raise OpenSearchServiceError(
+            400,
+            "ValidationException",
+            "Each subnet must be in its own Availability Zone.",
+        )
+    return next(iter(vpc_ids), None), azs
+
+
+def _resolve_vpc_from_ec2(
+    subnet_ids: list[str], security_group_ids: list[str]
+) -> tuple[str | None, list[str] | None, list[str]]:
+    """Resolve VPCId, AvailabilityZones, and default SG from EC2 when subnets exist."""
+    from ministack.services import ec2
+
+    ec2._ensure_defaults_initialized()
+    found = [ec2._subnets[sid] for sid in subnet_ids if sid in ec2._subnets]
+    if not found:
+        return None, None, security_group_ids
+
+    vpc_id, azs = _validate_ec2_subnets(found)
+    if vpc_id is None:
+        return None, None, security_group_ids
+    if len(found) < len(subnet_ids) or not all(record.get("VpcId") for record in found):
+        # Partial match with synthetic/unattached IDs: still catch known cross-VPC SGs,
+        # but do not claim a real VPCId or default SG for an unresolved set.
+        if security_group_ids:
+            _validate_vpc_security_groups(ec2, vpc_id, security_group_ids)
+        return None, None, security_group_ids
+
+    return vpc_id, azs, _validate_vpc_security_groups(ec2, vpc_id, security_group_ids)
+
+
+def _synthetic_availability_zones(count: int) -> list[str]:
+    region = get_region()
+    return [f"{region}{chr(ord('a') + idx)}" for idx in range(count)]
+
+
 def _normalise_vpc_options(options):
     if not isinstance(options, dict):
         return None
 
-    subnet_ids = list(options.get("SubnetIds") or [])
-    security_group_ids = list(options.get("SecurityGroupIds") or [])
-    if not subnet_ids and not security_group_ids:
+    subnet_ids = list(options.get("SubnetIds") or ())
+    security_group_ids = list(options.get("SecurityGroupIds") or ())
+    if not subnet_ids:
+        if security_group_ids:
+            raise OpenSearchServiceError(
+                400, "ValidationException", "Subnet must be specified for VPC domain"
+            )
         return None
 
+    vpc_id, azs, resolved_sgs = _resolve_vpc_from_ec2(subnet_ids, security_group_ids)
     out = dict(options)
     out["SubnetIds"] = subnet_ids
-    out["SecurityGroupIds"] = security_group_ids
+    out["SecurityGroupIds"] = resolved_sgs
+    if vpc_id is not None:
+        out["VPCId"] = vpc_id
+        out["AvailabilityZones"] = azs
+        return out
     out.setdefault("VPCId", "vpc-ministack")
-    out.setdefault(
-        "AvailabilityZones",
-        [f"{get_region()}{chr(ord('a') + idx)}" for idx, _ in enumerate(subnet_ids or ["default"])],
-    )
+    out.setdefault("AvailabilityZones", _synthetic_availability_zones(len(subnet_ids)))
     return out
 
 
-def _set_vpc_options(rec: dict, options) -> None:
-    vpc_options = _normalise_vpc_options(options)
+def _sync_endpoint_shape(rec: dict) -> None:
     endpoint = rec.get("_Endpoint") or rec.get("Endpoint")
     endpoints = rec.get("Endpoints") or {}
     endpoint = endpoint or endpoints.get("vpc")
 
-    if vpc_options:
-        rec["VPCOptions"] = vpc_options
+    if rec.get("VPCOptions"):
         if endpoint:
             rec["_Endpoint"] = endpoint
             rec["Endpoints"] = {"vpc": endpoint}
         rec.pop("Endpoint", None)
         return
 
-    rec.pop("VPCOptions", None)
     rec.pop("Endpoints", None)
     if endpoint:
         rec["_Endpoint"] = endpoint
         rec["Endpoint"] = endpoint
+
+
+def _set_vpc_options(rec: dict, options) -> None:
+    vpc_options = _normalise_vpc_options(options)
+    if vpc_options:
+        rec["VPCOptions"] = vpc_options
+    else:
+        rec.pop("VPCOptions", None)
+    _sync_endpoint_shape(rec)
 
 
 def _publish_deferred_start(name, created_record, spawned):
@@ -1310,6 +1396,7 @@ def create_domain_record(payload, compatibility_properties=None):
         "ClusterConfig": _default_cluster_config(detached_payload.get("ClusterConfig")),
         "EngineVersion": detached_payload.get("EngineVersion", _DEFAULT_VERSION),
     })
+    _normalise_vpc_options(detached_payload.get("VPCOptions"))
 
     rec = None
     try:
@@ -1607,6 +1694,7 @@ def _merge_vpc_options(rec: dict, update) -> None:
         return
     merged = copy.deepcopy(existing)
     if "SubnetIds" in update:
+        merged.pop("VPCId", None)
         merged.pop("AvailabilityZones", None)
     merged.update(copy.deepcopy(update))
     _set_vpc_options(rec, merged)
@@ -1746,8 +1834,8 @@ def _update_domain_config(name, payload):
                 out["DryRunProgressStatus"] = _store_dry_run(rec, preview_rec, dry_run_results)
             return _json(200, out)
         candidate = copy.deepcopy(rec)
-        requested, changed = _apply_domain_config_updates(candidate, payload)
         try:
+            requested, changed = _apply_domain_config_updates(candidate, payload)
             _validate_ebs_volume(candidate)
         except OpenSearchServiceError as exc:
             return _error(exc.status, exc.code, exc.message)
@@ -1933,7 +2021,7 @@ def _apply_spawned_dataplane(rec: dict, spawned) -> None:
     host, port, cid, dash_endpoint, dash_cid = spawned
     if host is not None and port is not None:
         rec["_Endpoint"] = f"{host}:{port}"
-        _set_vpc_options(rec, rec.get("VPCOptions"))
+        _sync_endpoint_shape(rec)
     rec["_ContainerId"] = cid
     rec["_DashboardsContainerId"] = dash_cid
     if dash_endpoint:
