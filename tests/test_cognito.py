@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import struct
 import time
 import urllib.error
 import urllib.request
@@ -24,8 +25,10 @@ from urllib.parse import parse_qs as _parse_qs
 from urllib.parse import urlencode as _urlencode
 from urllib.parse import urlparse
 
+import cbor2
 import pytest
 from botocore.exceptions import ClientError
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from ministack.core import persistence
 
@@ -17034,8 +17037,52 @@ def test_user_auth_email_otp_pool(user_auth_pool):
 
 
 # ---------------------------------------------------------------------------
-# Tests — MFA and passkey configuration of a pool (us-east-1, 2026-12-28 and 2026-12-29)
+# Tests — passkeys and their pool configuration (us-east-1, 2026-12-28 and 2026-12-29)
 # ---------------------------------------------------------------------------
+
+_USER_PRESENT, _USER_VERIFIED, _ATTESTED = 0x01, 0x04, 0x40
+
+
+class _Authenticator:
+    """A software passkey: builds what navigator.credentials returns in a browser."""
+
+    def __init__(self, rp_id="localhost", origin="http://localhost:3000", algorithm=-7):
+        self.rp_id, self.origin, self.algorithm = rp_id, origin, algorithm
+        self.key = (ec.generate_private_key(ec.SECP256R1()) if algorithm == -7
+                    else rsa.generate_private_key(65537, 2048))
+        self.raw_id = secrets.token_bytes(32)
+        self.id = _b64url(self.raw_id)
+        self.user_handle = None
+        self.count = 0
+
+    def _cose_key(self):
+        numbers = self.key.public_key().public_numbers()
+        if self.algorithm == -7:
+            return {1: 2, 3: -7, -1: 1, -2: numbers.x.to_bytes(32, "big"), -3: numbers.y.to_bytes(32, "big")}
+        return {1: 3, 3: -257, -1: numbers.n.to_bytes(256, "big"), -2: numbers.e.to_bytes(3, "big")}
+
+    def _client_data(self, options, type_, overrides):
+        return json.dumps({"type": type_, "challenge": options["challenge"], "origin": self.origin,
+                           "crossOrigin": False, **overrides}).encode()
+
+    def _auth_data(self, flags, count):
+        return hashlib.sha256(self.rp_id.encode()).digest() + struct.pack(">BI", flags, count)
+
+    def _credential(self, response, attachment):
+        return {"id": self.id, "rawId": self.id, "type": "public-key", "authenticatorAttachment": attachment,
+                "clientExtensionResults": {}, "response": response}
+
+    def create(self, options, flags=_USER_PRESENT | _USER_VERIFIED, aaguid="00" * 16, cose_key=None,
+               transports=("internal",), attachment="platform", **client_data):
+        self.user_handle = options["user"]["id"]
+        auth_data = (self._auth_data(flags | _ATTESTED, self.count) + bytes.fromhex(aaguid)
+                     + struct.pack(">H", len(self.raw_id)) + self.raw_id + cbor2.dumps(cose_key or self._cose_key()))
+        return self._credential({
+            "clientDataJSON": _b64url(self._client_data(options, "webauthn.create", client_data)),
+            "attestationObject": _b64url(cbor2.dumps({"fmt": "none", "attStmt": {}, "authData": auth_data})),
+            "transports": list(transports),
+        }, attachment)
+
 
 _INVALID_PARAMETER = "InvalidParameterException"
 _TOTP_ON = {"Enabled": True}
@@ -17237,3 +17284,415 @@ def test_lite_plan_has_no_passwordless_sign_in(cognito_idp, mfa_config_pool):
     assert _error(cognito_idp.update_user_pool, UserPoolId=mfa_config_pool(UserPoolTier="LITE"), Policies=policies) == feature
     assert _error(cognito_idp.update_user_pool, UserPoolId=mfa_config_pool(Policies=policies), UserPoolTier="LITE",
                   Policies=policies) == ("TierChangeNotAllowedException", message)
+
+
+# -- Registration
+
+class _PasskeyPool(_UserAuthPool):
+    """A pool with passkeys on localhost and a signed-in alice."""
+
+    def __init__(self, cognito_idp, webauthn=None, **options):
+        super().__init__(cognito_idp, **{"Policies": _first_factor_policies("PASSWORD", "WEB_AUTHN"), **options})
+        self.configure(**(webauthn or {}))
+        self.token = self.sign_in()
+
+    def configure(self, **webauthn):
+        self.idp.set_user_pool_mfa_config(
+            UserPoolId=self.id, WebAuthnConfiguration={"RelyingPartyId": "localhost", **webauthn})
+
+    def sign_in(self, username="alice"):
+        return self.initiate(username, PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)[
+            "AuthenticationResult"]["AccessToken"]
+
+    def options(self, token=None):
+        return self.idp.start_web_authn_registration(AccessToken=token or self.token)["CredentialCreationOptions"]
+
+    def complete(self, credential, token=None):
+        return self.idp.complete_web_authn_registration(AccessToken=token or self.token, Credential=credential)
+
+    def register(self, authenticator=None, token=None, **overrides):
+        authenticator = authenticator or _Authenticator()
+        self.complete(authenticator.create(self.options(token), **overrides), token)
+        return authenticator
+
+    def credentials(self, **kwargs):
+        return self.idp.list_web_authn_credentials(AccessToken=self.token, **kwargs)["Credentials"]
+
+
+@pytest.fixture
+def passkeys(cognito_idp):
+    made = []
+
+    def make(**kwargs):
+        made.append(_PasskeyPool(cognito_idp, **kwargs))
+        return made[-1]
+
+    yield make
+    for p in made:
+        cognito_idp.delete_user_pool(UserPoolId=p.id)
+
+
+def test_registration_options(passkeys):
+    p = passkeys()
+    sub = next(a["Value"] for a in p.idp.get_user(AccessToken=p.token)["UserAttributes"] if a["Name"] == "sub")
+    options = p.options()
+    challenge = options.pop("challenge")
+    assert len(base64.urlsafe_b64decode(challenge + "==")) == 16
+    assert options == {
+        "rp": {"id": "localhost", "name": "localhost"},
+        "user": {"id": base64.urlsafe_b64encode(sub.encode()).rstrip(b"=").decode(), "name": "alice", "displayName": "alice"},
+        "pubKeyCredParams": [{"type": "public-key", "alg": -7}, {"type": "public-key", "alg": -257}],
+        "timeout": 60000,
+        "excludeCredentials": [],
+        "authenticatorSelection": {"requireResidentKey": True, "residentKey": "required", "userVerification": "preferred"},
+    }
+    first, second = p.register(), p.register()
+    p.configure(UserVerification="required")
+    options = p.options()
+    assert options["excludeCredentials"] == [{"type": "public-key", "id": a.id} for a in (second, first)]
+    assert options["authenticatorSelection"]["userVerification"] == "required"
+
+
+def test_registration_shows_the_sign_in_alias(cognito_idp):
+    p = _UserAuthPool(cognito_idp, users=("kim@example.com",), UsernameAttributes=["email"],
+              Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))
+    try:
+        cognito_idp.set_user_pool_mfa_config(UserPoolId=p.id, WebAuthnConfiguration={"RelyingPartyId": "localhost"})
+        token = p.initiate("kim@example.com", PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)[
+            "AuthenticationResult"]["AccessToken"]
+        options = cognito_idp.start_web_authn_registration(AccessToken=token)["CredentialCreationOptions"]
+        assert options["user"]["name"] == options["user"]["displayName"] == "kim@example.com"
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=p.id)
+
+
+@pytest.mark.parametrize("options,expected", [
+    ({}, {"FriendlyCredentialName": "Device-bound Passkey", "AuthenticatorAttachment": "platform"}),
+    ({"attachment": "cross-platform", "transports": ["usb"]},
+     {"FriendlyCredentialName": "Roaming passkey", "AuthenticatorAttachment": "cross-platform",
+      "AuthenticatorTransports": ["usb"]}),
+    ({"attachment": None}, {"FriendlyCredentialName": "Passkey"}),
+    ({"aaguid": "fbfc3007154e4ecc8c0b6e020557d7bd", "transports": ["internal", "hybrid"]},
+     {"FriendlyCredentialName": "iCloud Keychain", "AuthenticatorAttachment": "platform",
+      "AuthenticatorTransports": ["hybrid", "internal"]}),
+    ({"aaguid": "ea9b8d664d011d213ce4b6b48cb575d4"},
+     {"FriendlyCredentialName": "Google Password Manager", "AuthenticatorAttachment": "platform"}),
+])
+def test_registered_passkey_is_listed(passkeys, options, expected):
+    p = passkeys()
+    credential = (authenticator := _Authenticator()).create(p.options(), **options)
+    if credential["authenticatorAttachment"] is None:
+        del credential["authenticatorAttachment"]
+    p.complete(credential)
+    listed, = p.credentials()
+    listed.pop("CreatedAt")
+    assert listed == {"CredentialId": authenticator.id, "RelyingPartyId": "localhost",
+                      "AuthenticatorTransports": ["internal"], **expected}
+    assert p.idp.get_user_auth_factors(AccessToken=p.token)["ConfiguredUserAuthFactors"] == ["PASSWORD", "WEB_AUTHN"]
+
+
+def test_registration_accepts_rs256_and_nothing_else_new(passkeys):
+    p = passkeys()
+    p.register(_Authenticator(algorithm=-257))
+    ed25519 = {1: 1, 3: -8, -1: 6, -2: bytes(32)}
+    assert _error(p.register, cose_key=ed25519) == (_INVALID_PARAMETER, "Credential data is not valid")
+
+
+@pytest.mark.parametrize("overrides,code,message", [
+    ({"challenge": "eHh4eHh4eHh4eHh4eHh4eA"}, "WebAuthnChallengeNotFoundException",
+     "The challenge does not exist or has expired"),
+    ({"type": "webauthn.get"}, "WebAuthnCredentialNotSupportedException",
+     "Client data type should be 'create' on registration"),
+    ({"origin": "https://evil.com"}, "WebAuthnOriginNotAllowedException", "The origin is not allowed"),
+    ({"origin": "http://127.0.0.1:3000"}, "WebAuthnOriginNotAllowedException", "The origin is not allowed"),
+    ({"origin": "http://app.localhost:3000"}, "WebAuthnOriginNotAllowedException", "The origin is not allowed"),
+    ({"crossOrigin": True}, "WebAuthnOriginNotAllowedException", "Cross origin is not allowed"),
+    ({"flags": 0}, "WebAuthnCredentialNotSupportedException", "User presence is required"),
+])
+def test_registration_refused(passkeys, overrides, code, message):
+    p = passkeys()
+    assert _error(p.register, **overrides) == (code, message)
+    assert p.credentials() == []
+
+
+def test_registration_checks_relying_party_and_user_verification(passkeys):
+    p = passkeys()
+    assert _error(p.register, authenticator=_Authenticator(rp_id="evil.com")) == (
+        "WebAuthnRelyingPartyMismatchException", "Credential's relying party id does not match with the configured value")
+    p.register(flags=_USER_PRESENT)
+    p.configure(UserVerification="required")
+    assert _error(p.register, flags=_USER_PRESENT) == (
+        "WebAuthnCredentialNotSupportedException", "User verification is required")
+
+
+@pytest.mark.parametrize("origin,allowed", [
+    ("https://example.com", True), ("https://app.example.com", True), ("https://example.com:8443", True),
+    ("android:apk-key-hash:abc", True), ("http://example.com", False), ("https://badexample.com", False),
+    ("https://com", False), ("not-an-origin", False),
+])
+def test_registration_origin_on_a_domain(passkeys, origin, allowed):
+    p = passkeys(webauthn={"RelyingPartyId": "example.com"})
+    authenticator = _Authenticator("example.com", origin)
+    if allowed:
+        p.register(authenticator)
+    else:
+        assert _error(p.register, authenticator=authenticator) == (
+            "WebAuthnOriginNotAllowedException", "The origin is not allowed")
+
+
+def _damage_client_data(credential, **changes):
+    client_data = json.loads(base64.urlsafe_b64decode(credential["response"]["clientDataJSON"] + "=="))
+    client_data = {k: v for k, v in {**client_data, **changes}.items() if v != "drop"}
+    credential["response"]["clientDataJSON"] = _b64url(json.dumps(client_data).encode())
+
+
+def _damage_attestation(credential, **changes):
+    attestation = cbor2.loads(base64.urlsafe_b64decode(credential["response"]["attestationObject"] + "=="))
+    attestation = {k: v for k, v in {**attestation, **changes}.items() if v != "drop"}
+    credential["response"]["attestationObject"] = _b64url(cbor2.dumps(attestation))
+
+
+@pytest.mark.parametrize("damage", [
+    lambda c: c.clear(),
+    lambda c: c.pop("response"),
+    lambda c: c.pop("rawId"),
+    lambda c: c.update(rawId=5),
+    lambda c: c.update(rawId="!!"),
+    lambda c: c.update(authenticatorAttachment=["platform"]),
+    lambda c: c.update(authenticatorAttachment=5),
+    lambda c: c["response"].pop("transports"),
+    lambda c: c["response"].update(transports=[1]),
+    lambda c: c["response"].update(transports=["foo"]),
+    lambda c: c["response"].update(transports="internal"),
+    lambda c: c["response"].update(attestationObject="AAAA"),
+    lambda c: c["response"].update(attestationObject="!"),
+    lambda c: c["response"].update(clientDataJSON=None),
+    lambda c: c["response"].update(clientDataJSON=_b64url(b"[]")),
+    lambda c: _damage_client_data(c, challenge=[]),
+    lambda c: _damage_client_data(c, challenge="drop"),
+    lambda c: _damage_client_data(c, origin=None),
+    lambda c: _damage_client_data(c, type=[]),
+    lambda c: _damage_client_data(c, crossOrigin=[]),
+    lambda c: _damage_attestation(c, authData="x"),
+    lambda c: _damage_attestation(c, fmt="drop"),
+    lambda c: _damage_attestation(c, fmt="zzz"),
+    lambda c: _damage_attestation(c, attStmt=[]),
+])
+def test_registration_refuses_malformed_credentials(passkeys, damage):
+    p = passkeys()
+    credential = _Authenticator().create(p.options())
+    damage(credential)
+    assert _error(p.complete, credential=credential) == (_INVALID_PARAMETER, "Credential data is not valid")
+
+
+@pytest.mark.parametrize("cose_key", [[1], "key", {}])
+def test_registration_refuses_a_malformed_key(passkeys, cose_key):
+    p = passkeys()
+    authenticator = _Authenticator()
+    authenticator._cose_key = lambda: cose_key
+    assert _error(p.register, authenticator=authenticator) == (_INVALID_PARAMETER, "Credential data is not valid")
+
+
+def test_registration_accepts_loose_credentials(passkeys):
+    p = passkeys()
+
+    def listed(**changes):
+        credential = _Authenticator().create(p.options(), attachment=changes.pop("attachment", "platform"),
+                                             transports=changes.pop("transports", ("internal",)))
+        credential.update(changes)
+        p.complete(credential)
+        found = p.credentials()[0]
+        return {k: found.get(k) for k in ("CredentialId", "FriendlyCredentialName", "AuthenticatorAttachment",
+                                          "AuthenticatorTransports")}
+
+    # The ID is rawId, whatever id says.
+    assert listed(rawId="AAAA", id=5)["CredentialId"] == "AAAA"
+    assert listed(attachment="foo")["AuthenticatorAttachment"] == "foo"
+    assert listed(attachment="")["FriendlyCredentialName"] == "Passkey"
+    assert listed(transports=())["AuthenticatorTransports"] is None
+    assert listed(transports=("usb", "usb"))["AuthenticatorTransports"] == ["usb"]
+    for cross_origin in (None, "false"):
+        credential = _Authenticator().create(p.options(), crossOrigin=cross_origin)
+        p.complete(credential)
+    assert _error(p.register, crossOrigin="true") == ("WebAuthnOriginNotAllowedException", "Cross origin is not allowed")
+
+
+def test_registration_challenges(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    first_options, second_options = p.options(), p.options()
+    authenticator = _Authenticator()
+    credential = authenticator.create(first_options)
+    p.complete(credential)
+    p.complete(credential)
+    assert len(p.credentials()) == 1
+    # The spent challenge takes no other credential, and the credential no other registration.
+    assert _error(p.complete, credential=_Authenticator().create(first_options))[0] == "WebAuthnChallengeNotFoundException"
+    assert _error(p.complete, credential=authenticator.create(second_options)) == (_INVALID_PARAMETER, "Credential data is not valid")
+    bob = p.sign_in("bob")
+    assert _error(p.register, authenticator=authenticator, token=bob) == (_INVALID_PARAMETER, "Credential data is not valid")
+    # Bob cannot answer Alice's challenge.
+    assert _error(p.complete, credential=_Authenticator().create(second_options), token=bob)[0] == (
+        "WebAuthnChallengeNotFoundException")
+
+
+def test_registration_stays_with_one_app_client(passkeys):
+    p = passkeys()
+    other = p.initiate(client=p.add_client(), PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)[
+        "AuthenticationResult"]["AccessToken"]
+    mismatch = ("WebAuthnClientMismatchException",
+                "Challenge is not issued by the same client as the presented access token")
+    credential = _Authenticator().create(p.options())
+    assert _error(p.complete, credential=credential, token=other) == mismatch
+    # Another token of the same client will do.
+    p.complete(credential, p.sign_in())
+    assert _error(p.complete, credential=credential, token=other) == mismatch
+
+
+def test_registration_needs_the_factor_and_a_relying_party(passkeys):
+    p = passkeys()
+    p.idp.set_user_pool_mfa_config(UserPoolId=p.id)
+    assert _error(p.options) == ("WebAuthnConfigurationMissingException",
+                                 "No relying party Id or domain configured for the user pool.")
+    domain = f"passkeys-{p.id.split('_')[1].lower()}"
+    p.idp.create_user_pool_domain(UserPoolId=p.id, Domain=domain)
+    assert p.options()["rp"]["id"] == f"{domain}.auth.us-east-1.amazoncognito.com"
+    p.idp.delete_user_pool_domain(UserPoolId=p.id, Domain=domain)
+    p.idp.update_user_pool(UserPoolId=p.id, Policies=_first_factor_policies("PASSWORD"))
+    assert _error(p.options) == ("WebAuthnNotEnabledException", "WebAuthn not enabled for this pool.")
+
+
+def test_passkeys_of_another_relying_party_are_listed_but_not_usable(passkeys):
+    p = passkeys()
+    p.register()
+    p.configure(RelyingPartyId="example.com")
+    assert [c["RelyingPartyId"] for c in p.credentials()] == ["localhost"]
+    assert p.options()["excludeCredentials"] == []
+    assert p.idp.get_user_auth_factors(AccessToken=p.token)["ConfiguredUserAuthFactors"] == ["PASSWORD"]
+
+
+def test_passkey_limit_and_paging(passkeys):
+    p = passkeys()
+    ids = [p.register().id for _ in range(20)]
+    assert _error(p.options) == ("LimitExceededException", "The limit for registered WebAuthn credentials is: 20.")
+    first = p.idp.list_web_authn_credentials(AccessToken=p.token, MaxResults=15)
+    second = p.idp.list_web_authn_credentials(AccessToken=p.token, MaxResults=15, NextToken=first["NextToken"])
+    assert "NextToken" not in second
+    assert [c["CredentialId"] for c in first["Credentials"] + second["Credentials"]] == ids[::-1]
+    assert _error(p.credentials, MaxResults=21) == (
+        _INVALID_PARAMETER, "1 validation error detected: Value '21' at 'maxResults' failed to satisfy constraint: Member must "
+        "have value less than or equal to 20")
+    assert _error(p.credentials, NextToken="zzz") == (_INVALID_PARAMETER, "Invalid code/session provided")
+
+
+def test_passkey_page_token_outlives_its_page(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    ids = [p.register().id for _ in range(6)][::-1]
+
+    def page(token=None, access=p.token):
+        out = p.idp.list_web_authn_credentials(AccessToken=access, MaxResults=2, **({"NextToken": token} if token else {}))
+        return [c["CredentialId"] for c in out["Credentials"]], out.get("NextToken")
+
+    def delete(*passkeys):
+        for passkey in passkeys:
+            p.idp.delete_web_authn_credential(AccessToken=p.token, CredentialId=passkey)
+
+    first, token = page()
+    assert first == ids[:2]
+    delete(*first)
+    second, token = page(token)
+    assert second == ids[2:4]
+    delete(ids[4])
+    p.register()
+    assert page(token) == ([ids[5]], None)
+    assert page(token, p.sign_in("bob")) == ([], None)
+    delete(*(c["CredentialId"] for c in p.credentials()))
+    assert page(token) == ([], None)
+    for made_up in ("zzz", _b64url(b"5"), _b64url(b"[]"), _b64url(b"{}")):
+        assert _error(page, token=made_up) == (_INVALID_PARAMETER, "Invalid code/session provided")
+
+
+def test_overlapping_registrations_and_deletions(monkeypatch):
+    """What a request verified first is not lost to one that started before it and finished later."""
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    pid = call("CreateUserPool", PoolName="overlap", Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))["UserPool"]["Id"]
+    call("SetUserPoolMfaConfig", UserPoolId=pid, WebAuthnConfiguration={"RelyingPartyId": "localhost"})
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="c", ExplicitAuthFlows=[
+        "ALLOW_USER_PASSWORD_AUTH"])["UserPoolClient"]["ClientId"]
+    call("AdminCreateUser", UserPoolId=pid, Username="alice", MessageAction="SUPPRESS")
+    call("AdminSetUserPassword", UserPoolId=pid, Username="alice", Password=_USER_AUTH_PASSWORD, Permanent=True)
+    token = call("InitiateAuth", ClientId=cid, AuthFlow="USER_PASSWORD_AUTH", AuthParameters={
+        "USERNAME": "alice", "PASSWORD": _USER_AUTH_PASSWORD})["AuthenticationResult"]["AccessToken"]
+
+    def credential(challenge=None):
+        options = challenge or call("StartWebAuthnRegistration", AccessToken=token)["CredentialCreationOptions"]
+        return options, _Authenticator().create(options)
+
+    def listed():
+        return {c["CredentialId"] for c in call("ListWebAuthnCredentials", AccessToken=token)["Credentials"]}
+
+    _, old = credential()
+    call("CompleteWebAuthnRegistration", AccessToken=token, Credential=old)
+    _, slow = credential()
+    _, fast = credential()
+    real, meanwhile = mod._verify_passkey_registration, []
+
+    def verify(*args):
+        result = real(*args)
+        if meanwhile:
+            meanwhile.pop()()
+        return result
+
+    monkeypatch.setattr(mod, "_verify_passkey_registration", verify)
+
+    def others_finish():
+        call("CompleteWebAuthnRegistration", AccessToken=token, Credential=fast)
+        call("DeleteWebAuthnCredential", AccessToken=token, CredentialId=old["id"])
+
+    meanwhile.append(others_finish)
+    assert call("CompleteWebAuthnRegistration", AccessToken=token, Credential=slow) == {}
+    assert listed() == {fast["id"], slow["id"]}
+
+    options, first = credential()
+    _, second = credential(options)
+    meanwhile.append(lambda: call("CompleteWebAuthnRegistration", AccessToken=token, Credential=first))
+    assert call("CompleteWebAuthnRegistration", AccessToken=token, Credential=second)[0] == "WebAuthnChallengeNotFoundException"
+    assert listed() == {fast["id"], slow["id"], first["id"]}
+
+
+def test_delete_passkey(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    kept, gone = p.register(), p.register()
+    missing = ("ResourceNotFoundException", "The credential does not exist")
+    delete = p.idp.delete_web_authn_credential
+    assert _error(delete, AccessToken=p.sign_in("bob"), CredentialId=gone.id) == missing
+    delete(AccessToken=p.token, CredentialId=gone.id)
+    assert _error(delete, AccessToken=p.token, CredentialId=gone.id) == missing
+    assert [c["CredentialId"] for c in p.credentials()] == [kept.id]
+
+
+def test_passkeys_stay_out_of_user_output(passkeys):
+    p = passkeys()
+    p.register()
+    for out in (p.idp.get_user(AccessToken=p.token), p.idp.admin_get_user(UserPoolId=p.id, Username="alice"),
+                p.idp.list_users(UserPoolId=p.id)["Users"][0]):
+        assert "passkey" not in str({k: v for k, v in out.items() if k != "ResponseMetadata"}).lower()
+
+
+@pytest.mark.auth_contract
+def test_passkey_calls_need_a_valid_access_token(cognito_idp):
+    # botocore sends these calls unsigned: the access token is the only credential.
+    p = _PasskeyPool(cognito_idp)
+    try:
+        authenticator = p.register()
+        assert [c["CredentialId"] for c in p.credentials()] == [authenticator.id]
+        cognito_idp.delete_web_authn_credential(AccessToken=p.token, CredentialId=authenticator.id)
+        for call, kwargs in [(cognito_idp.start_web_authn_registration, {}),
+                             (cognito_idp.complete_web_authn_registration, {"Credential": {}}),
+                             (cognito_idp.list_web_authn_credentials, {}),
+                             (cognito_idp.delete_web_authn_credential, {"CredentialId": "x"})]:
+            assert _error(call, AccessToken="abc", **kwargs) == ("NotAuthorizedException", "Invalid Access Token")
+    finally:
+        cognito_idp.delete_user_pool(UserPoolId=p.id)
