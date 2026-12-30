@@ -40782,6 +40782,36 @@ def test_cfn_iam_role_permissions_boundary(cfn, iam):
         _wait_stack(cfn, stack_name)
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_cfn_iam_role_missing_permissions_boundary_is_refused_under_auth(monkeypatch, operation):
+    """As captured on AWS: the resource fails with IAM's message, and a refused update leaves the role as it was."""
+    from ministack import app
+    from ministack.services import iam as _iam
+
+    monkeypatch.setattr(app, "AUTH", True)
+    handler = _RESOURCE_HANDLERS["AWS::IAM::Role"]
+    name = f"bounded-{_uuid_mod.uuid4().hex[:8]}"
+    missing = f"arn:aws:iam::000000000000:policy/{name}"
+    before = {"RoleName": name, "Description": "one", "AssumeRolePolicyDocument": {},
+              "PermissionsBoundary": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+    after = {**before, "Description": "two", "PermissionsBoundary": missing}
+    try:
+        if operation == "update":
+            handler["create"]("Role", before, "stack")
+        with pytest.raises(ValueError, match=f"Scope ARN: {missing} does not exist or is not attachable."):
+            if operation == "create":
+                handler["create"]("Role", after, "stack")
+            else:
+                handler["update"](name, before, after, "stack", "Role")
+        role = _iam._roles.get(name)
+        if operation == "create":
+            assert role is None
+        else:
+            assert (role["Description"], role["PermissionsBoundary"]) == ("one", before["PermissionsBoundary"])
+    finally:
+        _iam._roles.pop(name, None)
+
+
 def test_cfn_iam_user_lifecycle(cfn, iam):
     uid = _uuid_mod.uuid4().hex[:8]
     stack_name = f"cfn-user-{uid}"
