@@ -1553,6 +1553,8 @@ def _code_interpreter_invalid(data):
             f"satisfy enum value set: [{', '.join(_CODE_INTERPRETER_NETWORK_MODES)}]")
     if mode == "VPC" and not network.get("vpcConfig"):
         return _validation("VpcConfig is required for VPC mode")
+    if mode == "ISOLATED":
+        return _validation("ISOLATED network mode is not supported for Code Interpreter")
     return None
 
 

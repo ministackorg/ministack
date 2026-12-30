@@ -30,6 +30,16 @@ def _client(account="test", region=REGION):
     )
 
 
+def _ec2_client(account="test", region=REGION):
+    return boto3.client(
+        "ec2",
+        endpoint_url=ENDPOINT,
+        region_name=region,
+        aws_access_key_id=account,
+        aws_secret_access_key="test",
+    )
+
+
 @pytest.fixture(scope="module")
 def os_client():
     return _client()
@@ -1698,5 +1708,311 @@ def test_opensearch_dataplane_upgrade_readiness_and_rollback_readiness_failures(
         _wait_upgrade_done(os_, name)
         assert os_._domains[name]["EngineVersion"] == "OpenSearch_2.15"
         assert os_._domains[name]["_UpgradeStatus"]["StepStatus"] == "FAILED"
+    finally:
+        os_.delete_domain_record(name, missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# EC2 VPC / subnet resolution
+# ---------------------------------------------------------------------------
+
+def _default_sg_for_vpc(ec2_cli, vpc_id):
+    groups = ec2_cli.describe_security_groups(
+        Filters=[
+            {"Name": "vpc-id", "Values": [vpc_id]},
+            {"Name": "group-name", "Values": ["default"]},
+        ]
+    )["SecurityGroups"]
+    return groups[0]["GroupId"]
+
+
+def _cleanup_vpc(ec2_cli, vpc_id, subnet_ids=(), sg_ids=()):
+    for sg_id in sg_ids:
+        try:
+            ec2_cli.delete_security_group(GroupId=sg_id)
+        except ClientError:
+            pass
+    for sub_id in subnet_ids:
+        try:
+            ec2_cli.delete_subnet(SubnetId=sub_id)
+        except ClientError:
+            pass
+    try:
+        ec2_cli.delete_vpc(VpcId=vpc_id)
+    except ClientError:
+        pass
+
+
+def test_opensearch_vpc_options_resolve_ec2_subnets_and_default_sg(os_client):
+    ec2_cli = _ec2_client()
+    vpc_id = ec2_cli.create_vpc(CidrBlock="10.91.0.0/16")["Vpc"]["VpcId"]
+    sub_d = ec2_cli.create_subnet(
+        VpcId=vpc_id, CidrBlock="10.91.1.0/24", AvailabilityZone="us-east-1d"
+    )["Subnet"]["SubnetId"]
+    sub_b = ec2_cli.create_subnet(
+        VpcId=vpc_id, CidrBlock="10.91.2.0/24", AvailabilityZone="us-east-1b"
+    )["Subnet"]["SubnetId"]
+    default_sg = _default_sg_for_vpc(ec2_cli, vpc_id)
+    name = f"vpc-ec2-{_uid()}"
+
+    try:
+        status = os_client.create_domain(
+            DomainName=name,
+            VPCOptions={"SubnetIds": [sub_d, sub_b]},
+        )["DomainStatus"]
+        expected = {
+            "VPCId": vpc_id,
+            "SubnetIds": [sub_d, sub_b],
+            "AvailabilityZones": ["us-east-1d", "us-east-1b"],
+            "SecurityGroupIds": [default_sg],
+        }
+        assert status["VPCOptions"] == expected
+        cfg = os_client.describe_domain_config(DomainName=name)["DomainConfig"]
+        assert cfg["VPCOptions"]["Options"] == expected
+    finally:
+        try:
+            os_client.delete_domain(DomainName=name)
+        except ClientError:
+            pass
+        _cleanup_vpc(ec2_cli, vpc_id, [sub_d, sub_b])
+
+
+def test_opensearch_vpc_options_update_and_dry_run_resolve_ec2(os_client):
+    ec2_cli = _ec2_client()
+    vpc_id = ec2_cli.create_vpc(CidrBlock="10.92.0.0/16")["Vpc"]["VpcId"]
+    sub_b = ec2_cli.create_subnet(
+        VpcId=vpc_id, CidrBlock="10.92.1.0/24", AvailabilityZone="us-east-1b"
+    )["Subnet"]["SubnetId"]
+    sub_d = ec2_cli.create_subnet(
+        VpcId=vpc_id, CidrBlock="10.92.2.0/24", AvailabilityZone="us-east-1d"
+    )["Subnet"]["SubnetId"]
+    custom_sg = ec2_cli.create_security_group(
+        GroupName=f"os-sg-{_uid()}", Description="opensearch test", VpcId=vpc_id
+    )["GroupId"]
+    default_sg = _default_sg_for_vpc(ec2_cli, vpc_id)
+    name = f"vpc-upd-{_uid()}"
+
+    try:
+        os_client.create_domain(
+            DomainName=name,
+            VPCOptions={"SubnetIds": [sub_b], "SecurityGroupIds": [custom_sg]},
+        )
+        dry = os_client.update_domain_config(
+            DomainName=name,
+            VPCOptions={"SubnetIds": [sub_b, sub_d]},
+            DryRun=True,
+        )
+        assert dry["DryRunResults"]["DeploymentType"] == "Blue/Green"
+        assert dry["DomainConfig"]["VPCOptions"]["Options"] == {
+            "VPCId": vpc_id,
+            "SubnetIds": [sub_b, sub_d],
+            "AvailabilityZones": ["us-east-1b", "us-east-1d"],
+            "SecurityGroupIds": [custom_sg],
+        }
+        assert os_client.describe_domain(DomainName=name)["DomainStatus"]["VPCOptions"]["SubnetIds"] == [sub_b]
+
+        updated = os_client.update_domain_config(
+            DomainName=name,
+            VPCOptions={"SubnetIds": [sub_b, sub_d]},
+        )["DomainConfig"]["VPCOptions"]["Options"]
+        assert updated == {
+            "VPCId": vpc_id,
+            "SubnetIds": [sub_b, sub_d],
+            "AvailabilityZones": ["us-east-1b", "us-east-1d"],
+            "SecurityGroupIds": [custom_sg],
+        }
+
+        reverted_sg = os_client.update_domain_config(
+            DomainName=name,
+            VPCOptions={"SecurityGroupIds": []},
+        )["DomainConfig"]["VPCOptions"]["Options"]
+        assert reverted_sg["SecurityGroupIds"] == [default_sg]
+
+        fallback = os_client.update_domain_config(
+            DomainName=name,
+            VPCOptions={"SubnetIds": ["subnet-synthetic-fallback"]},
+        )["DomainConfig"]["VPCOptions"]["Options"]
+        assert fallback["VPCId"] == "vpc-ministack"
+        assert fallback["AvailabilityZones"] == ["us-east-1a"]
+    finally:
+        try:
+            os_client.delete_domain(DomainName=name)
+        except ClientError:
+            pass
+        _cleanup_vpc(ec2_cli, vpc_id, [sub_b, sub_d], [custom_sg])
+
+
+def _assert_vpc_validation_error(call, expected_message):
+    with pytest.raises(ClientError) as exc:
+        call()
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc.value.response["Error"] == {
+        "Code": "ValidationException",
+        "Message": expected_message,
+    }
+
+
+def test_opensearch_vpc_options_rejects_mismatched_ec2_resources(os_client):
+    ec2_cli = _ec2_client()
+    vpc1 = ec2_cli.create_vpc(CidrBlock="10.93.0.0/16")["Vpc"]["VpcId"]
+    vpc2 = ec2_cli.create_vpc(CidrBlock="10.94.0.0/16")["Vpc"]["VpcId"]
+    sub1_b1 = ec2_cli.create_subnet(
+        VpcId=vpc1, CidrBlock="10.93.1.0/24", AvailabilityZone="us-east-1b"
+    )["Subnet"]["SubnetId"]
+    sub1_b2 = ec2_cli.create_subnet(
+        VpcId=vpc1, CidrBlock="10.93.2.0/24", AvailabilityZone="us-east-1b"
+    )["Subnet"]["SubnetId"]
+    sub2_d = ec2_cli.create_subnet(
+        VpcId=vpc2, CidrBlock="10.94.1.0/24", AvailabilityZone="us-east-1d"
+    )["Subnet"]["SubnetId"]
+    sg2 = ec2_cli.create_security_group(
+        GroupName=f"os-sg2-{_uid()}", Description="vpc2 sg", VpcId=vpc2
+    )["GroupId"]
+    name = f"vpc-val-{_uid()}"
+
+    try:
+        _assert_vpc_validation_error(
+            lambda: os_client.create_domain(DomainName=name, VPCOptions={"SecurityGroupIds": [sg2]}),
+            "Subnet must be specified for VPC domain",
+        )
+        _assert_vpc_validation_error(
+            lambda: os_client.create_domain(DomainName=name, VPCOptions={"SubnetIds": [sub1_b1, sub2_d]}),
+            "The subnets must be in the same VPC.",
+        )
+        _assert_vpc_validation_error(
+            lambda: os_client.create_domain(DomainName=name, VPCOptions={"SubnetIds": [sub1_b1, sub1_b2]}),
+            "Each subnet must be in its own Availability Zone.",
+        )
+        _assert_vpc_validation_error(
+            lambda: os_client.create_domain(
+                DomainName=name, VPCOptions={"SubnetIds": [sub1_b1], "SecurityGroupIds": [sg2]}
+            ),
+            "Subnets and security groups must be in the same VPC.",
+        )
+
+        # Valid domain rejects cross-VPC SG on UpdateDomainConfig (live & DryRun) without mutating state.
+        created = os_client.create_domain(
+            DomainName=name, VPCOptions={"SubnetIds": [sub1_b1]}
+        )["DomainStatus"]
+        _assert_vpc_validation_error(
+            lambda: os_client.update_domain_config(
+                DomainName=name, VPCOptions={"SecurityGroupIds": [sg2]}, DryRun=True
+            ),
+            "Subnets and security groups must be in the same VPC.",
+        )
+        _assert_vpc_validation_error(
+            lambda: os_client.update_domain_config(
+                DomainName=name, VPCOptions={"SecurityGroupIds": [sg2]}
+            ),
+            "Subnets and security groups must be in the same VPC.",
+        )
+        after = os_client.describe_domain(DomainName=name)["DomainStatus"]
+        assert after["VPCOptions"] == created["VPCOptions"]
+    finally:
+        try:
+            os_client.delete_domain(DomainName=name)
+        except ClientError:
+            pass
+        _cleanup_vpc(ec2_cli, vpc1, [sub1_b1, sub1_b2])
+        _cleanup_vpc(ec2_cli, vpc2, [sub2_d], [sg2])
+
+
+def test_opensearch_vpc_options_resolve_default_ec2_vpc():
+    # Fresh region initializes EC2 defaults lazily inside OpenSearch VPC resolution.
+    os_eu = _client(region="eu-west-1")
+    name = f"vpc-def-{_uid()}"
+    try:
+        status = os_eu.create_domain(
+            DomainName=name,
+            VPCOptions={"SubnetIds": ["subnet-00000002", "subnet-00000001"]},
+        )["DomainStatus"]
+        assert status["VPCOptions"] == {
+            "VPCId": "vpc-00000001",
+            "SubnetIds": ["subnet-00000002", "subnet-00000001"],
+            "AvailabilityZones": ["eu-west-1b", "eu-west-1a"],
+            "SecurityGroupIds": ["sg-00000001"],
+        }
+    finally:
+        try:
+            os_eu.delete_domain(DomainName=name)
+        except ClientError:
+            pass
+
+
+def test_opensearch_vpc_options_regional_isolation(os_client):
+    ec2_west = _ec2_client(region="us-west-2")
+    os_west = _client(region="us-west-2")
+    vpc_west = ec2_west.create_vpc(CidrBlock="10.95.0.0/16")["Vpc"]["VpcId"]
+    sub_west = ec2_west.create_subnet(
+        VpcId=vpc_west, CidrBlock="10.95.1.0/24", AvailabilityZone="us-west-2c"
+    )["Subnet"]["SubnetId"]
+    sg_west = _default_sg_for_vpc(ec2_west, vpc_west)
+    west_name = f"vpc-w-{_uid()}"
+    east_name = f"vpc-e-{_uid()}"
+
+    try:
+        west_status = os_west.create_domain(
+            DomainName=west_name, VPCOptions={"SubnetIds": [sub_west]}
+        )["DomainStatus"]
+        assert west_status["VPCOptions"] == {
+            "VPCId": vpc_west,
+            "SubnetIds": [sub_west],
+            "AvailabilityZones": ["us-west-2c"],
+            "SecurityGroupIds": [sg_west],
+        }
+
+        east_status = os_client.create_domain(
+            DomainName=east_name, VPCOptions={"SubnetIds": [sub_west]}
+        )["DomainStatus"]
+        assert east_status["VPCOptions"]["VPCId"] == "vpc-ministack"
+        assert east_status["VPCOptions"]["AvailabilityZones"] == ["us-east-1a"]
+    finally:
+        try:
+            os_west.delete_domain(DomainName=west_name)
+        except ClientError:
+            pass
+        try:
+            os_client.delete_domain(DomainName=east_name)
+        except ClientError:
+            pass
+        _cleanup_vpc(ec2_west, vpc_west, [sub_west])
+
+
+def test_opensearch_restore_dataplane_preserves_persisted_vpc_options(monkeypatch):
+    from ministack.services import opensearch as os_
+
+    monkeypatch.setattr(os_, "DATAPLANE_ENABLED", False)
+    monkeypatch.setattr(os_, "ENDPOINT_OVERRIDE", "")
+    monkeypatch.setattr(
+        os_, "_spawn_dataplane",
+        lambda _n, _v, _vol="": ("127.0.0.1", 19277, None, None, None),
+    )
+
+    name = f"vpc-rst-{_uid()}"
+    persisted_vpc = {
+        "VPCId": "vpc-persisted123",
+        "SubnetIds": ["subnet-not-in-ec2"],
+        "AvailabilityZones": ["us-east-1d"],
+        "SecurityGroupIds": ["sg-persisted123"],
+    }
+    os_._domains[name] = {
+        "DomainName": name,
+        "ARN": os_._arn(name),
+        "Deleted": False,
+        "EngineVersion": "OpenSearch_2.15",
+        "VPCOptions": dict(persisted_vpc),
+        "Endpoints": {"vpc": "old:9200"},
+        "_Endpoint": "old:9200",
+    }
+    try:
+        os_._restore_domain_dataplanes()
+        restored = os_._domains[name]
+        assert restored["VPCOptions"] == persisted_vpc
+        assert restored["Endpoints"] == {"vpc": "127.0.0.1:19277"}
+        assert "Endpoint" not in restored
+        os_._apply_spawned_dataplane(restored, ("127.0.0.1", 19288, None, None, None))
+        assert restored["VPCOptions"] == persisted_vpc
+        assert restored["Endpoints"] == {"vpc": "127.0.0.1:19288"}
+        assert "Endpoint" not in restored
     finally:
         os_.delete_domain_record(name, missing_ok=True)

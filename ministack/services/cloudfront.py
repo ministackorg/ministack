@@ -67,7 +67,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import copy
+import email.utils
 import fnmatch
 import gzip
 import http.client
@@ -78,6 +80,8 @@ import re
 import secrets
 import ssl
 import string
+import threading
+import time
 import unicodedata
 import uuid
 from datetime import datetime, timezone
@@ -237,6 +241,7 @@ def reset():
     _tenant_invalidations.clear()
     _vpc_origins.clear()
     _vpc_origin_etags_issued.clear()
+    _edge_cache_evict(lambda _key: True)
     # Drop the JS workers so their compiled-function cache does not outlive a
     # reset (mirrors appsync.reset()'s reset_js_workers()).
     reset_function_workers()
@@ -3263,6 +3268,7 @@ def _delete_distribution(dist_id, headers):
         )
 
     del _distributions[dist_id]
+    _invalidate_edge_cache(dist_id, ["/*"])
     _invalidations.pop(dist_id, None)
 
     logger.info("DeleteDistribution id=%s", dist_id)
@@ -3328,6 +3334,7 @@ def _create_invalidation(dist_id, body):
         },
     }
     _invalidations[dist_id].append(inv)
+    _invalidate_edge_cache(dist_id, path_items)
 
     logger.info("CreateInvalidation dist=%s inv=%s paths=%d", dist_id, inv_id, len(path_items))
 
@@ -5438,6 +5445,7 @@ def _dataplane_forwarded_values(behavior_el):
         "headers": _parse_name_items(fv_el, "Headers"),
         "cookies_forward": _text(cookies_el, "Forward", "none") if cookies_el is not None else "none",
         "cookies_whitelist": _parse_name_items(cookies_el, "WhitelistedNames") if cookies_el is not None else [],
+        "query_string_cache_keys": _parse_name_items(fv_el, "QueryStringCacheKeys"),
     }
 
 
@@ -5456,8 +5464,26 @@ def _dataplane_allowed_methods(behavior_el):
     return methods
 
 
+def _dataplane_cached_methods(behavior_el):
+    """AllowedMethods.CachedMethods.Items; GET and HEAD when absent."""
+    am_el = _find(behavior_el, "AllowedMethods")
+    cm_el = _find(am_el, "CachedMethods") if am_el is not None else None
+    items_el = _find(cm_el, "Items") if cm_el is not None else None
+    if items_el is None:
+        return ["GET", "HEAD"]
+    return [it.text or "" for it in items_el if _local_tag_name(it) == "Method"]
+
+
+def _dataplane_legacy_ttls(behavior_el):
+    """The legacy MinTTL, DefaultTTL and MaxTTL of a behavior without a cache policy (0, 1 day and 1 year)."""
+    return tuple(int(_opt_text(behavior_el, tag) or default)
+                 for tag, default in (("MinTTL", 0), ("DefaultTTL", 86400), ("MaxTTL", 31536000)))
+
+
 def _dataplane_behavior(behavior_el, path_pattern=None):
     return {
+        "cached_methods": _dataplane_cached_methods(behavior_el),
+        "legacy_ttls": _dataplane_legacy_ttls(behavior_el),
         "path_pattern": path_pattern,
         "target_origin_id": _text(behavior_el, "TargetOriginId"),
         "viewer_protocol_policy": _text(behavior_el, "ViewerProtocolPolicy", "allow-all"),
@@ -5496,10 +5522,13 @@ def parse_distribution_dataplane_config(dist: dict) -> dict:
                 ordered_behaviors.append(_dataplane_behavior(it, _text(it, "PathPattern")))
 
     custom_error_responses = {}
+    error_caching_min_ttls = {}
     errors_el = _find(config_el, "CustomErrorResponses")
     items_el = _find(errors_el, "Items") if errors_el is not None else None
     if items_el is not None:
         for it in items_el:
+            if _local_tag_name(it) == "CustomErrorResponse" and _opt_text(it, "ErrorCachingMinTTL"):
+                error_caching_min_ttls[int(_text(it, "ErrorCode"))] = int(_text(it, "ErrorCachingMinTTL"))
             # AWS takes ResponsePagePath and ResponseCode only together; ErrorCachingMinTTL alone sets no page.
             if _local_tag_name(it) == "CustomErrorResponse" and _text(it, "ResponsePagePath") and _text(it, "ResponseCode"):
                 custom_error_responses[int(_text(it, "ErrorCode"))] = {
@@ -5512,6 +5541,7 @@ def parse_distribution_dataplane_config(dist: dict) -> dict:
         "default_behavior": default_behavior,
         "ordered_behaviors": ordered_behaviors,
         "custom_error_responses": custom_error_responses,
+        "error_caching_min_ttls": error_caching_min_ttls,
     }
 
 
@@ -6559,6 +6589,204 @@ def _check_stacked_distribution(headers: dict):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Edge cache (Developer Guide, "Manage how long content stays in the cache" and "Understand the cache key")
+# ---------------------------------------------------------------------------
+
+_EDGE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_edge_cache: collections.OrderedDict = collections.OrderedDict()  # cache key -> {"response", "stored", "expires"}
+_edge_cache_lock = threading.Lock()
+_edge_cache_bytes = 0
+# "How CloudFront processes HTTP 3xx status codes" and "HTTP 4xx and 5xx status codes that CloudFront caches".
+_TTL_CACHED_STATUSES = frozenset({200, 203, 204, 300, 301, 302, 303})
+_CACHE_CONTROL_REDIRECTS = frozenset({307, 308})
+_ERROR_CACHED_STATUSES = frozenset({404, 414, 500, 501, 502, 503, 504})
+_CACHE_CONTROL_ERRORS = frozenset({400, 403, 405, 412, 415})
+_DEFAULT_ERROR_CACHING_MIN_TTL = 10
+
+
+def _header_value(headers: dict, name: str):
+    return next((value for key, value in headers.items() if key.lower() == name), None)
+
+
+def _cache_control(headers: dict) -> dict:
+    value = _header_value(headers, "cache-control") or ""
+    directives = {}
+    for part in (value if isinstance(value, list) else [value]):
+        for directive in str(part).split(","):
+            key, _, arg = directive.strip().partition("=")
+            if key:
+                directives[key.lower()] = arg.strip().strip('"')
+    return directives
+
+
+def _directive_seconds(directives: dict, name: str):
+    try:
+        return max(int(directives[name]), 0)
+    except (KeyError, ValueError):
+        return None
+
+
+def _behavior_ttls(behavior: dict) -> tuple:
+    """MinTTL, DefaultTTL and MaxTTL of the behavior's cache policy, else its legacy settings."""
+    if behavior.get("cache_policy_id"):
+        policy = (_cache_policies.get(behavior["cache_policy_id"])
+                  or _MANAGED_CACHE_POLICIES.get(behavior["cache_policy_id"]))
+        cfg = policy["Config"] if policy else {}
+        min_ttl = cfg.get("MinTTL", 0)
+        default_ttl = cfg.get("DefaultTTL", max(86400, min_ttl))
+        return min_ttl, default_ttl, cfg.get("MaxTTL", max(31536000, default_ttl))
+    return behavior["legacy_ttls"]
+
+
+def _object_ttl(status: int, headers: dict, ttls: tuple, error_min_ttl: int) -> int:
+    """Seconds CloudFront keeps an origin response, 0 when it does not cache it."""
+    min_ttl, default_ttl, max_ttl = ttls
+    if max_ttl <= 0:  # CachingDisabled caches neither objects nor errors
+        return 0
+    directives = _cache_control(headers)
+    header_ttl = _directive_seconds(directives, "s-maxage")
+    if header_ttl is None:
+        header_ttl = _directive_seconds(directives, "max-age")
+    refused = {"no-cache", "no-store", "private"} & directives.keys()
+    if status in _ERROR_CACHED_STATUSES or (status in _CACHE_CONTROL_ERRORS and header_ttl is not None):
+        return 0 if refused else max(error_min_ttl, header_ttl or 0)
+    if status in _CACHE_CONTROL_REDIRECTS:
+        if not directives:
+            return 0
+    elif status not in _TTL_CACHED_STATUSES:
+        return 0
+    if min_ttl == 0 and str(_header_value(headers, "vary") or "").strip() == "*":
+        return 0
+    if refused:
+        return min_ttl
+    if header_ttl is None:
+        expires = _header_value(headers, "expires")
+        if expires is not None:
+            try:
+                header_ttl = max(int(email.utils.parsedate_to_datetime(str(expires)).timestamp() - time.time()), 0)
+            except (TypeError, ValueError):
+                header_ttl = 0  # an invalid date is already expired
+    if header_ttl is None:
+        return min(max(min_ttl, default_ttl), max_ttl)
+    return min(max(header_ttl, min_ttl), max_ttl)
+
+
+def _cache_key_predicates(behavior: dict):
+    """(header, cookie, query string) predicates for what the cache key holds and whether cookies are in it, or None
+    when nothing is cached."""
+    def included(kind):
+        return lambda name: _combine_forward(kind, None, name)
+
+    if behavior.get("cache_policy_id"):
+        params = cache_policy_params(behavior["cache_policy_id"]) or {}
+        header = included(_behavior_kind(params.get("HeaderBehavior", "none"), params.get("Headers"), lowercase=True))
+        return (header, included(_behavior_kind(params.get("CookieBehavior", "none"), params.get("Cookies"))),
+                included(_behavior_kind(params.get("QueryStringBehavior", "none"), params.get("QueryStrings"))),
+                params.get("CookieBehavior", "none") != "none")
+    fv = behavior.get("forwarded_values")
+    if fv is None:
+        return (lambda _n: False), (lambda _n: False), (lambda _n: False), False
+    if "*" in (fv.get("headers") or []):
+        return None  # legacy settings that forward all headers are never cached
+    header_names = {n.lower() for n in fv.get("headers") or []}
+    _header, cookie, _qs = _legacy_predicates(fv)
+    qs_keys = fv.get("query_string_cache_keys") or []
+    return ((lambda n: n in header_names), cookie,
+            lambda n: bool(fv.get("query_string")) and (not qs_keys or n in qs_keys),
+            fv.get("cookies_forward", "none") != "none")
+
+
+def _edge_cache_key(dist_id, behavior, method, uri, request_headers, request_cookies, accepted_encodings,
+                    forward_qs):
+    """The object's cache key, or None when the request is not served from the cache."""
+    if method not in ("GET", "HEAD") and not (method == "OPTIONS" and "OPTIONS" in behavior["cached_methods"]):
+        return None
+    if "range" in request_headers:
+        return None
+    predicates = _cache_key_predicates(behavior)
+    if predicates is None or _behavior_ttls(behavior)[2] <= 0:
+        return None
+    header_in, cookie_in, qs_in, cookies_in_key = predicates
+    # The cache key's query strings are among those forwarded, in their order and case ("Caching and query string
+    # parameters").
+    query = "&".join(seg for seg in (forward_qs or "").split("&")
+                     if seg and qs_in(unquote(seg.partition("=")[0].replace("+", " "))))
+    return (
+        get_account_id(), dist_id, "GET" if method == "HEAD" else method, uri + (f"?{query}" if query else ""),
+        tuple(sorted((n, v) for n, v in request_headers.items() if header_in(n))),
+        cookies_in_key,
+        tuple(sorted((n, f["value"]) for n, f in request_cookies.items() if cookie_in(n))),
+        tuple(accepted_encodings),
+    )
+
+
+def _edge_cache_get(key):
+    with _edge_cache_lock:
+        entry = _edge_cache.get(key)
+        if entry is not None:
+            _edge_cache.move_to_end(key)
+        return entry
+
+
+def _edge_cache_put(key, response, now, ttl):
+    global _edge_cache_bytes
+    size = len(response[3])
+    if size > _EDGE_CACHE_MAX_BYTES // 4:
+        return
+    with _edge_cache_lock:
+        old = _edge_cache.pop(key, None)
+        if old is not None:
+            _edge_cache_bytes -= len(old["response"][3])
+        _edge_cache[key] = {"response": response, "stored": now, "expires": now + ttl}
+        _edge_cache_bytes += size
+        while _edge_cache_bytes > _EDGE_CACHE_MAX_BYTES and _edge_cache:
+            _, evicted = _edge_cache.popitem(last=False)
+            _edge_cache_bytes -= len(evicted["response"][3])
+
+
+def _edge_cache_evict(predicate):
+    global _edge_cache_bytes
+    with _edge_cache_lock:
+        for key in [k for k in _edge_cache if predicate(k)]:
+            _edge_cache_bytes -= len(_edge_cache.pop(key)["response"][3])
+
+
+def _invalidate_edge_cache(dist_id: str, paths: list) -> None:
+    """Remove the distribution's objects the invalidation paths match. A trailing * is a wildcard; elsewhere it is
+    literal ("What you need to know when invalidating paths")."""
+    account = get_account_id()
+
+    def matches(key):
+        if key[0] != account or key[1] != dist_id:
+            return False
+        return any(key[3].startswith(p[:-1]) if p.endswith("*") else key[3] == p for p in paths)
+
+    _edge_cache_evict(matches)
+
+
+def _revalidation_headers(cached_headers: dict) -> dict:
+    out = {}
+    etag = _header_value(cached_headers, "etag")
+    if etag:
+        out["if-none-match"] = etag
+    last_modified = _header_value(cached_headers, "last-modified")
+    if last_modified:
+        out["if-modified-since"] = last_modified
+    return out
+
+
+def _merge_revalidated_headers(cached_headers: dict, not_modified_headers: dict) -> dict:
+    """The cached headers, updated with the caching headers a 304 sent."""
+    merged = dict(cached_headers)
+    for name, value in not_modified_headers.items():
+        if name.lower() in ("cache-control", "expires", "etag", "last-modified", "date"):
+            for existing in [k for k in merged if k.lower() == name.lower()]:
+                del merged[existing]
+            merged[name] = value
+    return merged
+
+
 async def handle_viewer_request(dist: dict, method: str, path: str, raw_uri: str, raw_query_string: str,
                           headers: dict, body: bytes, query_params: dict, client_ip: str = "127.0.0.1",
                           http_version: str = "1.1") -> tuple:
@@ -6706,38 +6934,79 @@ async def _handle_viewer_request(dist: dict, method: str, path: str, raw_uri: st
             quote_via=quote,
         )
 
-    try:
-        status, reason, origin_headers, origin_body = await _fetch_with_failover(
-            origins, failover_codes, method, request_uri, forward_qs, fwd_headers, body, viewer_is_https,
-            client_ip, request_headers.get("x-forwarded-for", ""), dist.get("ARN", ""),
-        )
-        origin_status = status
-        error_response = parsed["custom_error_responses"].get(status)
-        if error_response:
-            # The page is requested through the cache behavior its path matches (Developer Guide,
-            # "Store objects and custom error pages in different locations").
-            origin = parsed["origins"].get(_match_behavior(parsed, error_response["page"])["target_origin_id"])
-            if origin is None:
-                return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE)
-            status, reason, origin_headers, origin_body = await _fetch_from_origin(
-                origin, "GET", error_response["page"], "", {"user-agent": "Amazon CloudFront"}, b"",
-                viewer_is_https, client_ip, "", dist.get("ARN", ""),
+    async def from_origin(origin_request_headers):
+        nonlocal origin
+        try:
+            status, reason, origin_headers, origin_body = await _fetch_with_failover(
+                origins, failover_codes, method, request_uri, forward_qs, origin_request_headers, body,
+                viewer_is_https, client_ip, request_headers.get("x-forwarded-for", ""), dist.get("ARN", ""),
             )
-            # An unavailable page is answered with the status its origin returned (Developer Guide,
-            # "Generate custom error responses").
-            if status < 400:
-                status = error_response["response_code"]
-    except OriginTimeout:
-        logger.warning("Origin timed out for distribution=%s origin=%s", dist_id, origin["domain_name"])
-        return _cf_error_response(504, "The request could not be satisfied.", _ERROR_X_CACHE)
-    except OriginUnreachable:
-        logger.warning("Origin unreachable for distribution=%s origin=%s", dist_id, origin["domain_name"])
-        return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE)
+            origin_status = status
+            error_response = parsed["custom_error_responses"].get(status)
+            if error_response:
+                # The page is requested through the cache behavior its path matches (Developer Guide,
+                # "Store objects and custom error pages in different locations").
+                origin = parsed["origins"].get(_match_behavior(parsed, error_response["page"])["target_origin_id"])
+                if origin is None:
+                    return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE), None
+                status, reason, origin_headers, origin_body = await _fetch_from_origin(
+                    origin, "GET", error_response["page"], "", {"user-agent": "Amazon CloudFront"}, b"",
+                    viewer_is_https, client_ip, "", dist.get("ARN", ""),
+                )
+                # An unavailable page is answered with the status its origin returned (Developer Guide,
+                # "Generate custom error responses").
+                if status < 400:
+                    status = error_response["response_code"]
+        except OriginTimeout:
+            logger.warning("Origin timed out for distribution=%s origin=%s", dist_id, origin["domain_name"])
+            return _cf_error_response(504, "The request could not be satisfied.", _ERROR_X_CACHE), None
+        except OriginUnreachable:
+            logger.warning("Origin unreachable for distribution=%s origin=%s", dist_id, origin["domain_name"])
+            return _cf_error_response(502, "The request could not be satisfied.", _ERROR_X_CACHE), None
+        origin_headers = _strip_hop_by_hop_response_headers(origin_headers)
+        encoding = _viewer_compression(compression_formats, accepted_encodings)
+        if encoding and origin_status != 304:
+            origin_headers, origin_body = _compress_response(status, origin_headers, origin_body, encoding)
+        return None, (status, reason, origin_headers, origin_body, origin_status)
 
-    origin_headers = _strip_hop_by_hop_response_headers(origin_headers)
-    encoding = _viewer_compression(compression_formats, accepted_encodings)
-    if encoding:
-        origin_headers, origin_body = _compress_response(status, origin_headers, origin_body, encoding)
+    cache_key = _edge_cache_key(dist_id, behavior, method, request_uri, request_headers, request_cookies,
+                                accepted_encodings, forward_qs)
+    now = time.time()
+    cached = _edge_cache_get(cache_key) if cache_key else None
+    if cache_key and method == "HEAD":
+        # A HEAD is answered from the GET's object; its own misses are kept apart from GET (captured).
+        if not cached or cached["expires"] <= now:
+            cache_key = cache_key[:2] + ("HEAD",) + cache_key[3:]
+            cached = _edge_cache_get(cache_key)
+    x_cache, age = "Miss from cloudfront", None
+    if cached and cached["expires"] > now:
+        status, reason, origin_headers, origin_body, origin_status = cached["response"]
+        origin_headers = dict(origin_headers)
+        x_cache, age = "Hit from cloudfront", int(now - cached["stored"])
+    else:
+        origin_request_headers = fwd_headers
+        # An expired object is revalidated, except when cookies are in the cache key (Developer Guide,
+        # "Conditional requests").
+        if cached and not cache_key[5]:
+            origin_request_headers = {**fwd_headers, **_revalidation_headers(cached["response"][2])}
+        error, fetched = await from_origin(origin_request_headers)
+        if error is not None:
+            return error
+        status, reason, origin_headers, origin_body, origin_status = fetched
+        if cached and origin_request_headers is not fwd_headers and origin_status == 304:
+            refreshed = _merge_revalidated_headers(cached["response"][2], origin_headers)
+            status, reason, _headers, origin_body, origin_status = cached["response"]
+            origin_headers = refreshed
+            x_cache = "RefreshHit from cloudfront"
+        if cache_key:
+            ttl = _object_ttl(origin_status, origin_headers, _behavior_ttls(behavior),
+                              parsed["error_caching_min_ttls"].get(origin_status, _DEFAULT_ERROR_CACHING_MIN_TTL))
+            if ttl > 0:
+                _edge_cache_put(cache_key, (status, reason, origin_headers, origin_body, origin_status), now, ttl)
+            elif cached:
+                _edge_cache_evict(lambda key, _k=cache_key: key == _k)
+    if method == "HEAD":
+        origin_body = b""
     policy_cfg = response_headers_policy_config(behavior.get("response_headers_policy_id"))
     response_headers = _apply_response_headers_policy(
         origin_headers, policy_cfg, request_headers.get("origin", ""), method,
@@ -6768,7 +7037,11 @@ async def _handle_viewer_request(dist: dict, method: str, path: str, raw_uri: st
 
     # An origin response without Server gets CloudFront's only when a viewer-response function ran (observed on AWS).
     ran_response_function = bool(response_function_arn) and origin_status < 400
-    final_headers = _add_cloudfront_headers(response_headers, "Miss from cloudfront", edge_server=ran_response_function)
+    if status >= 400:
+        x_cache, age = _ERROR_X_CACHE, None
+    if age:
+        response_headers["age"] = str(age)
+    final_headers = _add_cloudfront_headers(response_headers, x_cache, edge_server=ran_response_function)
     return status, _render_headers(final_headers, title_case=True), response_body
 
 
