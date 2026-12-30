@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Step Functions — JSONata `Succeed` output** — a `Succeed` state under `QueryLanguage: "JSONata"` ignored its `Output` field and passed input through unchanged. It now evaluates `Output` (with `$states.input`, `$states.context`, and workflow variables) in executions, `Parallel`/`Map` branches, and `TestState`, and fails with `States.QueryEvaluationError` on evaluation errors (us-east-1). Contributed by @Areson.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added
