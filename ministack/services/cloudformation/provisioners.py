@@ -2901,6 +2901,15 @@ def _validate_iam_role_trust_policy(props):
         raise ValueError(trust_err)
 
 
+def _iam_role_boundary(props, action):
+    """The template's permissions boundary, refused as CreateRole and PutRolePermissionsBoundary refuse it."""
+    boundary = props.get("PermissionsBoundary")
+    error = boundary and _iam._boundary_policy_error(boundary)
+    if error:
+        _rds_raise(error[0], error[2], "AWS::IAM::Role", action)
+    return boundary or None
+
+
 def _iam_role_create(logical_id, props, stack_name):
     _validate_iam_identity_tag_keys("AWS::IAM::Role", props.get("Tags") or [])
     _validate_iam_role_trust_policy(props)
@@ -2920,6 +2929,7 @@ def _iam_role_create(logical_id, props, stack_name):
         "AssumeRolePolicyDocument": assume_doc,
         "Description": props.get("Description", ""),
         "MaxSessionDuration": int(props.get("MaxSessionDuration", 3600)),
+        "PermissionsBoundary": _iam_role_boundary(props, "create"),
         "AttachedPolicies": [],
         "InlinePolicies": {},
         "Tags": [],
@@ -2971,6 +2981,8 @@ def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=N
     if replaced is not None:
         return replaced
 
+    if new_props.get("PermissionsBoundary") != old_props.get("PermissionsBoundary"):
+        role["PermissionsBoundary"] = _iam_role_boundary(new_props, "update")
     assume_doc = new_props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
         assume_doc = json.dumps(assume_doc)
