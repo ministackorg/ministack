@@ -33853,7 +33853,10 @@ def test_cfn_update_rds_cluster_and_member_in_place(cfn, rds):
         ids = _rds_physical_ids(cfn, stack_name)
         cluster, member = _rds_ids(ids, rds)
         assert _output(created, "ResourceId") == cluster["DbClusterResourceId"]
-        assert _output(created, "Endpoint") == cluster["Endpoint"]
+        # With the member's database running, CreateDBInstance points the cluster at it, so the
+        # endpoint the output resolved at cluster creation is the cluster's DNS name, not the record's.
+        assert _output(created, "Endpoint").startswith(f"{ids['Cluster']}.cluster-")
+        assert _output(created, "Endpoint").endswith(".rds.amazonaws.com")
 
         cfn.update_stack(StackName=stack_name, TemplateBody=json.dumps(_rds_cluster_stack(retention=2)))
         updated = _wait_stack(cfn, stack_name)
@@ -34067,6 +34070,92 @@ def test_cfn_update_rds_cluster_saved_without_its_resource_id():
         assert record["LatestRestorableTime"] == record["ClusterCreateTime"]
     finally:
         handler["delete"](cluster_id, new)
+
+
+def test_cfn_aurora_serverless_v2_member_gets_its_database_and_answers_the_data_api(monkeypatch):
+    """A db.serverless writer in an Aurora cluster starts the cluster's database, as CreateDBInstance
+    does, so the Data API runs SQL against it instead of answering in stub mode; deleting the
+    writer stops the database."""
+    from ministack.services import rds as _rds_store
+    from ministack.services import rds_data
+
+    runs = []
+    containers = {}
+
+    class FakeContainer:
+        def __init__(self, name):
+            self.id = f"container-{name}"
+            self.name = name
+            self.status = "running"
+            self.attrs = {"NetworkSettings": {"Networks": {}}}
+            self.stop_calls = 0
+            self.remove_calls = 0
+
+        def reload(self):
+            pass
+
+        def stop(self, timeout=5):
+            self.stop_calls += 1
+            self.status = "exited"
+
+        def remove(self, v=False, force=False):
+            self.remove_calls += 1
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            runs.append(kwargs)
+            container = FakeContainer(kwargs["name"])
+            containers[container.id] = containers[container.name] = container
+            return container
+
+        def get(self, identifier):
+            if identifier not in containers:
+                raise Exception("not found")
+            return containers[identifier]
+
+    class FakeDocker:
+        containers = FakeContainers()
+
+    monkeypatch.setattr(_rds_store, "_get_docker", lambda: FakeDocker())
+    monkeypatch.setattr(_rds_store, "_get_ministack_network", lambda _client: None)
+    monkeypatch.setattr(_rds_store, "_wait_for_database_ready", lambda *_args: True)
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-aurora-v2-{suffix}"
+    cluster_props = {
+        "Engine": "aurora-postgresql", "EngineVersion": "17.7", "MasterUsername": "admin",
+        "MasterUserPassword": "password123", "DatabaseName": "portal", "EnableHttpEndpoint": True,
+        "ServerlessV2ScalingConfiguration": {"MinCapacity": 0, "MaxCapacity": 2},
+    }
+    member_props = {"Engine": "aurora-postgresql", "DBInstanceClass": "db.serverless"}
+    cluster_handler = _RESOURCE_HANDLERS["AWS::RDS::DBCluster"]
+    instance_handler = _RESOURCE_HANDLERS["AWS::RDS::DBInstance"]
+    cluster_id, _ = cluster_handler["create"]("Cluster", cluster_props, stack_name)
+    instance_id = None
+    try:
+        instance_id, attrs = instance_handler["create"](
+            "Writer", dict(member_props, DBClusterIdentifier=cluster_id), stack_name)
+        instance = _rds_store._instances[instance_id]
+        cluster = _rds_store._clusters[cluster_id]
+        assert instance["DBInstanceStatus"] == "available"
+        assert instance["DBInstanceClass"] == "db.serverless"
+        assert len(runs) == 1
+        assert runs[0]["name"] == _rds_store._rds_cluster_docker_name(cluster_id)
+        assert instance["_docker_container_id"] == cluster["_shared_container_id"]
+        assert attrs["Endpoint.Address"] == instance["Endpoint"]["Address"]
+
+        target, engine, found = rds_data._resolve_target(cluster["DBClusterArn"])
+        assert target is instance and found is cluster
+        assert rds_data._has_real_endpoint(instance)
+
+        instance_handler["delete"](instance_id, dict(member_props, DBClusterIdentifier=cluster_id))
+        assert instance_id not in _rds_store._instances
+        assert cluster["DBClusterMembers"] == []
+        assert containers[f"container-{runs[0]['name']}"].stop_calls == 1
+    finally:
+        if instance_id in _rds_store._instances:
+            _rds_store._delete_db_instance({"DBInstanceIdentifier": instance_id, "SkipFinalSnapshot": "true"})
+        cluster_handler["delete"](cluster_id, cluster_props)
 
 def _template(resource_type, properties):
     return {"Resources": {"R": {"Type": resource_type, "Properties": properties}}}
