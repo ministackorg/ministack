@@ -650,7 +650,7 @@ def _zip_bytes(files):
 
 
 @pytest.fixture
-def cross_account_bucket(sts):
+def cross_account_bucket(sts, iam):
     """A bucket in another account, with the files and policy of the AWS run (us-east-1, 2026-11-03). Its policy
     lets the test account read the keys under allowed/, but not the keys under denied/. Yields the bucket and
     its files."""
@@ -668,6 +668,9 @@ def cross_account_bucket(sts):
         "layer.zip": _zip_bytes({"python/proof_layer.py": "VALUE = 1\n"}),
     }
     keys = [f"{prefix}/{name}" for prefix in ("allowed", "denied") for name in files]
+    # CreateFunction needs an execution role that exists; it is named after the bucket.
+    iam.create_role(RoleName=bucket, AssumeRolePolicyDocument=json.dumps({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}))
     owner.create_bucket(Bucket=bucket)
     try:
         owner.put_bucket_policy(Bucket=bucket, Policy=json.dumps({"Version": "2012-10-17", "Statement": [{
@@ -681,6 +684,7 @@ def cross_account_bucket(sts):
             owner.delete_object(Bucket=bucket, Key=key)
         owner.delete_bucket(Bucket=bucket)
         owner.close()
+        iam.delete_role(RoleName=bucket)
 
 
 def _cross_account_stack_source(sts, bucket, prefix, case):
@@ -689,7 +693,7 @@ def _cross_account_stack_source(sts, bucket, prefix, case):
     url = f"https://s3.amazonaws.com/{bucket}/{prefix}"
     if case == "root":
         return {"TemplateURL": f"{url}/root.yaml"}
-    role = f"arn:aws:iam::{sts.get_caller_identity()['Account']}:role/r"
+    role = f"arn:aws:iam::{sts.get_caller_identity()['Account']}:role/{bucket}"
     resources = {
         "nested": {"Child": {"Type": "AWS::CloudFormation::Stack", "Properties": {
             "TemplateURL": f"{url}/nested.yaml"}}},
