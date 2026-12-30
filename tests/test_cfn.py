@@ -6107,6 +6107,67 @@ def test_cfn_lambda_url_uses_function_url_state(cfn, lam):
     )["FunctionUrlConfigs"] == []
 
 
+def test_cfn_lambda_vpc_config(cfn, lam):
+    """A template's VpcConfig reaches the function on create, change and removal."""
+    name = f"cfn-lambda-vpc-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(groups):
+        function = {"FunctionName": name, "Runtime": "python3.12", "Handler": "index.handler",
+                    "Role": "arn:aws:iam::000000000000:role/lambda-role",
+                    "Code": {"ZipFile": "def handler(event, context):\n    return 1\n"}}
+        if groups:
+            function["VpcConfig"] = {"SubnetIds": [{"Ref": "Subnet"}],
+                                     "SecurityGroupIds": [{"Fn::GetAtt": [g, "GroupId"]} for g in groups]}
+        group = {"Type": "AWS::EC2::SecurityGroup",
+                 "Properties": {"GroupDescription": "test", "VpcId": {"Ref": "Vpc"}}}
+        return json.dumps({
+            "Resources": {
+                "Vpc": {"Type": "AWS::EC2::VPC", "Properties": {"CidrBlock": "10.61.0.0/16"}},
+                "Subnet": {"Type": "AWS::EC2::Subnet",
+                           "Properties": {"VpcId": {"Ref": "Vpc"}, "CidrBlock": "10.61.1.0/24"}},
+                "One": group, "Two": group,
+                "Function": {"Type": "AWS::Lambda::Function", "Properties": function},
+            },
+            "Outputs": {"Vpc": {"Value": {"Ref": "Vpc"}}, "Subnet": {"Value": {"Ref": "Subnet"}},
+                        "One": {"Value": {"Fn::GetAtt": ["One", "GroupId"]}},
+                        "Two": {"Value": {"Fn::GetAtt": ["Two", "GroupId"]}}},
+        })
+
+    def check(stack, groups):
+        assert stack["StackStatus"].endswith("_COMPLETE"), stack.get("StackStatusReason")
+        ids = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+        vpc = lam.get_function_configuration(FunctionName=name)["VpcConfig"]
+        assert vpc["SecurityGroupIds"] == [ids[g] for g in groups]
+        assert vpc["SubnetIds"] == ([ids["Subnet"]] if groups else [])
+        assert vpc["VpcId"] == (ids["Vpc"] if groups else "")
+        assert vpc["Ipv6AllowedForDualStack"] is False
+
+    cfn.create_stack(StackName=name, TemplateBody=template(["One"]))
+    try:
+        check(_wait_stack(cfn, name), ["One"])
+        for groups in (["One", "Two"], []):
+            cfn.update_stack(StackName=name, TemplateBody=template(groups))
+            check(_wait_stack(cfn, name), groups)
+    finally:
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)
+
+
+def test_cfn_lambda_delete_stops_its_containers(monkeypatch):
+    from ministack.core.responses import get_account_id
+    from ministack.services import lambda_svc as _lam
+    from ministack.services.cloudformation import provisioners
+
+    monkeypatch.setattr(_lam, "_functions", _lam.AccountRegionScopedDict())
+    killed = []
+    monkeypatch.setattr(_lam, "_pool_kill_function", lambda account, name, *a: killed.append((account, name)))
+    props = {"FunctionName": "gone", "Code": {"ZipFile": "def handler(event, context):\n    return 1\n"}}
+    provisioners._lambda_create("gone", props, "stack")
+    killed.clear()
+    provisioners._lambda_delete("gone", props)
+    assert killed == [(get_account_id(), "gone")]
+
+
 def test_cfn_lambda_image_package_type(cfn, lam):
     """AWS::Lambda::Function with PackageType=Image is created as an image, not a Zip."""
     suffix = _uuid_mod.uuid4().hex[:8]
@@ -33853,7 +33914,10 @@ def test_cfn_update_rds_cluster_and_member_in_place(cfn, rds):
         ids = _rds_physical_ids(cfn, stack_name)
         cluster, member = _rds_ids(ids, rds)
         assert _output(created, "ResourceId") == cluster["DbClusterResourceId"]
-        assert _output(created, "Endpoint") == cluster["Endpoint"]
+        # With the member's database running, CreateDBInstance points the cluster at it, so the
+        # endpoint the output resolved at cluster creation is the cluster's DNS name, not the record's.
+        assert _output(created, "Endpoint").startswith(f"{ids['Cluster']}.cluster-")
+        assert _output(created, "Endpoint").endswith(".rds.amazonaws.com")
 
         cfn.update_stack(StackName=stack_name, TemplateBody=json.dumps(_rds_cluster_stack(retention=2)))
         updated = _wait_stack(cfn, stack_name)
@@ -34067,6 +34131,92 @@ def test_cfn_update_rds_cluster_saved_without_its_resource_id():
         assert record["LatestRestorableTime"] == record["ClusterCreateTime"]
     finally:
         handler["delete"](cluster_id, new)
+
+
+def test_cfn_aurora_serverless_v2_member_gets_its_database_and_answers_the_data_api(monkeypatch):
+    """A db.serverless writer in an Aurora cluster starts the cluster's database, as CreateDBInstance
+    does, so the Data API runs SQL against it instead of answering in stub mode; deleting the
+    writer stops the database."""
+    from ministack.services import rds as _rds_store
+    from ministack.services import rds_data
+
+    runs = []
+    containers = {}
+
+    class FakeContainer:
+        def __init__(self, name):
+            self.id = f"container-{name}"
+            self.name = name
+            self.status = "running"
+            self.attrs = {"NetworkSettings": {"Networks": {}}}
+            self.stop_calls = 0
+            self.remove_calls = 0
+
+        def reload(self):
+            pass
+
+        def stop(self, timeout=5):
+            self.stop_calls += 1
+            self.status = "exited"
+
+        def remove(self, v=False, force=False):
+            self.remove_calls += 1
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            runs.append(kwargs)
+            container = FakeContainer(kwargs["name"])
+            containers[container.id] = containers[container.name] = container
+            return container
+
+        def get(self, identifier):
+            if identifier not in containers:
+                raise Exception("not found")
+            return containers[identifier]
+
+    class FakeDocker:
+        containers = FakeContainers()
+
+    monkeypatch.setattr(_rds_store, "_get_docker", lambda: FakeDocker())
+    monkeypatch.setattr(_rds_store, "_get_ministack_network", lambda _client: None)
+    monkeypatch.setattr(_rds_store, "_wait_for_database_ready", lambda *_args: True)
+
+    suffix = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-aurora-v2-{suffix}"
+    cluster_props = {
+        "Engine": "aurora-postgresql", "EngineVersion": "17.7", "MasterUsername": "admin",
+        "MasterUserPassword": "password123", "DatabaseName": "portal", "EnableHttpEndpoint": True,
+        "ServerlessV2ScalingConfiguration": {"MinCapacity": 0, "MaxCapacity": 2},
+    }
+    member_props = {"Engine": "aurora-postgresql", "DBInstanceClass": "db.serverless"}
+    cluster_handler = _RESOURCE_HANDLERS["AWS::RDS::DBCluster"]
+    instance_handler = _RESOURCE_HANDLERS["AWS::RDS::DBInstance"]
+    cluster_id, _ = cluster_handler["create"]("Cluster", cluster_props, stack_name)
+    instance_id = None
+    try:
+        instance_id, attrs = instance_handler["create"](
+            "Writer", dict(member_props, DBClusterIdentifier=cluster_id), stack_name)
+        instance = _rds_store._instances[instance_id]
+        cluster = _rds_store._clusters[cluster_id]
+        assert instance["DBInstanceStatus"] == "available"
+        assert instance["DBInstanceClass"] == "db.serverless"
+        assert len(runs) == 1
+        assert runs[0]["name"] == _rds_store._rds_cluster_docker_name(cluster_id)
+        assert instance["_docker_container_id"] == cluster["_shared_container_id"]
+        assert attrs["Endpoint.Address"] == instance["Endpoint"]["Address"]
+
+        target, engine, found = rds_data._resolve_target(cluster["DBClusterArn"])
+        assert target is instance and found is cluster
+        assert rds_data._has_real_endpoint(instance)
+
+        instance_handler["delete"](instance_id, dict(member_props, DBClusterIdentifier=cluster_id))
+        assert instance_id not in _rds_store._instances
+        assert cluster["DBClusterMembers"] == []
+        assert containers[f"container-{runs[0]['name']}"].stop_calls == 1
+    finally:
+        if instance_id in _rds_store._instances:
+            _rds_store._delete_db_instance({"DBInstanceIdentifier": instance_id, "SkipFinalSnapshot": "true"})
+        cluster_handler["delete"](cluster_id, cluster_props)
 
 def _template(resource_type, properties):
     return {"Resources": {"R": {"Type": resource_type, "Properties": properties}}}
@@ -40754,6 +40904,62 @@ def _cfn_iam_user_template(group_names, policy_doc, login, tags, path="/", user_
                     "UserArn": {"Value": {"Fn::GetAtt": ["User", "Arn"]}},
                     "ManagedArn": {"Value": {"Ref": "Managed"}}},
     })
+
+
+def test_cfn_iam_role_permissions_boundary(cfn, iam):
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name = f"cfn-boundary-{uid}", f"bounded-{uid}"
+    trust = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+
+    def template(boundary):
+        role = {"RoleName": name, "AssumeRolePolicyDocument": trust}
+        if boundary:
+            role["PermissionsBoundary"] = boundary
+        return json.dumps({"Resources": {"Role": {"Type": "AWS::IAM::Role", "Properties": role}}})
+
+    first, second = (f"arn:aws:iam::aws:policy/{p}" for p in ("PowerUserAccess", "ReadOnlyAccess"))
+    try:
+        for boundary in (first, second, None):
+            call = cfn.create_stack if boundary == first else cfn.update_stack
+            call(StackName=stack_name, TemplateBody=template(boundary), Capabilities=["CAPABILITY_NAMED_IAM"])
+            stack = _wait_stack(cfn, stack_name)
+            assert stack["StackStatus"] in ("CREATE_COMPLETE", "UPDATE_COMPLETE"), stack.get("StackStatusReason")
+            role = iam.get_role(RoleName=name)["Role"]
+            assert role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn") == boundary
+    finally:
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_cfn_iam_role_missing_permissions_boundary_is_refused_under_auth(monkeypatch, operation):
+    """As captured on AWS: the resource fails with IAM's message, and a refused update leaves the role as it was."""
+    from ministack import app
+    from ministack.services import iam as _iam
+
+    monkeypatch.setattr(app, "AUTH", True)
+    handler = _RESOURCE_HANDLERS["AWS::IAM::Role"]
+    name = f"bounded-{_uuid_mod.uuid4().hex[:8]}"
+    missing = f"arn:aws:iam::000000000000:policy/{name}"
+    before = {"RoleName": name, "Description": "one", "AssumeRolePolicyDocument": {},
+              "PermissionsBoundary": "arn:aws:iam::aws:policy/ReadOnlyAccess"}
+    after = {**before, "Description": "two", "PermissionsBoundary": missing}
+    try:
+        if operation == "update":
+            handler["create"]("Role", before, "stack")
+        with pytest.raises(ValueError, match=f"Scope ARN: {missing} does not exist or is not attachable."):
+            if operation == "create":
+                handler["create"]("Role", after, "stack")
+            else:
+                handler["update"](name, before, after, "stack", "Role")
+        role = _iam._roles.get(name)
+        if operation == "create":
+            assert role is None
+        else:
+            assert (role["Description"], role["PermissionsBoundary"]) == ("one", before["PermissionsBoundary"])
+    finally:
+        _iam._roles.pop(name, None)
 
 
 def test_cfn_iam_user_lifecycle(cfn, iam):

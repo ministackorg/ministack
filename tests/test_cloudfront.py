@@ -4815,6 +4815,8 @@ def _none_cache_policy_config(name: str) -> dict:
     return {
         "Name": name,
         "MinTTL": 0,
+        "DefaultTTL": 0,
+        "MaxTTL": 0,
         "ParametersInCacheKeyAndForwardedToOrigin": {
             "HeadersConfig": {"HeaderBehavior": "none"},
             "CookiesConfig": {"CookieBehavior": "none"},
@@ -7067,3 +7069,166 @@ def test_select_request_origin_by_id_and_origin_group_failover(origin_helper_hos
     assert (status, json.loads(body)["path"]) == (200, "/x")
     # Origin failover applies to GET, HEAD and OPTIONS only.
     assert _get(origin_helper_host, "/group/status/500", method="POST")[0] == 500
+
+
+# ---------------------------------------------------------------------------
+# Edge cache (Developer Guide, "Manage how long content stays in the cache (expiration)")
+# ---------------------------------------------------------------------------
+
+_CACHING_OPTIMIZED = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+
+
+class _CountingOriginHandler(http.server.BaseHTTPRequestHandler):
+    hits: dict = {}
+
+    def _answer(self, with_body):
+        path = self.path.split("?")[0]
+        _CountingOriginHandler.hits[path] = _CountingOriginHandler.hits.get(path, 0) + 1
+        if path.endswith("/etag") and self.headers.get("If-None-Match") == '"v1"':
+            self.send_response(304)
+            self.send_header("ETag", '"v1"')
+            self.send_header("Cache-Control", "max-age=1")
+            self.end_headers()
+            return
+        body = json.dumps({"n": _CountingOriginHandler.hits[path]}).encode()
+        self.send_response(404 if path.endswith("/missing") else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if path.endswith("/nostore"):
+            self.send_header("Cache-Control", "no-store")
+        if path.endswith("/etag"):
+            self.send_header("ETag", '"v1"')
+            self.send_header("Cache-Control", "max-age=1")
+        self.end_headers()
+        if with_body:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._answer(True)
+
+    def do_HEAD(self):
+        self._answer(False)
+
+    def do_POST(self):
+        self._answer(True)
+
+    def log_message(self, format, *args):
+        pass
+
+
+@pytest.fixture(scope="module")
+def cf_cache_stack(cloudfront):
+    server = http.server.HTTPServer(("127.0.0.1", 0), _CountingOriginHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    suffix = _uuid_mod.uuid4().hex[:10]
+    dist = cloudfront.create_distribution(DistributionConfig={
+        "CallerReference": f"cf-dp-cache-{suffix}",
+        "Comment": "edge cache test distribution",
+        "Enabled": True,
+        "Origins": {"Quantity": 1, "Items": [{
+            "Id": "counting-origin", "DomainName": "127.0.0.1",
+            "CustomOriginConfig": {
+                "HTTPPort": server.server_address[1], "HTTPSPort": 443, "OriginProtocolPolicy": "http-only",
+                "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+                "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5,
+            },
+        }]},
+        "DefaultCacheBehavior": {
+            "TargetOriginId": "counting-origin", "ViewerProtocolPolicy": "allow-all",
+            "CachePolicyId": _CACHING_OPTIMIZED,
+            "AllowedMethods": {"Quantity": 7, "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"],
+                               "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+        },
+        "CacheBehaviors": {"Quantity": 1, "Items": [{
+            "PathPattern": "/off/*", "TargetOriginId": "counting-origin", "ViewerProtocolPolicy": "allow-all",
+            "CachePolicyId": _CACHING_DISABLED,
+        }]},
+    })["Distribution"]
+    try:
+        yield {"host": dist["DomainName"], "id": dist["Id"]}
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def _cached_get(host, path, method="GET"):
+    status, headers, body = _get(host, path, method=method)
+    headers = {k.lower(): v for k, v in headers.items()}
+    return status, headers.get("x-cache"), headers.get("age"), body
+
+
+def test_edge_cache_serves_a_hit_with_age_without_calling_the_origin(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    first = _cached_get(host, "/c/plain")
+    second = _cached_get(host, "/c/plain")
+    time.sleep(1.1)
+    third = _cached_get(host, "/c/plain")
+    assert first[:3] == (200, "Miss from cloudfront", None)
+    assert second[:3] == (200, "Hit from cloudfront", None)
+    assert third[:3] == (200, "Hit from cloudfront", "1")
+    assert second[3] == third[3] == first[3] and _CountingOriginHandler.hits["/c/plain"] == 1
+
+
+def test_edge_cache_head_uses_the_get_object_but_get_never_uses_a_head_object(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    _cached_get(host, "/c/hg")
+    assert _cached_get(host, "/c/hg", method="HEAD")[:2] == (200, "Hit from cloudfront")
+    assert _cached_get(host, "/c/gh", method="HEAD")[1] == "Miss from cloudfront"
+    assert _cached_get(host, "/c/gh", method="HEAD")[1] == "Hit from cloudfront"
+    assert _cached_get(host, "/c/gh")[1] == "Miss from cloudfront"
+    assert _cached_get(host, "/c/gh")[1] == "Hit from cloudfront"
+    assert (_CountingOriginHandler.hits["/c/hg"], _CountingOriginHandler.hits["/c/gh"]) == (1, 2)
+
+
+def test_edge_cache_key_leaves_out_query_strings_the_policy_does_not_include(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    _cached_get(host, "/c/query?a=1")
+    assert _cached_get(host, "/c/query?a=2")[1] == "Hit from cloudfront"
+    assert _CountingOriginHandler.hits["/c/query"] == 1
+
+
+def test_edge_cache_no_store_is_kept_for_the_minimum_ttl(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    _cached_get(host, "/c/nostore")
+    assert _cached_get(host, "/c/nostore")[1] == "Hit from cloudfront"
+    time.sleep(1.2)
+    assert _cached_get(host, "/c/nostore")[1] == "Miss from cloudfront"
+    assert _CountingOriginHandler.hits["/c/nostore"] == 2
+
+
+def test_edge_cache_caching_disabled_and_post_go_to_the_origin(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    _cached_get(host, "/off/x")
+    assert _cached_get(host, "/off/x")[1] == "Miss from cloudfront"
+    _cached_get(host, "/c/post", method="POST")
+    assert _cached_get(host, "/c/post", method="POST")[1] == "Miss from cloudfront"
+    assert (_CountingOriginHandler.hits["/off/x"], _CountingOriginHandler.hits["/c/post"]) == (2, 2)
+
+
+def test_edge_cache_keeps_a_404_for_the_error_caching_minimum_ttl(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    first = _cached_get(host, "/c/missing")
+    again = _cached_get(host, "/c/missing")
+    assert first[:3] == again[:3] == (404, "Error from cloudfront", None)
+    assert again[3] == first[3] and _CountingOriginHandler.hits["/c/missing"] == 1
+
+
+def test_edge_cache_revalidates_an_expired_object_as_a_refresh_hit(cf_cache_stack):
+    host = cf_cache_stack["host"]
+    first = _cached_get(host, "/c/etag")
+    time.sleep(1.2)
+    refreshed = _cached_get(host, "/c/etag")
+    assert refreshed[:2] == (200, "RefreshHit from cloudfront") and refreshed[3] == first[3]
+    assert _CountingOriginHandler.hits["/c/etag"] == 2
+
+
+def test_edge_cache_invalidation_removes_matching_objects(cloudfront, cf_cache_stack):
+    host = cf_cache_stack["host"]
+    _cached_get(host, "/c/inv/a")
+    _cached_get(host, "/c/keep")
+    cloudfront.create_invalidation(DistributionId=cf_cache_stack["id"], InvalidationBatch={
+        "Paths": {"Quantity": 1, "Items": ["/c/inv/*"]}, "CallerReference": _uuid_mod.uuid4().hex})
+    assert _cached_get(host, "/c/inv/a")[1] == "Miss from cloudfront"
+    assert _cached_get(host, "/c/keep")[1] == "Hit from cloudfront"

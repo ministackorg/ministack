@@ -12,6 +12,7 @@ These tests protect persistence round trips and the registry contract.
 """
 import ast
 import importlib
+import json
 from pathlib import Path
 
 import pytest
@@ -1356,6 +1357,141 @@ def test_ecr_legacy_state_uses_parent_repository_region(
         mod.reset()
         set_request_account_id(original_account)
         set_request_region(original_region)
+
+
+def _ecr_registry(method, path, body=b"", query=None):
+    """One registry V2 request in process; a streamed body comes back as bytes."""
+    import asyncio
+
+    from ministack.core.responses import StreamingResponse
+    from ministack.services import ecr
+
+    status, headers, out = asyncio.run(ecr.handle_registry_request(method, path, {}, body, query or {}))
+    if isinstance(out, StreamingResponse):
+        frames = []
+
+        async def send(message):
+            frames.append(message)
+
+        asyncio.run(out.runner(send, None))
+        assert frames[-1]["more_body"] is False
+        out = b"".join(frame.get("body", b"") for frame in frames)
+    return status, headers, out
+
+
+def _ecr_push(repo, layer, tag="v1"):
+    """Push a one-layer image through the registry API; returns (layer digest, config digest)."""
+    import hashlib
+
+    def digest(data):
+        return "sha256:" + hashlib.sha256(data).hexdigest()
+
+    config = json.dumps({"architecture": "amd64", "os": "linux", "rootfs": {"type": "layers"}}).encode()
+    for data in (layer, config):
+        status, _, _ = _ecr_registry("POST", f"/v2/{repo}/blobs/uploads/", data, {"digest": [digest(data)]})
+        assert status == 201
+    manifest = json.dumps({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+                   "size": len(config), "digest": digest(config)},
+        "layers": [{"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                    "size": len(layer), "digest": digest(layer)}],
+    }).encode()
+    status, _, _ = _ecr_registry("PUT", f"/v2/{repo}/manifests/{tag}", manifest)
+    assert status == 201
+    return digest(layer), digest(config)
+
+
+def test_ecr_layer_blobs_are_saved_as_files_and_pulled_after_a_restart(monkeypatch, tmp_path):
+    """ecr.json holds only each blob's size, so a large image does not make a restart parse all of it."""
+    import os
+
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        for repo in ("kept", "dropped"):
+            mod._create_repository({"repositoryName": repo})
+        layer = os.urandom(3 * 1024 * 1024)
+        layer_digest, config_digest = _ecr_push("kept", layer)
+        dropped, _ = _ecr_push("dropped", os.urandom(4096))
+        persistence.save_state("ecr", mod.get_state())
+        assert os.path.getsize(tmp_path / "ecr.json") < 64 * 1024
+        assert (tmp_path / "ecr-blobs" / layer_digest.split(":", 1)[1]).read_bytes() == layer
+
+        # Twice: the second save starts from blobs that are files already.
+        for _ in range(2):
+            mod.reset()
+            mod.load_persisted_state(persistence.load_state("ecr"))
+            status, headers, _ = _ecr_registry("HEAD", f"/v2/kept/blobs/{layer_digest}")
+            assert (status, headers["Content-Length"]) == (200, str(len(layer)))
+            status, headers, body = _ecr_registry("GET", f"/v2/kept/blobs/{layer_digest}")
+            assert (status, headers["Content-Length"], body) == (200, str(len(layer)), layer)
+            assert _ecr_registry("GET", f"/v2/kept/blobs/{config_digest}")[0] == 200
+            status, _, manifest = _ecr_registry("GET", "/v2/kept/manifests/v1")
+            assert json.loads(manifest)["layers"][0]["digest"] == layer_digest
+            _ecr_registry("DELETE", f"/v2/dropped/blobs/{dropped}")
+            persistence.save_state("ecr", mod.get_state())
+
+        assert not (tmp_path / "ecr-blobs" / dropped.split(":", 1)[1]).exists()
+        assert (tmp_path / "ecr-blobs" / layer_digest.split(":", 1)[1]).read_bytes() == layer
+    finally:
+        mod.reset()
+
+
+def test_ecr_state_with_inline_layers_still_loads(monkeypatch, tmp_path):
+    """State saved by an earlier release has every layer inline as base64; the next save moves them to files."""
+    import os
+
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        mod._create_repository({"repositoryName": "legacy"})
+        layer = os.urandom(1024 * 1024)
+        digest, _ = _ecr_push("legacy", layer)
+        persistence.save_state("ecr", dict(mod.get_state(), layer_blobs=mod._layer_blobs))
+        assert os.path.getsize(tmp_path / "ecr.json") > len(layer)
+
+        mod.reset()
+        mod.load_persisted_state(persistence.load_state("ecr"))
+        assert _ecr_registry("GET", f"/v2/legacy/blobs/{digest}")[2] == layer
+        persistence.save_state("ecr", mod.get_state())
+        assert os.path.getsize(tmp_path / "ecr.json") < 64 * 1024
+    finally:
+        mod.reset()
+
+
+def test_ecr_image_archive_reads_layers_from_files(monkeypatch, tmp_path):
+    """Lambda and ECS load a held image from this archive, also after a restart."""
+    import gzip
+    import tarfile
+
+    from ministack.core.responses import get_account_id, get_region
+    from ministack.services import ecr as mod
+
+    monkeypatch.setattr(persistence, "PERSIST_STATE", True)
+    monkeypatch.setattr(persistence, "STATE_DIR", str(tmp_path))
+    mod.reset()
+    try:
+        mod._create_repository({"repositoryName": "run-me"})
+        _ecr_push("run-me", gzip.compress(b"layer-tar"))
+        persistence.save_state("ecr", mod.get_state())
+        mod.reset()
+        mod.load_persisted_state(persistence.load_state("ecr"))
+
+        image = f"{get_account_id()}.dkr.ecr.{get_region()}.amazonaws.com/run-me:v1"
+        archive, _ = mod.held_image_archive(image, "amd64")
+        with archive, tarfile.open(fileobj=archive) as tar:
+            layer = next(n for n in tar.getnames() if n.endswith("/layer.tar"))
+            assert tar.extractfile(layer).read() == b"layer-tar"
+    finally:
+        mod.reset()
 
 
 def test_eks_round_trip():

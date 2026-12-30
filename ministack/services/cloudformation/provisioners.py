@@ -2670,6 +2670,7 @@ def _lambda_create(logical_id, props, stack_name):
             "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
             "LoggingConfig": props.get("LoggingConfig", {"LogFormat": "Text", "LogGroup": f"/aws/lambda/{name}"}),
             "SnapStart": _lambda_svc._snapstart_response(props.get("SnapStart")),
+            "VpcConfig": _lambda_svc._vpc_config_with_id(props.get("VpcConfig")),
             "RevisionId": new_uuid(),
         },
         "code_zip": code_zip,
@@ -2793,6 +2794,7 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
         ),
         "Architectures": new_props.get("Architectures", ["x86_64"]),
         "SnapStart": new_props.get("SnapStart", {"ApplyOn": "None"}),
+        "VpcConfig": new_props.get("VpcConfig"),
     }
     if new_props.get("ImageConfig"):
         config_data["ImageConfig"] = new_props["ImageConfig"]
@@ -2818,6 +2820,9 @@ def _lambda_import(identifier):
 
 def _lambda_delete(physical_id, props):
     _lambda_svc._functions.pop(physical_id, None)
+    # As DeleteFunction: a warm container would otherwise outlive the function.
+    _lambda_svc.invalidate_worker(physical_id, account=get_account_id(), region=get_region())
+    _lambda_svc._pool_kill_function(get_account_id(), physical_id)
     # The function may have held the last reference to a deleted layer version.
     _lambda_svc._sweep_extract_cache()
 
@@ -2901,6 +2906,15 @@ def _validate_iam_role_trust_policy(props):
         raise ValueError(trust_err)
 
 
+def _iam_role_boundary(props, action):
+    """The template's permissions boundary, refused as CreateRole and PutRolePermissionsBoundary refuse it."""
+    boundary = props.get("PermissionsBoundary")
+    error = boundary and _iam._boundary_policy_error(boundary)
+    if error:
+        _rds_raise(error[0], error[2], "AWS::IAM::Role", action)
+    return boundary or None
+
+
 def _iam_role_create(logical_id, props, stack_name):
     _validate_iam_identity_tag_keys("AWS::IAM::Role", props.get("Tags") or [])
     _validate_iam_role_trust_policy(props)
@@ -2920,6 +2934,7 @@ def _iam_role_create(logical_id, props, stack_name):
         "AssumeRolePolicyDocument": assume_doc,
         "Description": props.get("Description", ""),
         "MaxSessionDuration": int(props.get("MaxSessionDuration", 3600)),
+        "PermissionsBoundary": _iam_role_boundary(props, "create"),
         "AttachedPolicies": [],
         "InlinePolicies": {},
         "Tags": [],
@@ -2971,6 +2986,8 @@ def _iam_role_update(physical_id, old_props, new_props, stack_name, logical_id=N
     if replaced is not None:
         return replaced
 
+    if new_props.get("PermissionsBoundary") != old_props.get("PermissionsBoundary"):
+        role["PermissionsBoundary"] = _iam_role_boundary(new_props, "update")
     assume_doc = new_props.get("AssumeRolePolicyDocument", {})
     if isinstance(assume_doc, dict):
         assume_doc = json.dumps(assume_doc)
@@ -12995,9 +13012,12 @@ def _rds_db_cluster_attrs(cluster):
         "Arn": cluster["DBClusterArn"],
         "DBClusterArn": cluster["DBClusterArn"],
         "DBClusterResourceId": cluster["DbClusterResourceId"],
-        "Endpoint.Address": cluster["Endpoint"],
+        # The DNS names the stack created the cluster with: once a member's database runs,
+        # CreateDBInstance points the record's endpoints at it, which must not change the
+        # attributes between a stack's create and its updates.
+        "Endpoint.Address": cluster.get("_CfnEndpoint", cluster["Endpoint"]),
         "Endpoint.Port": str(cluster["Port"]),
-        "ReadEndpoint.Address": cluster["ReaderEndpoint"],
+        "ReadEndpoint.Address": cluster.get("_CfnReaderEndpoint", cluster["ReaderEndpoint"]),
     }
 
 
@@ -13018,6 +13038,8 @@ def _rds_db_cluster_create(logical_id, props, stack_name):
         "DatabaseName": props.get("DatabaseName", ""),
         "Endpoint": f"{cluster_id}.cluster-{suffix}.{get_region()}.rds.amazonaws.com",
         "ReaderEndpoint": f"{cluster_id}.cluster-ro-{suffix}.{get_region()}.rds.amazonaws.com",
+        "_CfnEndpoint": f"{cluster_id}.cluster-{suffix}.{get_region()}.rds.amazonaws.com",
+        "_CfnReaderEndpoint": f"{cluster_id}.cluster-ro-{suffix}.{get_region()}.rds.amazonaws.com",
         "MultiAZ": props.get("MultiAZ", False),
         "AvailabilityZones": [f"{get_region()}a", f"{get_region()}b", f"{get_region()}c"],
         "DBClusterMembers": [],
@@ -13057,7 +13079,10 @@ def _rds_db_cluster_update(physical_id, old_props, new_props, stack_name, logica
 
 
 def _rds_db_cluster_delete(physical_id, props):
-    _rds._clusters.pop(physical_id, None)
+    cluster = _rds._clusters.pop(physical_id, None)
+    if cluster and any(cluster.get(f) for f in ("_shared_container_id", "_shared_endpoint", "_shared_volume_name")):
+        # The database a member started belongs to the cluster.
+        _rds._remove_cluster_shared_resources(physical_id, cluster)
 
 
 def _rds_db_cluster_snapshot(physical_id, props):
@@ -13143,17 +13168,62 @@ def _rds_db_instance_attrs(instance):
     }
 
 
+def _rds_aurora_member_create(db_id, props, parent):
+    """Create an Aurora cluster member through CreateDBInstance and wait for it.
+
+    CloudFormation completes a DBInstance once it is available, with the
+    cluster's database running behind it. CreateDBInstance owns starting that
+    database, so the member comes from it; the template's own settings are
+    applied afterwards (`_rds_db_instance_create`).
+    """
+    params = {
+        "DBInstanceIdentifier": db_id,
+        "DBClusterIdentifier": props["DBClusterIdentifier"],
+        "DBInstanceClass": props.get("DBInstanceClass", "db.t3.micro"),
+        "Engine": props.get("Engine") or parent.get("Engine", "aurora-postgresql"),
+    }
+    if props.get("EngineVersion"):
+        params["EngineVersion"] = props["EngineVersion"]
+    if props.get("PromotionTier") is not None:
+        params["PromotionTier"] = str(props["PromotionTier"])
+    _rds_call(_rds._create_db_instance, params, "AWS::RDS::DBInstance", "create")
+    # A cold image cache makes the first member wait for the database image to pull.
+    deadline = time.time() + _RDS_MEMBER_AVAILABLE_TIMEOUT
+    while True:
+        status = (_rds._instances.get(db_id) or {}).get("DBInstanceStatus")
+        if status == "available":
+            return
+        if status in (None, "failed") or time.time() > deadline:
+            _rds._delete_db_instance({"DBInstanceIdentifier": db_id, "SkipFinalSnapshot": "true"})
+            raise ValueError(
+                f"AWS::RDS::DBInstance {db_id} did not become available (status {status or 'missing'})")
+        time.sleep(0.2)
+
+
+# Aurora engines whose members run a database CreateDBInstance can start.
+_RDS_AURORA_ENGINES = ("aurora-postgresql", "aurora-mysql")
+_RDS_MEMBER_AVAILABLE_TIMEOUT = 900
+
+
 def _rds_db_instance_create(logical_id, props, stack_name):
     """Provision an AWS::RDS::DBInstance.
 
-    Writes the instance record directly into rds._instances with the same
-    shape `CreateDBInstance` produces, but does NOT spawn the Docker DB
-    container (CFN provisioning is metadata-only; real DB connectivity
-    happens via the CLI / SDK path which already handles container spawn).
+    An Aurora cluster member is created by CreateDBInstance, which starts the
+    cluster's database (nothing runs SQL for the Data API otherwise). Any other
+    instance gets the same record shape written directly into rds._instances,
+    without a database container: CFN provisioning is metadata-only there, and
+    real connectivity happens via the CLI / SDK path.
     """
     db_id = props.get("DBInstanceIdentifier") or _physical_name(
         stack_name, logical_id, lowercase=True, max_len=63
     )
+    parent = _rds._clusters.get(props.get("DBClusterIdentifier") or "")
+    if parent and parent.get("Engine") in _RDS_AURORA_ENGINES:
+        _rds_aurora_member_create(db_id, props, parent)
+        instance = _rds._instances[db_id]
+        instance.update(_rds_db_instance_fields(props))
+        instance["TagList"] = props.get("Tags", [])
+        return db_id, _rds_db_instance_attrs(instance)
     master_user = props.get("MasterUsername", "admin")
     master_pass = props.get("MasterUserPassword", "password")
     db_name = props.get("DBName", "")
@@ -13258,6 +13328,13 @@ def _rds_db_instance_snapshot(physical_id, props):
 
 
 def _rds_db_instance_delete(physical_id, props):
+    instance = _rds._instances.get(physical_id)
+    if instance and instance.get("_docker_container_id"):
+        # DeleteDBInstance stops the cluster's database with its last member.
+        _rds_call(_rds._delete_db_instance,
+                  {"DBInstanceIdentifier": physical_id, "SkipFinalSnapshot": "true"},
+                  "AWS::RDS::DBInstance", "delete")
+        return
     instance = _rds._instances.pop(physical_id, None)
     if instance:
         cluster_id = instance.get("DBClusterIdentifier")
