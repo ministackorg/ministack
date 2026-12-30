@@ -1509,7 +1509,7 @@ def test_sfn_aws_sdk_lambda_write_actions_and_pascal_outputs(sfn_sync, lam):
     }
     # This dispatch test uses an uncreated subnet. Lambda cannot resolve its
     # VPC, so the response has the empty read-only VpcId field.
-    response_vpc_config = {**vpc_config, "VpcId": ""}
+    response_vpc_config = {**vpc_config, "VpcId": "", "Ipv6AllowedForDualStack": False}
     create_zip = _make_zip_b64("def handler(e, c): return {'version': 1}")
     update_zip = _make_zip_b64("def handler(e, c): return {'version': 2}")
     sm_arn = None

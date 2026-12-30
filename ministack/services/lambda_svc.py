@@ -1848,6 +1848,7 @@ def _vpc_config_with_id(request_config: dict | None) -> dict:
     # An unknown or mixed-VPC subnet set must not claim a VPC. AWS validates
     # these inputs; MiniStack currently accepts them, so leave VpcId empty.
     config["VpcId"] = vpc_ids.pop() if all_found and len(vpc_ids) == 1 else ""
+    config.setdefault("Ipv6AllowedForDualStack", False)
     return config
 
 

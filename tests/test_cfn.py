@@ -6140,6 +6140,7 @@ def test_cfn_lambda_vpc_config(cfn, lam):
         assert vpc["SecurityGroupIds"] == [ids[g] for g in groups]
         assert vpc["SubnetIds"] == ([ids["Subnet"]] if groups else [])
         assert vpc["VpcId"] == (ids["Vpc"] if groups else "")
+        assert vpc["Ipv6AllowedForDualStack"] is False
 
     cfn.create_stack(StackName=name, TemplateBody=template(["One"]))
     try:
