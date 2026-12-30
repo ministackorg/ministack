@@ -2670,6 +2670,7 @@ def _lambda_create(logical_id, props, stack_name):
             "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
             "LoggingConfig": props.get("LoggingConfig", {"LogFormat": "Text", "LogGroup": f"/aws/lambda/{name}"}),
             "SnapStart": _lambda_svc._snapstart_response(props.get("SnapStart")),
+            "VpcConfig": _lambda_svc._vpc_config_with_id(props.get("VpcConfig")),
             "RevisionId": new_uuid(),
         },
         "code_zip": code_zip,
@@ -2793,6 +2794,7 @@ def _lambda_update(physical_id, old_props, new_props, stack_name, logical_id=Non
         ),
         "Architectures": new_props.get("Architectures", ["x86_64"]),
         "SnapStart": new_props.get("SnapStart", {"ApplyOn": "None"}),
+        "VpcConfig": new_props.get("VpcConfig"),
     }
     if new_props.get("ImageConfig"):
         config_data["ImageConfig"] = new_props["ImageConfig"]
@@ -2818,6 +2820,9 @@ def _lambda_import(identifier):
 
 def _lambda_delete(physical_id, props):
     _lambda_svc._functions.pop(physical_id, None)
+    # As DeleteFunction: a warm container would otherwise outlive the function.
+    _lambda_svc.invalidate_worker(physical_id, account=get_account_id(), region=get_region())
+    _lambda_svc._pool_kill_function(get_account_id(), physical_id)
     # The function may have held the last reference to a deleted layer version.
     _lambda_svc._sweep_extract_cache()
 
