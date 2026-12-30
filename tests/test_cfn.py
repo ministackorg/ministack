@@ -6107,6 +6107,66 @@ def test_cfn_lambda_url_uses_function_url_state(cfn, lam):
     )["FunctionUrlConfigs"] == []
 
 
+def test_cfn_lambda_vpc_config(cfn, lam):
+    """A template's VpcConfig reaches the function on create, change and removal."""
+    name = f"cfn-lambda-vpc-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(groups):
+        function = {"FunctionName": name, "Runtime": "python3.12", "Handler": "index.handler",
+                    "Role": "arn:aws:iam::000000000000:role/lambda-role",
+                    "Code": {"ZipFile": "def handler(event, context):\n    return 1\n"}}
+        if groups:
+            function["VpcConfig"] = {"SubnetIds": [{"Ref": "Subnet"}],
+                                     "SecurityGroupIds": [{"Fn::GetAtt": [g, "GroupId"]} for g in groups]}
+        group = {"Type": "AWS::EC2::SecurityGroup",
+                 "Properties": {"GroupDescription": "test", "VpcId": {"Ref": "Vpc"}}}
+        return json.dumps({
+            "Resources": {
+                "Vpc": {"Type": "AWS::EC2::VPC", "Properties": {"CidrBlock": "10.61.0.0/16"}},
+                "Subnet": {"Type": "AWS::EC2::Subnet",
+                           "Properties": {"VpcId": {"Ref": "Vpc"}, "CidrBlock": "10.61.1.0/24"}},
+                "One": group, "Two": group,
+                "Function": {"Type": "AWS::Lambda::Function", "Properties": function},
+            },
+            "Outputs": {"Vpc": {"Value": {"Ref": "Vpc"}}, "Subnet": {"Value": {"Ref": "Subnet"}},
+                        "One": {"Value": {"Fn::GetAtt": ["One", "GroupId"]}},
+                        "Two": {"Value": {"Fn::GetAtt": ["Two", "GroupId"]}}},
+        })
+
+    def check(stack, groups):
+        assert stack["StackStatus"].endswith("_COMPLETE"), stack.get("StackStatusReason")
+        ids = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
+        vpc = lam.get_function_configuration(FunctionName=name)["VpcConfig"]
+        assert vpc["SecurityGroupIds"] == [ids[g] for g in groups]
+        assert vpc["SubnetIds"] == ([ids["Subnet"]] if groups else [])
+        assert vpc["VpcId"] == (ids["Vpc"] if groups else "")
+
+    cfn.create_stack(StackName=name, TemplateBody=template(["One"]))
+    try:
+        check(_wait_stack(cfn, name), ["One"])
+        for groups in (["One", "Two"], []):
+            cfn.update_stack(StackName=name, TemplateBody=template(groups))
+            check(_wait_stack(cfn, name), groups)
+    finally:
+        cfn.delete_stack(StackName=name)
+        _wait_stack(cfn, name)
+
+
+def test_cfn_lambda_delete_stops_its_containers(monkeypatch):
+    from ministack.core.responses import get_account_id
+    from ministack.services import lambda_svc as _lam
+    from ministack.services.cloudformation import provisioners
+
+    monkeypatch.setattr(_lam, "_functions", _lam.AccountRegionScopedDict())
+    killed = []
+    monkeypatch.setattr(_lam, "_pool_kill_function", lambda account, name, *a: killed.append((account, name)))
+    props = {"FunctionName": "gone", "Code": {"ZipFile": "def handler(event, context):\n    return 1\n"}}
+    provisioners._lambda_create("gone", props, "stack")
+    killed.clear()
+    provisioners._lambda_delete("gone", props)
+    assert killed == [(get_account_id(), "gone")]
+
+
 def test_cfn_lambda_image_package_type(cfn, lam):
     """AWS::Lambda::Function with PackageType=Image is created as an image, not a Zip."""
     suffix = _uuid_mod.uuid4().hex[:8]
