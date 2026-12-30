@@ -9,16 +9,19 @@ import asyncio
 import base64
 import copy
 import hashlib
+import io
 import json
 import logging
 import os
 import re
 import time
 
+from ministack.core import persistence
 from ministack.core.arn import ArnParseError, parse_arn
 from ministack.core.responses import (
     AccountRegionScopedDict,
     AccountScopedDict,
+    StreamingResponse,
     error_response_json,
     get_account_id,
     get_region,
@@ -38,7 +41,8 @@ _images = AccountRegionScopedDict()
 _lifecycle_policies = AccountRegionScopedDict()
 _repo_policies = AccountRegionScopedDict()
 # Docker Registry HTTP API V2 backing storage.
-# _layer_blobs[repo] = {digest: bytes}     — finalised layer + config bytes addressable by digest.
+# _layer_blobs[repo] = {digest: bytes}     — finalised layer + config bytes addressable by digest
+#                                            (a _DiskBlob when restored from saved state).
 # _manifest_blobs[repo] = {digest: bytes}  — raw manifest bytes addressable by digest (for HEAD/GET by digest).
 # _uploads[repo] = {upload_uuid: bytearray} — in-flight chunked uploads (cleared on PUT).
 _layer_blobs = AccountRegionScopedDict()
@@ -58,7 +62,7 @@ def get_state():
         "images": copy.deepcopy(_images),
         "lifecycle_policies": copy.deepcopy(_lifecycle_policies),
         "repo_policies": copy.deepcopy(_repo_policies),
-        "layer_blobs": copy.deepcopy(_layer_blobs),
+        "layer_blobs": _save_layer_blobs(),
         "manifest_blobs": copy.deepcopy(_manifest_blobs),
         "pull_through_cache_rules": copy.deepcopy(_ptc_rules),
         "registry_policies": copy.deepcopy(_registry_policies),
@@ -109,6 +113,82 @@ def _restore_state(data):
         _restore_repository_child_store(
             store, data.get(key, {}), legacy_repo_regions
         )
+    for scoped_key, blobs in _layer_blobs._data.items():
+        _layer_blobs._data[scoped_key] = _restored_layer_blobs(blobs)
+
+
+# Saved layer and config blobs are files named by their sha256 under ${STATE_DIR}/ecr-blobs, as Lambda keeps its
+# code zips; ecr.json holds only {digest: size}. Inline, an image made ecr.json larger than itself, and a restart
+# parsed all of it at once.
+
+class _DiskBlob:
+    """A blob held in a file; ``len()`` is its size in bytes."""
+
+    def __init__(self, path, size):
+        self.path = path
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+
+def _blob_path(digest):
+    return os.path.join(persistence.STATE_DIR, "ecr-blobs", digest.split(":", 1)[1])
+
+
+def _save_layer_blobs():
+    """Write every held blob to its file, remove the files no repository holds, and return {digest: size}."""
+    state = AccountRegionScopedDict()
+    held = set()
+    for scoped_key, blobs in _layer_blobs._data.items():
+        state._data[scoped_key] = {digest: len(blob) for digest, blob in blobs.items()}
+        for digest, blob in blobs.items():
+            path = _blob_path(digest)
+            held.add(os.path.basename(path))
+            if isinstance(blob, _DiskBlob) or os.path.exists(path):
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path + ".tmp", "wb") as f:
+                f.write(blob)
+            os.replace(path + ".tmp", path)
+    directory = os.path.join(persistence.STATE_DIR, "ecr-blobs")
+    for name in os.listdir(directory) if os.path.isdir(directory) else ():
+        if name not in held:
+            try:
+                os.remove(os.path.join(directory, name))
+            except OSError as e:
+                logger.warning("ECR persistence: failed to remove blob %s: %s", name, e)
+    return state
+
+
+def _restored_layer_blobs(blobs):
+    restored = {}
+    for digest, value in blobs.items():
+        if not isinstance(value, int):  # inline, as earlier releases saved it
+            restored[digest] = value
+        elif os.path.isfile(_blob_path(digest)):
+            restored[digest] = _DiskBlob(_blob_path(digest), value)
+        else:
+            logger.error("ECR persistence: blob %s missing at %s", digest, _blob_path(digest))
+    return restored
+
+
+def _open_blob(blob):
+    return open(blob.path, "rb") if isinstance(blob, _DiskBlob) else io.BytesIO(blob)
+
+
+def _blob_body(blob):
+    """A response body for *blob*; a file is sent in chunks, never read whole."""
+    if not isinstance(blob, _DiskBlob):
+        return blob
+
+    async def runner(send, _receive):
+        with _open_blob(blob) as f:
+            while chunk := await asyncio.to_thread(f.read, 1 << 20):
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    return StreamingResponse(runner)
 
 
 def _restore_repository_child_store(store, restored, legacy_repo_regions):
@@ -1225,7 +1305,7 @@ def _v2_get_blob(name, digest):
             "Docker-Content-Digest": digest,
             "Content-Type": "application/octet-stream",
         },
-        blob,
+        _blob_body(blob),
     )
 
 
@@ -1359,13 +1439,14 @@ def held_image_archive(image, architecture):
         config_digest = manifest["config"]["digest"]
         if not _DIGEST_RE.fullmatch(config_digest):
             return None
-        config = blobs[config_digest]
+        with _open_blob(blobs[config_digest]) as f:
+            config = f.read()
         layers = []
         for layer in manifest.get("layers", []):
             if "zstd" in layer.get("mediaType", ""):
                 return None
             layers.append(blobs[layer["digest"]])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OSError):
         return None
 
     tag = None if "@" in image.rsplit("/", 1)[-1] else image if ":" in image.rsplit("/", 1)[-1] else f"{image}:latest"
@@ -1381,8 +1462,11 @@ def held_image_archive(image, architecture):
             add(config_name, io.BytesIO(config), len(config))
             layer_names = []
             for data in layers:
-                with tempfile.TemporaryFile() as inflated:
-                    source = gzip.GzipFile(fileobj=io.BytesIO(data)) if data[:2] == b"\x1f\x8b" else io.BytesIO(data)
+                with tempfile.TemporaryFile() as inflated, _open_blob(data) as source:
+                    gzipped = source.read(2) == b"\x1f\x8b"
+                    source.seek(0)
+                    if gzipped:
+                        source = gzip.GzipFile(fileobj=source)
                     hasher = hashlib.sha256()
                     while chunk := source.read(1 << 20):
                         hasher.update(chunk)
