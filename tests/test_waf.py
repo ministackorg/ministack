@@ -1244,3 +1244,91 @@ def test_waf_ip_set_update_validates_addresses_against_the_stored_version(wafv2)
             "192.0.2.0/24"]
     finally:
         wafv2.delete_ip_set(Name=name, Scope="REGIONAL", Id=created["Id"], LockToken=created["LockToken"])
+
+
+_VISIBILITY = {"SampledRequestsEnabled": False, "CloudWatchMetricsEnabled": False, "MetricName": "m"}
+_NAMED_RESOURCES = {
+    "ip_set": {"IPAddressVersion": "IPV4", "Addresses": []},
+    "regex_pattern_set": {"RegularExpressionList": [{"RegexString": "^a$"}]},
+    "rule_group": {"Capacity": 1, "Rules": [], "VisibilityConfig": _VISIBILITY},
+    "web_acl": {"DefaultAction": {"Allow": {}}, "Rules": [], "VisibilityConfig": _VISIBILITY},
+}
+
+
+@pytest.mark.auth_contract
+@pytest.mark.parametrize("resource", list(_NAMED_RESOURCES))
+def test_waf_identity_policy_on_the_resource_arn(auth_enabled, iam_user, wafv2, resource):
+    """A policy on one resource's ARN allows that resource, not another name or another type of the same name."""
+    name = f"auth-waf-{_uuid_mod.uuid4().hex[:8]}"
+    keys = [(resource, name), (resource, f"{name}-other")]
+    keys += [(other, name) for other in _NAMED_RESOURCES if other != resource]
+    created = {}
+    try:
+        for kind, resource_name in keys:
+            created[kind, resource_name] = getattr(wafv2, f"create_{kind}")(
+                Name=resource_name, Scope="REGIONAL", **_NAMED_RESOURCES[kind])["Summary"]
+        user = iam_user(policy={"Version": "2012-10-17", "Statement": [
+            {"Effect": "Allow", "Action": "wafv2:*", "Resource": created[resource, name]["ARN"]}]}).client("wafv2")
+        answers = {}
+        for (kind, resource_name), summary in created.items():
+            try:
+                getattr(user, f"get_{kind}")(Name=resource_name, Scope="REGIONAL", Id=summary["Id"])
+                answers[kind, resource_name] = "allowed"
+            except ClientError as exc:
+                answers[kind, resource_name] = exc.response["Error"]["Code"]
+    finally:
+        for (kind, resource_name), summary in created.items():
+            getattr(wafv2, f"delete_{kind}")(
+                Name=resource_name, Scope="REGIONAL", Id=summary["Id"], LockToken=summary["LockToken"])
+    refused = "AccessDeniedException" if auth_enabled else "allowed"
+    assert answers == {key: "allowed" if key == (resource, name) else refused for key in keys}
+
+
+@pytest.mark.parametrize("resource", list(_NAMED_RESOURCES))
+def test_waf_name_of_another_resource_is_nonexistent(wafv2, resource):
+    """An Id sent with a Name that is not its own finds nothing, as captured on AWS (2027-01-01)."""
+    name = f"waf-name-{_uuid_mod.uuid4().hex[:8]}"
+    settings = _NAMED_RESOURCES[resource]
+    summary = getattr(wafv2, f"create_{resource}")(Name=name, Scope="REGIONAL", **settings)["Summary"]
+    named = {"Scope": "REGIONAL", "Id": summary["Id"]}
+    try:
+        changes = {k: v for k, v in settings.items() if k not in ("IPAddressVersion", "Capacity")}
+        for verb, arguments in (("get", {}), ("update", {**changes, "LockToken": summary["LockToken"]}),
+                                ("delete", {"LockToken": summary["LockToken"]})):
+            with pytest.raises(ClientError) as exc:
+                getattr(wafv2, f"{verb}_{resource}")(Name=f"{name}-other", **named, **arguments)
+            assert exc.value.response["Error"]["Code"] == "WAFNonexistentItemException"
+        assert getattr(wafv2, f"get_{resource}")(Name=name, **named)["LockToken"] == summary["LockToken"]
+    finally:
+        getattr(wafv2, f"delete_{resource}")(Name=name, LockToken=summary["LockToken"], **named)
+
+
+@pytest.mark.parametrize("resource", list(_NAMED_RESOURCES))
+@pytest.mark.parametrize("scope,other_scope", [("REGIONAL", "CLOUDFRONT"), ("CLOUDFRONT", "REGIONAL")])
+def test_waf_resource_of_the_other_scope_is_nonexistent(wafv2, resource, scope, other_scope):
+    """Both scopes share us-east-1, but an Id of one is not found in the other, as captured on AWS (2027-01-01);
+    a REGIONAL Id in CLOUDFRONT with GetIPSet only."""
+    name = f"waf-scope-{_uuid_mod.uuid4().hex[:8]}"
+    summary = getattr(wafv2, f"create_{resource}")(Name=name, Scope=scope, **_NAMED_RESOURCES[resource])["Summary"]
+    try:
+        for verb, arguments in (("get", {}), ("delete", {"LockToken": summary["LockToken"]})):
+            with pytest.raises(ClientError) as exc:
+                getattr(wafv2, f"{verb}_{resource}")(Name=name, Scope=other_scope, Id=summary["Id"], **arguments)
+            assert exc.value.response["Error"]["Code"] == "WAFNonexistentItemException"
+    finally:
+        getattr(wafv2, f"delete_{resource}")(
+            Name=name, Scope=scope, Id=summary["Id"], LockToken=summary["LockToken"])
+
+
+@pytest.mark.parametrize("resource", ["rule_group", "web_acl"])
+@pytest.mark.parametrize("scope", ["REGIONAL", "CLOUDFRONT"])
+def test_waf_get_by_arn_ignores_the_name(wafv2, resource, scope):
+    """AWS returns the resource of the ARN when another Name is sent with it, captured for REGIONAL (2027-01-01)."""
+    name = f"waf-arn-{_uuid_mod.uuid4().hex[:8]}"
+    summary = getattr(wafv2, f"create_{resource}")(Name=name, Scope=scope, **_NAMED_RESOURCES[resource])["Summary"]
+    try:
+        answer = getattr(wafv2, f"get_{resource}")(ARN=summary["ARN"], Id=summary["Id"], Name=f"{name}-other")
+        assert answer["LockToken"] == summary["LockToken"]
+    finally:
+        getattr(wafv2, f"delete_{resource}")(
+            Name=name, Scope=scope, Id=summary["Id"], LockToken=summary["LockToken"])

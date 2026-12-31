@@ -4174,6 +4174,34 @@ class TestExtractResourceArn:
         assert self._arn("monitoring", body=body) == (
             "arn:aws:cloudwatch:us-east-1:000000000000:alarm:cpu-high")
 
+    def _wafv2_arn(self, action, **params):
+        from ministack.core.iam_actions import extract_resource_arn
+        return extract_resource_arn(
+            "wafv2", "POST", "/", {"x-amz-target": f"AWSWAF_20190729.{action}"},
+            json.dumps(params).encode(), {}, self.REGION, self.ACCOUNT,
+        )
+
+    @pytest.mark.parametrize("operation_suffix,resource_type", [
+        ("IPSet", "ipset"), ("RegexPatternSet", "regexpatternset"),
+        ("RuleGroup", "rulegroup"), ("WebACL", "webacl"),
+    ])
+    @pytest.mark.parametrize("scope,segment", [("REGIONAL", "regional"), ("CLOUDFRONT", "global")])
+    def test_wafv2_resource_type_and_id(self, operation_suffix, resource_type, scope, segment):
+        prefix = f"arn:aws:wafv2:us-east-1:000000000000:{segment}/{resource_type}/app"
+        for verb in ("Get", "Update", "Delete"):
+            assert self._wafv2_arn(f"{verb}{operation_suffix}", Name="app", Scope=scope, Id="1234") == f"{prefix}/1234"
+        assert self._wafv2_arn(f"Get{operation_suffix}", Name="app", Scope=scope.lower(), Id="1234") == f"{prefix}/1234"
+        assert self._wafv2_arn(f"Create{operation_suffix}", Name="app", Scope=scope) == f"{prefix}/*"
+        assert self._wafv2_arn(f"Create{operation_suffix}", Name="app", Scope=scope, Id="1234") == f"{prefix}/*"
+
+    def test_wafv2_unknown_scope_is_checked_as_regional(self):
+        assert self._wafv2_arn("GetIPSet", Name="app", Scope="global", Id="1234") == (
+            "arn:aws:wafv2:us-east-1:000000000000:regional/ipset/app/1234")
+
+    def test_wafv2_managed_rule_group_is_checked_as_any_managed_rule_set(self):
+        assert self._wafv2_arn("DescribeManagedRuleGroup", VendorName="AWS", Name="AWSManagedRulesCommonRuleSet",
+                               Scope="REGIONAL") == "arn:aws:wafv2:us-east-1:000000000000:regional/managedruleset/*/*"
+
 
 @pytest.mark.parametrize("policy_mode", ("exact", "explicit-deny", "action-only"))
 def test_ssm_parameter_tag_actions_enforce_exact_resource_and_preserve_denied_tags(

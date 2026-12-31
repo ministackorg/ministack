@@ -21,6 +21,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 - **Cognito — `USER_AUTH` with MFA turned on** — a user who turned on optional MFA was still offered `EMAIL_OTP`, which skipped it. They are now offered only the password factors, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
 - **Cognito — one-time `USER_AUTH` sessions** — two simultaneous answers could both sign in, and a password proof could be repeated. A session now works once, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
 - **Cognito — `ListWebAuthnCredentials` without transports** — a passkey registered with none now has no `AuthenticatorTransports`, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+- **WAFv2 — IAM resource ARNs** — with `AUTH=true` calls that name an IP set, regex pattern set or rule group and send no `ARN` were checked against a web ACL ARN, and reading, updating or deleting a web ACL by name against an ARN without its ID, so a policy on the resource's ARN denied them. They are now checked against the resource's own type, name and ID, and a create against `<name>/*`. `DescribeManagedRuleGroup` is checked against `managedruleset/*/*`. Without an `ARN`, an ID sent with a name that is not its own, or a CLOUDFRONT ID sent as REGIONAL, answers `WAFNonexistentItemException` (us-east-1, 2027-01-01). A REGIONAL ID sent as CLOUDFRONT does too, captured for `GetIPSet` only.
 
 ## [1.6.6] — 2026-12-30
 
