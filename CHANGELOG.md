@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge — invalid schedules** — `PutRule` accepted schedules AWS refuses, such as `cron(0 25 * * ? *)`, and that rule then stopped every scheduled rule after it. `PutRule` and `AWS::Events::Rule` now refuse them, and `PutRule` one without a schedule or pattern, with AWS's errors (us-east-1, 2026-12-31). Rules already saved are skipped. Contributed by @jankreimeier.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added

@@ -28238,6 +28238,20 @@ def test_cfn_events_rule_move_to_a_missing_bus_rolls_back(cfn, eb, sqs):
         sqs.delete_queue(QueueUrl=url)
 
 
+def test_cfn_events_rule_with_an_invalid_schedule_fails(cfn, eb):
+    """The stack fails with PutRule's message and leaves no rule behind."""
+    name = f"cfn-rule-schedule-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=json.dumps({"Resources": {"Rule": {
+        "Type": "AWS::Events::Rule", "Properties": {"Name": name, "ScheduleExpression": "cron(0 25 * * ? *)"}}}}))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        assert "Parameter ScheduleExpression is not valid." in _stack_event_reasons(cfn, name)
+        with pytest.raises(ClientError):
+            eb.describe_rule(Name=name)
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
 def test_cfn_events_rule_tags_apply_on_create_and_update(cfn, eb):
     """Tags update with no interruption per the resource reference: the
     template's tags are on the rule after create, a changed value and a new

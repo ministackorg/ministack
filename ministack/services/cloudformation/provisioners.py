@@ -4172,6 +4172,8 @@ def _eb_rule_create(logical_id, props, stack_name):
     for resp in (*map(_eb._validate_target_arn, targets), _eb._validate_event_bus_targets(bus, targets)):
         if resp:
             raise ValueError(f"AWS::Events::Rule PutTargets failed: {resp[2]!r}")
+    if not _eb._validate_schedule_expression(props.get("ScheduleExpression", "")):
+        raise ValueError("AWS::Events::Rule: Parameter ScheduleExpression is not valid.")
 
     _eb._rules[key] = {
         "Name": name,
