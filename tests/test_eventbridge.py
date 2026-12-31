@@ -2768,6 +2768,19 @@ def test_put_rule_refuses_an_empty_or_long_schedule(params, message):
     assert (status, json.loads(body)["message"]) == (400, message)
 
 
+def test_null_schedule_counts_as_none(isolated_scheduler):
+    """A null ScheduleExpression is accepted next to a pattern, and one saved before doesn't stop the ticker."""
+    _eb._ensure_default_bus()
+    rule = {"Name": "null-schedule", "EventPattern": '{"source": ["x"]}', "ScheduleExpression": None}
+    assert _eb._put_rule(rule)[0] == 200
+    assert _eb._rules["default|null-schedule"]["ScheduleExpression"] == ""
+    _eb._rules["default|null-schedule"]["ScheduleExpression"] = None
+    _seed_rule()
+    _eb._rule_last_fired[_STATE_KEY] = _eb._now_ts() - 120
+    _eb._tick_scheduled_rules()
+    isolated_scheduler.assert_called_once()
+
+
 def test_scheduler_no_error_without_targets(isolated_scheduler):
     """A rule with no targets must not raise; just skip dispatch."""
     _seed_rule()

@@ -526,7 +526,7 @@ def _put_rule(data):
     if bus not in _event_buses:
         return error_response_json("ResourceNotFoundException", f"Event bus {bus} does not exist.", 400)
 
-    schedule = data.get("ScheduleExpression", "")
+    schedule = data.get("ScheduleExpression") or ""
     if not schedule and not data.get("EventPattern"):
         return error_response_json(
             "ValidationException", "Parameter(s) EventPattern or ScheduleExpression must be specified.", 400)
@@ -4997,7 +4997,7 @@ def _tick_scheduled_rules():
     for (account_id, region, rule_key), rule in list(_rules._data.items()):
         if rule.get("State") != "ENABLED":
             continue
-        schedule = rule.get("ScheduleExpression", "")
+        schedule = rule.get("ScheduleExpression") or ""
         state_key = (account_id, region, rule_key)
 
         interval = _parse_rate_seconds(schedule)
