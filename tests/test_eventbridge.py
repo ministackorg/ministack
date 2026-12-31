@@ -2869,6 +2869,13 @@ def test_restart_keeps_the_schedule(rule_clock, expression, before, after):
     assert rule_clock.runs(4, 13) == after
 
 
+def test_rule_with_a_null_schedule_is_accepted(isolated_scheduler):
+    _eb._ensure_default_bus()
+    rule = {"Name": "unit-test-rule", "EventPattern": '{"source": ["x"]}', "ScheduleExpression": None}
+    assert _eb._put_rule(rule)[0] == 200
+    assert _eb._enable_rule(rule)[0] == 200
+
+
 # -- EventBridge → FIFO SQS target requires MessageGroupId --------------
 
 

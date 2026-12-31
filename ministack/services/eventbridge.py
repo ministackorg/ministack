@@ -529,7 +529,7 @@ def _restart_schedule_if_changed(key, old, schedule):
     """A new or changed schedule starts over: rate() runs at the next tick, cron() at its next time. A cron() rule
     that was disabled does not make up for missed runs either. The same schedule sent again changes nothing.
     Captured on AWS (us-east-1, 2026-12-31)."""
-    is_cron = schedule.startswith("cron(")
+    is_cron = (schedule or "").startswith("cron(")
     if schedule == old.get("ScheduleExpression") and not (is_cron and old.get("State") != "ENABLED"):
         return
     state_key = (get_account_id(), get_region(), key)
