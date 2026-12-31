@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge — when scheduled rules run** — a new `rate()` rule waited a full interval, and a changed, re-enabled or recreated `cron()` rule ran at once if one of its times had passed. A new or changed `rate()` now runs right away and `cron()` waits for its next time, as on AWS (us-east-1, 2026-12-31). A restart keeps the last run of `rate()` rules. Contributed by @jankreimeier.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added
