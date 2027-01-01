@@ -54,14 +54,23 @@ def sample(artifacts, mode):
 
 def calibrate(samples):
     by_file = defaultdict(list)
-    rates = []
-    for counts, times in samples.values():
-        rates.append(times.total() / counts.total())
+    for _, times in samples.values():
         for path, duration in times.items():
             by_file[path].append(duration)
+
+    # A new or rarely selected file must not skew either its own weight or
+    # the fallback rate for every other new file.
+    supported = {path: values for path, values in by_file.items() if len(values) >= MIN_SAMPLES}
+    if not supported:
+        return None
+    rates = []
+    for counts, times in samples.values():
+        files = counts.keys() & supported.keys()
+        if files:
+            rates.append(sum(times[f] for f in files) / sum(counts[f] for f in files))
     return {
         "run_ids": list(samples),
-        "seconds": {f: max(0.01, round(median(v), 2)) for f, v in sorted(by_file.items())},
+        "seconds": {f: max(0.01, round(median(v), 2)) for f, v in sorted(supported.items())},
         "seconds_per_test": max(0.01, round(median(rates), 3)),
     }
 
@@ -72,6 +81,9 @@ def evaluate(mode, samples):
         return None
     candidate = calibrate(samples)
     counts, _ = next(iter(samples.values()))
+    if not candidate or counts.keys().isdisjoint(candidate["seconds"]):
+        print(f"- {mode}: no current file has {MIN_SAMPLES} samples. No change.")
+        return None
     weights = selector.file_weights(counts, candidate)
 
     def estimate(snapshot):

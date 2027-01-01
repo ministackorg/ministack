@@ -142,11 +142,14 @@ jobs:
           fi
 
       - name: Summarize shard durations
+        id: timings
+        continue-on-error: true
         if: github.event_name == 'push' && steps.shard.outputs.files != ''
         run: python scripts/shard_timings.py shard.xml
 
       - name: Upload per-file durations
-        if: github.event_name == 'push' && steps.shard.outputs.files != ''
+        if: steps.timings.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: timings-${{ matrix.mode }}-${{ matrix.shard_index }}
@@ -316,11 +319,14 @@ jobs:
               -o junit_family=xunit1 --junitxml=shard.xml
 
       - name: Summarize shard durations
+        id: timings
+        continue-on-error: true
         if: github.event_name == 'push' && steps.shard.outputs.files != ''
         run: python scripts/shard_timings.py shard.xml
 
       - name: Upload per-file durations
-        if: github.event_name == 'push' && steps.shard.outputs.files != ''
+        if: steps.timings.outcome == 'success'
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: timings-${{ matrix.mode }}-${{ matrix.shard_index }}

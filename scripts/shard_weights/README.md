@@ -33,10 +33,13 @@ from main. Historical runs without these artifacts are ignored.
 The maintenance workflow evaluates every other Monday at 06:17 UTC or on
 manual dispatch from the default branch. For each lane it needs at least 10
 complete samples among the last 20 successful default-branch pushes. Missing
-or expired shards exclude that run from the affected lane. Malformed or
-overlapping records abort the update. File medians come from runs containing
-that file. Both assignments use counts from the newest complete sample and
-are scored against the same refreshed medians.
+or expired shards exclude that run from the affected lane. Timing summary
+and upload failures do not fail the test job.
+Malformed or overlapping records abort the update. A file needs at least 10
+observations before its duration contributes to either a per-file median
+or the fallback rate. Until then its selected count determines its weight.
+Both assignments use counts from the newest complete sample and are scored
+against the same refreshed medians.
 
 A change requires a current spread above 10% (range divided by slowest
 shard), at least 5% improvement and at least 15 seconds saved on the slowest

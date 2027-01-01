@@ -46,7 +46,6 @@
     "tests/test_cognito.py": 185.5,
     "tests/test_config.py": 0.02,
     "tests/test_cur.py": 0.1,
-    "tests/test_dms.py": 1.44,
     "tests/test_docdb.py": 0.14,
     "tests/test_dsql.py": 1.55,
     "tests/test_dynamodb.py": 14.21,

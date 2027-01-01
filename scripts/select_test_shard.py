@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 SHARD_COUNTS = {"parallel": 3, "serial": 2, "data_plane": 2}
+PARALLEL_WORKERS = 3
 PROFILE_DIR = Path(__file__).with_name("shard_weights")
 
 
@@ -40,7 +41,7 @@ def elapsed(files, counts, weights, mode):
         return sum(weights[f] for f in files)
     # xdist loadfile queues larger test counts first. Approximate its dynamic
     # dispatch by assigning the next whole file to the first free worker.
-    workers = [0.0] * 3
+    workers = [0.0] * PARALLEL_WORKERS
     for f in sorted(files, key=counts.__getitem__, reverse=True):
         workers[workers.index(min(workers))] += weights[f]
     return max(workers)

@@ -2,12 +2,14 @@
 
 import io
 import json
+import re
 import sys
 import zipfile
 from collections import Counter
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 @pytest.fixture
@@ -114,10 +116,10 @@ def history(n, durations):
 
 
 def test_median_and_fallback(updater):
-    samples = history(3, {"a": 2, "b": 6})
+    samples = history(10, {"a": 2, "b": 6})
     samples[0][1]["b"] = 200
     assert updater.calibrate(samples) == {
-        "run_ids": [0, 1, 2], "seconds": {"a": 2, "b": 6}, "seconds_per_test": 4,
+        "run_ids": list(range(10)), "seconds": {"a": 2, "b": 6}, "seconds_per_test": 4,
     }
 
 
@@ -166,3 +168,43 @@ def test_refresh_writes_only_eligible_profiles(updater, selector, monkeypatch):
     assert selector.profile("parallel") is None
     assert selector.profile("data_plane") == docker
     assert updater.evaluate("serial", history(10, selector.profile("serial")["seconds"])) is None
+
+
+@pytest.mark.parametrize("observations", [1, 9, 10])
+def test_new_file_requires_minimum_history(updater, observations):
+    samples = history(10, {"b": 20, "c": 20, "d": 20})
+    for i in range(observations):
+        counts, durations = samples[i]
+        counts["a"] = 1
+        durations["a"] = 120
+    result = updater.calibrate(samples)
+    if observations < 10:
+        assert "a" not in result["seconds"]
+        assert result["seconds_per_test"] == 20
+        assert updater.evaluate("serial", samples) is None
+    else:
+        assert updater.evaluate("serial", samples)["seconds"]["a"] == 120
+
+
+def test_no_stable_files_skips_lane(updater):
+    samples = {i: (Counter({str(i): 1}), Counter({str(i): 12})) for i in range(10)}
+    assert updater.evaluate("serial", samples) is None
+
+
+def test_matrix_matches_selector_and_timing_failures_are_optional(selector):
+    jobs = yaml.safe_load((selector.REPO_ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    matrix = []
+    for name in ("control-plane", "data-plane"):
+        job = jobs[name]
+        matrix.extend((row["mode"], row["shard_index"], row["shard_count"])
+                      for row in job["strategy"]["matrix"]["include"])
+        steps = job["steps"]
+        summary = next(step for step in steps if step.get("id") == "timings")
+        upload = next(step for step in steps if step.get("with", {}).get("path") == "timings.json")
+        assert summary["continue-on-error"] and upload["continue-on-error"]
+        assert upload["if"] == "steps.timings.outcome == 'success'"
+        test_step = next(step for step in steps if "--junitxml=shard.xml" in step.get("run", ""))
+        assert not test_step.get("continue-on-error")
+        if name == "control-plane":
+            assert re.search(rf"-n {selector.PARALLEL_WORKERS} --dist=loadfile\b", test_step["run"])
+    assert sorted(matrix) == sorted((mode, i, n) for mode, n in selector.SHARD_COUNTS.items() for i in range(n))
