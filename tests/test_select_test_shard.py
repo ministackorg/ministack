@@ -1,7 +1,10 @@
 """Check the assignments that independent CI jobs compute from the same collection."""
 
+import io
 import json
 import sys
+import zipfile
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -12,12 +15,12 @@ def selector(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import select_test_shard
 
-    path = tmp_path / "weights.json"
+    path = tmp_path / "data_plane.json"
     path.write_text(json.dumps({
         "seconds": {"slow.py": 100, "fast.py": 1, "medium.py": 45, "deleted.py": 200},
         "seconds_per_test": 2,
     }))
-    monkeypatch.setattr(select_test_shard, "WEIGHTS_PATH", path)
+    monkeypatch.setattr(select_test_shard, "PROFILE_DIR", tmp_path)
     return select_test_shard
 
 
@@ -25,12 +28,12 @@ def test_docker_weights_only_apply_to_collected_files(selector):
     counts = {"slow.py": 1, "fast.py": 100, "medium.py": 2, "new.py": 25}
     # The new file weighs 50 seconds, so it precedes the 45-second file.
     expected = [["slow.py"], ["new.py", "medium.py", "fast.py"]]
-    weights = selector.docker_weights(counts, json.loads(selector.WEIGHTS_PATH.read_text()))
+    weights = selector.file_weights(counts, selector.profile("data_plane"))
     assert selector.build_shards(weights, 2) == expected
 
 
 @pytest.mark.parametrize("mode", ["parallel", "serial"])
-def test_control_plane_still_uses_counts(selector, mode, monkeypatch, capsys):
+def test_missing_profile_uses_counts(selector, mode, monkeypatch, capsys):
     counts = {"fast.py": 100, "slow.py": 1, "medium.py": 2}
     monkeypatch.setattr(selector, "collect_by_file", lambda mode: counts)
     monkeypatch.setattr(sys, "argv", [
@@ -58,61 +61,108 @@ def test_docker_cli_excludes_before_balancing(selector, monkeypatch, capsys):
     selector.main()
     out, err = capsys.readouterr()
     assert json.loads(out) == ["medium.py"]
-    assert "Docker shard 0: tests=2, files=1, estimated 45.0s" in err
-    assert "Docker shard 1: tests=100, files=1, estimated 1.0s" in err
+    assert "data_plane shard 0: tests=2, files=1, estimated 45.0s" in err
+    assert "data_plane shard 1: tests=100, files=1, estimated 1.0s" in err
     assert "97.8%" in err
 
 
 def test_empty_docker_diagnostics(selector, capsys):
-    selector.report_shards([[], []], {}, {})
+    selector.report_shards([[], []], {}, {}, "data_plane")
     assert "0.0%" in capsys.readouterr().err
 
 
+def test_parallel_estimate_uses_three_workers_and_file_count_order(selector):
+    counts = {"a": 4, "b": 3, "c": 2, "d": 1}
+    weights = {"a": 8, "b": 7, "c": 4, "d": 9}
+    assert selector.elapsed(list(reversed(counts)), counts, weights, "parallel") == 13
+    assert selector.elapsed(list(counts), counts, weights, "serial") == 28
+
+
+@pytest.mark.parametrize("mode", ["parallel", "serial", "data_plane"])
+def test_profile_coverage_and_order(selector, mode):
+    counts = {f"test_{i}.py": i + 1 for i in range(20)}
+    snapshot = {"seconds": {"test_1.py": 95, "test_7.py": 40}, "seconds_per_test": 0.1}
+    plan = selector.plan(counts, mode, 3, snapshot)
+    assert plan == selector.plan(dict(reversed(counts.items())), mode, 3, snapshot)
+    assert sorted(f for shard in plan for f in shard) == sorted(counts)
+    assert plan[0][0] == "test_1.py"
+
+
+def test_junit_groups_cases_and_includes_skips(selector, tmp_path):
+    import shard_timings
+
+    path = tmp_path / "shard.xml"
+    path.write_text("""<testsuites><testsuite tests="2" errors="0" failures="0">
+        <testcase file="tests/example.py" time="1.25"/>
+        <testcase file="tests/example.py" time="0.5"><skipped/></testcase>
+        </testsuite></testsuites>""")
+    assert shard_timings.summarize(path) == {"counts": {"tests/example.py": 2}, "seconds": {"tests/example.py": 1.75}}
+    path.write_text(path.read_text().replace('tests="2"', 'tests="3"'))
+    with pytest.raises(ValueError):
+        shard_timings.summarize(path)
+
+
 @pytest.fixture
-def updater(selector, monkeypatch):
+def updater(selector):
     import update_shard_weights
 
-    monkeypatch.setattr(update_shard_weights, "WEIGHTS_PATH", selector.WEIGHTS_PATH)
-    monkeypatch.setattr(sys, "argv", ["update_shard_weights.py", "--runs", "1"])
     return update_shard_weights
 
 
-LOG = """2027-01-01T10:00:00.0000000Z collecting ... collected 4 items / 2 deselected / 2 selected
-2027-01-01T10:00:04.0000000Z tests/test_a.py::test_a[1::int] PASSED [ 50%]
-2027-01-01T10:00:05.0000000Z tests/test_a.py::test_b SKIPPED [100%]
-"""
+def history(n, durations):
+    return {i: (Counter(dict.fromkeys(durations, 1)), Counter(durations)) for i in range(n)}
 
 
-def test_median_durations_and_per_test_fallback(updater):
-    samples = [updater.parse_log(LOG.replace("00:05.", end)) for end in ("00:05.", "00:06.", "01:00.")]
-    assert updater.calibrate(samples) == {"seconds": {"tests/test_a.py": 6}, "seconds_per_test": 3}
-
-
-@pytest.mark.parametrize("second", [LOG, LOG.split("SKIPPED")[0], LOG.replace("00:05.", "00:03.")])
-def test_refresh_rejects_duplicate_partial_or_unordered_logs(updater, monkeypatch, second):
-    before = updater.WEIGHTS_PATH.read_text()
-    mock_downloads(updater, monkeypatch, second)
-    with pytest.raises(ValueError):
-        updater.main()
-    assert updater.WEIGHTS_PATH.read_text() == before
-
-
-def mock_downloads(updater, monkeypatch, second):
-    jobs = [{"name": f"data plane (docker, {i}, 2)", "id": i, "conclusion": "success"} for i in range(2)]
-    responses = {
-        "workflows/ci.yml/runs?status=success&per_page=1": json.dumps({"workflow_runs": [{"id": 42}]}),
-        "runs/42/jobs?per_page=100": json.dumps({"jobs": jobs}),
-        "jobs/0/logs": LOG,
-        "jobs/1/logs": second,
+def test_median_and_fallback(updater):
+    samples = history(3, {"a": 2, "b": 6})
+    samples[0][1]["b"] = 200
+    assert updater.calibrate(samples) == {
+        "run_ids": [0, 1, 2], "seconds": {"a": 2, "b": 6}, "seconds_per_test": 4,
     }
-    monkeypatch.setattr(updater, "api", responses.__getitem__)
 
 
-def test_refresh_writes_snapshot_with_provenance(updater, monkeypatch, capsys):
-    mock_downloads(updater, monkeypatch, LOG.replace("test_a.py", "test_c.py"))
+@pytest.mark.parametrize("n,extra,eligible", [(9, 50, False), (10, 14, False), (10, 15, True)])
+def test_thresholds(updater, n, extra, eligible):
+    # Count balancing puts a and c together. Weight balancing pairs a with d.
+    samples = history(n, {"a": 50 + extra, "b": 50, "c": 50, "d": 50 - extra})
+    assert (updater.evaluate("serial", samples) is not None) == eligible
+
+
+def test_small_relative_improvement_skipped(updater):
+    assert updater.evaluate("serial", history(20, {"a": 520, "b": 500, "c": 500, "d": 480})) is None
+
+
+def test_invalid_or_missing_artifacts(updater, monkeypatch):
+    assert updater.sample({}, "serial") is None
+    monkeypatch.setattr(updater, "download", lambda _: {"counts": {"tests/a.py": 1}, "seconds": {"tests/a.py": 1}})
+    with pytest.raises(ValueError, match="overlapping"):
+        updater.sample({"timings-serial-0": 1, "timings-serial-1": 2}, "serial")
+
+
+def test_refresh_writes_only_eligible_profiles(updater, selector, monkeypatch):
+    def api(path):
+        if path.startswith("workflows/"):
+            assert "event=push" in path and "status=success" in path and "branch=main" in path
+            return json.dumps({"workflow_runs": [{"id": i} for i in range(10)]})
+        if path.startswith("runs/"):
+            return json.dumps({"artifacts": [
+                {"id": i, "name": f"timings-serial-{i}", "expired": False} for i in range(2)
+            ]})
+        durations = {"a": 90, "c": 50} if path == "artifacts/0/zip" else {"b": 50, "d": 10}
+        files = {f"tests/{k}.py": v for k, v in durations.items()}
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("timings.json", json.dumps({"counts": dict.fromkeys(files, 1), "seconds": files}))
+        return buf.getvalue()
+
+    monkeypatch.setattr(updater, "api", api)
+    monkeypatch.setattr(sys, "argv", ["update_shard_weights.py", "--dry-run"])
+    docker = selector.profile("data_plane")
     updater.main()
-    assert json.loads(updater.WEIGHTS_PATH.read_text()) == {
-        "run_ids": [42], "seconds": {"tests/test_a.py": 5, "tests/test_c.py": 5}, "seconds_per_test": 2.5,
-    }
-    err = capsys.readouterr().err
-    assert "Before" in err and "After" in err
+    assert selector.profile("serial") is None
+    monkeypatch.setattr(sys, "argv", ["update_shard_weights.py"])
+    updater.main()
+    assert selector.profile("serial")["run_ids"] == list(range(10))
+    assert selector.profile("parallel") is None
+    assert selector.profile("data_plane") == docker
+    assert updater.evaluate("serial", history(10, selector.profile("serial")["seconds"])) is None

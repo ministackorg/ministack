@@ -1,0 +1,55 @@
+name: Rebalance test shards
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: rebalance-test-shards
+
+jobs:
+  rebalance:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      # Count weeks from a fixed Monday so year boundaries do not reset parity.
+      - name: Check fortnight
+        id: cadence
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] || (( (($(date -u +%s) / 86400 - 4) / 7) % 2 == 0 )); then
+            echo "due=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v6
+        if: steps.cadence.outputs.due == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Evaluate profiles
+        if: steps.cadence.outputs.due == 'true'
+        id: evaluate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          python3 scripts/update_shard_weights.py --branch "$BASE" --runs 20 | tee "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -n "$(git status --porcelain -- scripts/shard_weights/*.json)" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or refresh one review PR
+        if: steps.evaluate.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7.0.8
+        with:
+          branch: ci/automated-shard-weights
+          add-paths: scripts/shard_weights/*.json
+          title: 'ci: rebalance test shards from recent durations'
+          commit-message: 'ci: refresh test shard weights'
+          body-path: ${{ runner.temp }}/report.md
