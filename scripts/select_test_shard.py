@@ -17,6 +17,30 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+# Median seconds per file across six successful main Docker runs, Dec 29–30,
+# 2026 (52617561036 through 52717469973). To refresh, sum intervals between
+# sequential pytest completions per file, starting at collection end, then
+# take the median across runs. Keep the same snapshot on every matrix runner.
+DATA_PLANE_SECONDS = {
+    "tests/test_cfn.py": 17.1,
+    "tests/test_docdb.py": 0.01,
+    "tests/test_dsql.py": 12.2,
+    "tests/test_ec2.py": 3.2,
+    "tests/test_ecs.py": 182.4,
+    "tests/test_elasticache.py": 78.0,
+    "tests/test_kinesisanalyticsv2_dataplane.py": 100.1,
+    "tests/test_lambda.py": 31.9,
+    "tests/test_opensearch.py": 36.1,
+    "tests/test_opensearchserverless.py": 28.2,
+    "tests/test_rds.py": 129.1,
+    "tests/test_rds_data.py": 7.8,
+    "tests/test_ssm.py": 1.8,
+    "tests/test_stepfunctions.py": 0.7,
+}
+# Median of total Docker seconds divided by selected test count per run.
+DATA_PLANE_SECONDS_PER_TEST = 2.6
+
+
 def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict[str, int]:
     """Collect test counts per file, split by mode, in a single pytest pass.
 
@@ -56,12 +80,18 @@ def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict
     return {f: c[mode] for f, c in counts.items() if c.get(mode)}
 
 
-def build_shards(counts: dict[str, int], n: int) -> list[list[str]]:
+def build_shards(counts: dict[str, int], n: int, *, mode: str) -> list[list[str]]:
+    """Assign whole files to the lightest shard, breaking equal weights by path."""
+    weights = {
+        path: DATA_PLANE_SECONDS.get(path, count * DATA_PLANE_SECONDS_PER_TEST)
+        if mode == "data_plane" else count
+        for path, count in counts.items()
+    }
     shards, totals = [[] for _ in range(n)], [0] * n
-    for f in sorted(counts, key=counts.__getitem__, reverse=True):
+    for f in sorted(weights, key=lambda path: (-weights[path], path)):
         i = min(range(n), key=totals.__getitem__)
         shards[i].append(f)
-        totals[i] += counts[f]
+        totals[i] += weights[f]
     return shards
 
 
@@ -81,7 +111,7 @@ def main() -> None:
 
     counts = collect_by_file(args.mode)
     counts = {f: c for f, c in counts.items() if f not in args.exclude}
-    shards = build_shards(counts, args.shard_count)
+    shards = build_shards(counts, args.shard_count, mode=args.mode)
     selected = shards[args.shard_index]
 
     if args.format == "json":
