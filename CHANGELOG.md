@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **EventBridge — `PutRule` updates** — an update without `State`, `Description` or `RoleArn` kept the old values, so a disabled rule stayed disabled. The rule is now replaced as on AWS (us-east-1, 2026-12-31): it is enabled again and the other two are removed. Contributed by @jankreimeier.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added
