@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Route 53 — saved tags** — with `PERSIST_STATE=1`, only the default account's hosted zone and health check tags were saved, so every other account lost its tags on a restart. Tags of every account are now saved. State saved by an earlier release still loads. Contributed by @mkjung.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added

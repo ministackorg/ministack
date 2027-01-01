@@ -60,7 +60,7 @@ def get_state():
             "zones": copy.deepcopy(_zones),
             "records": copy.deepcopy(_records),
             "health_checks": copy.deepcopy(_health_checks),
-            "tags": {f"{k[0]}|{k[1]}": v for k, v in copy.deepcopy(_tags).items()},
+            "tags": copy.deepcopy(_tags),
             "caller_refs": copy.deepcopy(_caller_refs),
             "hc_caller_refs": copy.deepcopy(_hc_caller_refs),
             "changes": copy.deepcopy(_changes),
@@ -78,10 +78,14 @@ def _restore_state(data):
             _records.update(data.get("records", {}))
             _health_checks.update(data.get("health_checks", {}))
             raw_tags = data.get("tags", {})
-            for k, v in raw_tags.items():
-                parts = k.split("|", 1)
-                if len(parts) == 2:
-                    _tags[(parts[0], parts[1])] = v
+            if isinstance(raw_tags, AccountScopedDict):
+                _tags.update(raw_tags)
+            else:
+                # State from 1.6.6 and earlier: "type|id" keys, one account's tags only.
+                for k, v in raw_tags.items():
+                    parts = k.split("|", 1)
+                    if len(parts) == 2:
+                        _tags[(parts[0], parts[1])] = v
             _caller_refs.update(data.get("caller_refs", {}))
             _hc_caller_refs.update(data.get("hc_caller_refs", {}))
             _changes.update(data.get("changes", {}))

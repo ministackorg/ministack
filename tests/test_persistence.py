@@ -683,6 +683,34 @@ def test_route53_private_zone_vpcs_round_trip():
     _round_trip("route53", "route53", populate, observe)
 
 
+def test_route53_tags_round_trip_every_account():
+    """Tags are scoped by account; a restart keeps every account's, not only the default one's."""
+    accounts = ("111111111111", "222222222222")
+    keys = (("hostedzone", "ZTAGGED1"), ("healthcheck", "hc-tagged-1"))
+
+    def populate(mod):
+        for account in accounts:
+            for key in keys:
+                mod._tags.set_scoped(account, None, key, {"owner": account})
+
+    def observe(mod):
+        for account in accounts:
+            for key in keys:
+                assert mod._tags.get_scoped(account, None, key) == {"owner": account}
+
+    _round_trip("route53", "route53", populate, observe)
+
+
+def test_route53_tags_from_an_earlier_release_still_load():
+    """Releases up to 1.6.6 saved one account's tags as a plain dict with "type|id" keys."""
+    mod = _module("route53")
+    mod.reset()
+    persistence.save_state("route53", {"tags": {"hostedzone|ZLEGACY1": {"env": "dev"}}})
+    mod.load_persisted_state(persistence.load_state("route53"))
+    assert mod._tags[("hostedzone", "ZLEGACY1")] == {"env": "dev"}
+    mod.reset()
+
+
 def test_s3_mrap_round_trip():
     """A multi-region access point outlives a restart. Its alias is baked into
     client configuration, so member buckets coming back without the alias
