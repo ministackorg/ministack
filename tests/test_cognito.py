@@ -2340,9 +2340,8 @@ def _idp_in_process(monkeypatch, auth):
 def _password_client_with_users(call, *usernames, **client_options):
     """A pool, a USER_PASSWORD_AUTH client and confirmed users; returns (pool id, client id, sign-in)."""
     pid = call("CreateUserPool", PoolName="AccessTokenPool")["UserPool"]["Id"]
-    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="app",
-               ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
-               **client_options)["UserPoolClient"]["ClientId"]
+    client_options.setdefault("ExplicitAuthFlows", ["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="app", **client_options)["UserPoolClient"]["ClientId"]
     for name in usernames:
         call("AdminCreateUser", UserPoolId=pid, Username=name, MessageAction="SUPPRESS")
         call("AdminSetUserPassword", UserPoolId=pid, Username=name, Password="Passw0rd!", Permanent=True)
@@ -14072,19 +14071,26 @@ def test_refresh_token_rotation_only_the_newest_token_refreshes(cognito_idp):
         cognito_idp.delete_user_pool(UserPoolId=pid)
 
 
-def test_refresh_token_rotation_grace_period_runs_from_the_first_refresh(cognito_idp):
-    pid, cid = _rotation_pool(cognito_idp, grace=2)
-    try:
-        first = _signed_in_refresh_token(cognito_idp, cid)
-        _refreshed(cognito_idp, cid, first)
-        started = time.time()
-        time.sleep(1.2)
-        retried = _refreshed(cognito_idp, cid, first)["RefreshToken"]
-        time.sleep(max(0, started + 2.2 - time.time()))
-        assert _refresh_error(cognito_idp, cid, first)[0] == "RefreshTokenReuseException"
-        assert _refreshed(cognito_idp, cid, retried)["RefreshToken"]
-    finally:
-        cognito_idp.delete_user_pool(UserPoolId=pid)
+def test_refresh_token_rotation_grace_period_runs_from_the_first_refresh(monkeypatch):
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    monkeypatch.setattr(mod, "_refresh_token_families", {})
+    _, cid, sign_in = _password_client_with_users(
+        call, "rotator", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
+        RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": 2},
+    )
+
+    def refresh(token):
+        return call("GetTokensFromRefreshToken", ClientId=cid, RefreshToken=token)
+
+    first = sign_in("rotator")["RefreshToken"]
+    now = mod._now_epoch()
+    monkeypatch.setattr(mod, "_now_epoch", lambda: now)
+    assert refresh(first)["AuthenticationResult"]["RefreshToken"]
+    now += 1.25
+    retried = refresh(first)["AuthenticationResult"]["RefreshToken"]
+    now += 1  # Outside the original grace period, but still within two seconds of the retry.
+    assert refresh(first) == ("RefreshTokenReuseException", "Refresh token reuse detected")
+    assert refresh(retried)["AuthenticationResult"]["RefreshToken"]
 
 
 def test_refresh_token_rotation_grace_period(cognito_idp):
