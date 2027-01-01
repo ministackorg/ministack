@@ -517,6 +517,18 @@ def _validate_schedule_expression(expr: str) -> bool:
             and _parse_cron_fields(expr) is not None)
 
 
+def _schedule_error(schedule, event_pattern):
+    """PutRule's message for a schedule it refuses, or None. Captured on AWS (us-east-1, 2026-12-31)."""
+    if not schedule and not event_pattern:
+        return "Parameter(s) EventPattern or ScheduleExpression must be specified."
+    if schedule and len(schedule) > 256:
+        return (f"1 validation error detected: Value '{schedule}' at 'scheduleExpression' failed to satisfy "
+                "constraint: Member must have length less than or equal to 256")
+    if not _validate_schedule_expression(schedule):
+        return "Parameter ScheduleExpression is not valid."
+    return None
+
+
 def _put_rule(data):
     name = data.get("Name")
     if not name:
@@ -527,22 +539,9 @@ def _put_rule(data):
         return error_response_json("ResourceNotFoundException", f"Event bus {bus} does not exist.", 400)
 
     schedule = data.get("ScheduleExpression") or ""
-    if not schedule and not data.get("EventPattern"):
-        return error_response_json(
-            "ValidationException", "Parameter(s) EventPattern or ScheduleExpression must be specified.", 400)
-    if len(schedule) > 256:
-        return error_response_json(
-            "ValidationException",
-            f"1 validation error detected: Value '{schedule}' at 'scheduleExpression' failed to satisfy constraint: "
-            "Member must have length less than or equal to 256",
-            400,
-        )
-    if not _validate_schedule_expression(schedule):
-        return error_response_json(
-            "ValidationException",
-            "Parameter ScheduleExpression is not valid.",
-            400,
-        )
+    schedule_error = _schedule_error(schedule, data.get("EventPattern"))
+    if schedule_error:
+        return error_response_json("ValidationException", schedule_error, 400)
 
     event_pattern = data.get("EventPattern", "")
     pattern_error = _event_pattern_error(event_pattern)
