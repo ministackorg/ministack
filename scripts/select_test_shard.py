@@ -17,28 +17,27 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-# Median seconds per file across six successful main Docker runs, Dec 29–30,
-# 2026 (52617561036 through 52717469973). To refresh, sum intervals between
-# sequential pytest completions per file, starting at collection end, then
-# take the median across runs. Keep the same snapshot on every matrix runner.
-DATA_PLANE_SECONDS = {
-    "tests/test_cfn.py": 17.1,
-    "tests/test_docdb.py": 0.01,
-    "tests/test_dsql.py": 12.2,
-    "tests/test_ec2.py": 3.2,
-    "tests/test_ecs.py": 182.4,
-    "tests/test_elasticache.py": 78.0,
-    "tests/test_kinesisanalyticsv2_dataplane.py": 100.1,
-    "tests/test_lambda.py": 31.9,
-    "tests/test_opensearch.py": 36.1,
-    "tests/test_opensearchserverless.py": 28.2,
-    "tests/test_rds.py": 129.1,
-    "tests/test_rds_data.py": 7.8,
-    "tests/test_ssm.py": 1.8,
-    "tests/test_stepfunctions.py": 0.7,
-}
-# Median of total Docker seconds divided by selected test count per run.
-DATA_PLANE_SECONDS_PER_TEST = 2.6
+# Refresh manually with python scripts/update_shard_weights.py --runs 10.
+# Both matrix jobs must use the same snapshot, independent of network access.
+WEIGHTS_PATH = Path(__file__).with_name("docker_shard_weights.json")
+
+
+def docker_weights(counts, snapshot):
+    return {
+        path: snapshot["seconds"].get(path, count * snapshot["seconds_per_test"])
+        for path, count in counts.items()
+    }
+
+
+def report_shards(shards, counts, weights):
+    totals = []
+    for i, files in enumerate(shards):
+        seconds = sum(weights[f] for f in files)
+        totals.append(seconds)
+        tests = sum(counts[f] for f in files)
+        print(f"Docker shard {i}: tests={tests}, files={len(files)}, estimated {seconds:.1f}s", file=sys.stderr)
+    spread = (max(totals) - min(totals)) / max(totals) if max(totals) else 0
+    print(f"Estimated imbalance (range / slowest): {spread:.1%}", file=sys.stderr)
 
 
 def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict[str, int]:
@@ -80,13 +79,8 @@ def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict
     return {f: c[mode] for f, c in counts.items() if c.get(mode)}
 
 
-def build_shards(counts: dict[str, int], n: int, *, mode: str) -> list[list[str]]:
+def build_shards(weights: dict[str, float], n: int) -> list[list[str]]:
     """Assign whole files to the lightest shard, breaking equal weights by path."""
-    weights = {
-        path: DATA_PLANE_SECONDS.get(path, count * DATA_PLANE_SECONDS_PER_TEST)
-        if mode == "data_plane" else count
-        for path, count in counts.items()
-    }
     shards, totals = [[] for _ in range(n)], [0] * n
     for f in sorted(weights, key=lambda path: (-weights[path], path)):
         i = min(range(n), key=totals.__getitem__)
@@ -111,7 +105,12 @@ def main() -> None:
 
     counts = collect_by_file(args.mode)
     counts = {f: c for f, c in counts.items() if f not in args.exclude}
-    shards = build_shards(counts, args.shard_count, mode=args.mode)
+    weights = counts
+    if args.mode == "data_plane":
+        weights = docker_weights(counts, json.loads(WEIGHTS_PATH.read_text()))
+    shards = build_shards(weights, args.shard_count)
+    if args.mode == "data_plane":
+        report_shards(shards, counts, weights)
     selected = shards[args.shard_index]
 
     if args.format == "json":

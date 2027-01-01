@@ -1,0 +1,31 @@
+{
+  "run_ids": [
+    53152229566,
+    53015590748,
+    53013821887,
+    52847657459,
+    52770716948,
+    52760217427,
+    52724955446,
+    52723521178,
+    52717469973,
+    52717431471
+  ],
+  "seconds": {
+    "tests/test_cfn.py": 4.76,
+    "tests/test_docdb.py": 0.01,
+    "tests/test_dsql.py": 12.28,
+    "tests/test_ec2.py": 2.5,
+    "tests/test_ecs.py": 183.46,
+    "tests/test_elasticache.py": 76.69,
+    "tests/test_kinesisanalyticsv2_dataplane.py": 95.09,
+    "tests/test_lambda.py": 31.61,
+    "tests/test_opensearch.py": 35.64,
+    "tests/test_opensearchserverless.py": 28.54,
+    "tests/test_rds.py": 136.74,
+    "tests/test_rds_data.py": 7.29,
+    "tests/test_ssm.py": 2.88,
+    "tests/test_stepfunctions.py": 0.8
+  },
+  "seconds_per_test": 2.53
+}
