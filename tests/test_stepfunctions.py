@@ -7723,10 +7723,13 @@ def test_sfn_publish_state_machine_version(sfn):
         )
         assert v2["stateMachineVersionArn"] == f"{sm_arn}:2"
 
-        # List — newest first.
-        listed = sfn.list_state_machine_versions(stateMachineArn=sm_arn)
-        arns = [v["stateMachineVersionArn"] for v in listed["stateMachineVersions"]]
-        assert arns == [f"{sm_arn}:2", f"{sm_arn}:1"]
+        # List by descending creation time. Publishes in the same millisecond can tie.
+        versions = sfn.list_state_machine_versions(stateMachineArn=sm_arn)["stateMachineVersions"]
+        assert sorted((v["stateMachineVersionArn"], v["creationDate"]) for v in versions) == [
+            (v1["stateMachineVersionArn"], v1["creationDate"]),
+            (v2["stateMachineVersionArn"], v2["creationDate"]),
+        ]
+        assert versions[0]["creationDate"] >= versions[1]["creationDate"]
 
         # Delete v1; v2 remains.
         sfn.delete_state_machine_version(stateMachineVersionArn=f"{sm_arn}:1")
