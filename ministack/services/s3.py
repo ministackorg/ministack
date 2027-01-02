@@ -4660,41 +4660,30 @@ def _list_object_versions(bucket_name: str, query_params: dict):
     # A delimiter rolls every key that carries one after the prefix up into a
     # CommonPrefixes entry, and none of that key's versions is listed --
     # ListObjectVersions groups exactly as ListObjects does.  Each distinct
-    # prefix counts once against MaxKeys.
+    # prefix counts once against MaxKeys, in key order with the versions; one
+    # at or before the last entry or key-marker is not listed again.
     common_prefixes = []
-    if delimiter:
-        rolled = []
-        for k in keys:
-            tail = k[len(prefix) :]
-            cut = tail.find(delimiter)
-            if cut == -1:
-                rolled.append(k)
-                continue
-            group = prefix + tail[: cut + len(delimiter)]
-            if group not in common_prefixes:
-                common_prefixes.append(group)
-        keys = rolled
-
-    for group in common_prefixes:
-        if count >= max_keys:
-            is_truncated = True
-            break
-        cp = SubElement(root, "CommonPrefixes")
-        SubElement(cp, "Prefix").text = group
-        next_key_marker, next_version_id_marker = group, None
-        count += 1
 
     for k in keys:
+        cut = k.find(delimiter, len(prefix)) if delimiter else -1
+        group = k[: cut + len(delimiter)] if cut != -1 else None
+        if group and group <= (next_key_marker or key_marker):
+            continue
         if count >= max_keys:
             is_truncated = True
             break
+        if group:
+            common_prefixes.append(group)
+            next_key_marker, next_version_id_marker = group, None
+            count += 1
+            continue
         vkey = (bucket_name, k)
         versions = _object_versions.get(vkey)
+        # Resume within key-marker: skip versions up to and including the
+        # supplied version-id-marker (versions are stored oldest-first, so
+        # newest-first iteration matches the S3 listing order).
+        skipping = bool(version_id_marker and k == key_marker)
         if versions:
-            # Resume within key-marker: skip versions up to and including the
-            # supplied version-id-marker (versions are stored oldest-first, so
-            # newest-first iteration matches the S3 listing order).
-            skipping = bool(version_id_marker and k == key_marker)
             if skipping and resume_at is None:
                 continue
             for v in reversed(versions):
@@ -4713,7 +4702,7 @@ def _list_object_versions(bucket_name: str, query_params: dict):
         else:
             # No version history — return current object with null version
             obj = bucket["objects"].get(k)
-            if not obj:
+            if not obj or skipping:
                 continue
             ver = SubElement(root, "Version")
             SubElement(ver, "Key").text = k
@@ -4729,12 +4718,17 @@ def _list_object_versions(bucket_name: str, query_params: dict):
             next_key_marker, next_version_id_marker = k, obj.get("version_id", "null")
             count += 1
 
+    for group in common_prefixes:
+        SubElement(SubElement(root, "CommonPrefixes"), "Prefix").text = group
+
     is_truncated_el.text = "true" if is_truncated else "false"
     # A truncated response must carry the continuation markers, or a paginating
     # client loops on page one (or, as boto3 does, rejects KeyMarker=None).
     if is_truncated and next_key_marker is not None:
         SubElement(root, "NextKeyMarker").text = next_key_marker
-        SubElement(root, "NextVersionIdMarker").text = next_version_id_marker or "null"
+        # A page that ends on a common prefix has no version to name.
+        if next_version_id_marker is not None:
+            SubElement(root, "NextVersionIdMarker").text = next_version_id_marker
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 

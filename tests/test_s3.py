@@ -7668,6 +7668,55 @@ def test_s3_list_object_versions_rolls_up_prefixes(s3):
     plain = s3.list_object_versions(Bucket=bkt)
     assert len(plain.get("Versions", [])) == 4
     assert not plain.get("CommonPrefixes")
+
+
+def test_s3_list_object_versions_pages_with_a_delimiter(s3):
+    """Versions and common prefixes share the key order, so pages skip and repeat nothing."""
+    bkt = _bucket(s3, versioned=True)
+    for key in ("a", "b/1", "b/2", "c", "d/1", "e"):
+        s3.put_object(Bucket=bkt, Key=key, Body=b"x")
+
+    def listed(page):
+        return [v["Key"] for v in page.get("Versions", [])] + [p["Prefix"] for p in page.get("CommonPrefixes", [])]
+
+    for size, pages in (
+        (1, [["a"], ["b/"], ["c"], ["d/"], ["e"]]),
+        (2, [["a", "b/"], ["c", "d/"], ["e"]]),
+        (3, [["a", "c", "b/"], ["e", "d/"]]),
+    ):
+        listing = s3.get_paginator("list_object_versions").paginate(
+            Bucket=bkt, Delimiter="/", PaginationConfig={"PageSize": size})
+        assert [listed(page) for page in listing] == pages
+
+    # A page that ends on a common prefix names no version.
+    page = s3.list_object_versions(Bucket=bkt, Delimiter="/", MaxKeys=2)
+    assert page["NextKeyMarker"] == "b/"
+    assert "NextVersionIdMarker" not in page
+    # A marker inside a common prefix does not list that prefix again.
+    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", KeyMarker="b/1")) == ["c", "e", "d/"]
+    # The delimiter groups only what comes after the prefix.
+    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", Prefix="b/")) == ["b/1", "b/2"]
+    # More keys under the common prefix that a page ends on do not make another page.
+    page = s3.list_object_versions(Bucket=bkt, Delimiter="/", Prefix="b", MaxKeys=1)
+    assert (listed(page), page["IsTruncated"]) == (["b/"], False)
+
+
+def test_s3_list_object_versions_pages_past_a_null_version(s3):
+    """An object uploaded without versioning is not listed again on the next page."""
+    bkt = _bucket(s3)
+    for key in ("a", "b", "c"):
+        s3.put_object(Bucket=bkt, Key=key, Body=b"x")
+
+    def listed():
+        pages = s3.get_paginator("list_object_versions").paginate(Bucket=bkt, PaginationConfig={"PageSize": 1})
+        return [v["Key"] for page in pages for v in page["Versions"]]
+
+    assert listed() == ["a", "b", "c"]
+    s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Enabled"})
+    s3.put_object(Bucket=bkt, Key="b", Body=b"y")
+    assert listed() == ["a", "b", "b", "c"]
+
+
 def test_s3_copy_object_applies_canned_acl(s3):
     """x-amz-acl on a copy permissions the destination, as it does on a put."""
     bkt = "s3-copy-acl"
