@@ -315,6 +315,17 @@ def _resource_from_scope(store, uid, scope):
     return store.get_scoped(get_account_id(), _scope_home_region(scope), uid)
 
 
+def _named_resource(store, data):
+    resource = _resource_from_scope(store, data.get("Id", ""), data.get("Scope", "REGIONAL"))
+    if not resource or data.get("ARN") == resource["ARN"]:
+        return resource
+    if _normalize_scope(resource.get("Scope")) != _normalize_scope(data.get("Scope")):
+        return None
+    if data.get("Name", resource.get("Name")) != resource.get("Name"):
+        return None
+    return resource
+
+
 def _values_for_scope(store, scope):
     return store.values_scoped(get_account_id(), _scope_home_region(scope))
 
@@ -527,7 +538,7 @@ def _get_web_acl(data):
     uid = data.get("Id", "")
     if err := _validate_web_acl_id(uid):
         return err
-    acl = _resource_from_scope(_web_acls, uid, data.get("Scope", "REGIONAL"))
+    acl = _named_resource(_web_acls, data)
     if not acl:
         return _waf_err("WAFNonexistentItemException", f"WebACL {uid} not found")
     acl_body = _shape_view(acl, "WebACL")
@@ -536,7 +547,7 @@ def _get_web_acl(data):
 
 def _update_web_acl(data):
     uid = data.get("Id", "")
-    acl = _resource_from_scope(_web_acls, uid, data.get("Scope", "REGIONAL"))
+    acl = _named_resource(_web_acls, data)
     if not acl:
         return _waf_err("WAFNonexistentItemException", f"WebACL {uid} not found")
     lock_token = data.get("LockToken", "")
@@ -549,7 +560,7 @@ def _update_web_acl(data):
 def _delete_web_acl(data):
     uid = data.get("Id", "")
     scope = data.get("Scope", "REGIONAL")
-    acl = _resource_from_scope(_web_acls, uid, scope)
+    acl = _named_resource(_web_acls, data)
     if not acl:
         return _waf_err("WAFNonexistentItemException", f"WebACL {uid} not found")
     lock_token = data.get("LockToken", "")
@@ -751,7 +762,7 @@ def _create_ip_set(data):
 
 def _get_ip_set(data):
     uid = data.get("Id", "")
-    ipset = _resource_from_scope(_ip_sets, uid, data.get("Scope", "REGIONAL"))
+    ipset = _named_resource(_ip_sets, data)
     if not ipset:
         return _waf_err("WAFNonexistentItemException", f"IPSet {uid} not found")
     ipset_body = _shape_view(ipset, "IPSet")
@@ -760,7 +771,7 @@ def _get_ip_set(data):
 
 def _update_ip_set(data):
     uid = data.get("Id", "")
-    ipset = _resource_from_scope(_ip_sets, uid, data.get("Scope", "REGIONAL"))
+    ipset = _named_resource(_ip_sets, data)
     if not ipset:
         return _waf_err("WAFNonexistentItemException", f"IPSet {uid} not found")
     if data.get("LockToken", "") != ipset["LockToken"]:
@@ -775,7 +786,7 @@ def _update_ip_set(data):
 def _delete_ip_set(data):
     uid = data.get("Id", "")
     scope = data.get("Scope", "REGIONAL")
-    ipset = _resource_from_scope(_ip_sets, uid, scope)
+    ipset = _named_resource(_ip_sets, data)
     if not ipset:
         return _waf_err("WAFNonexistentItemException", f"IPSet {uid} not found")
     if data.get("LockToken", "") != ipset["LockToken"]:
@@ -832,7 +843,7 @@ def _create_regex_pattern_set(data):
 
 def _get_regex_pattern_set(data):
     uid = data.get("Id", "")
-    rps = _resource_from_scope(_regex_pattern_sets, uid, data.get("Scope", "REGIONAL"))
+    rps = _named_resource(_regex_pattern_sets, data)
     if not rps:
         return _waf_err("WAFNonexistentItemException", f"RegexPatternSet {uid} not found")
     return json_response({"RegexPatternSet": _regex_pattern_set_body(rps), "LockToken": rps["LockToken"]})
@@ -840,7 +851,7 @@ def _get_regex_pattern_set(data):
 
 def _update_regex_pattern_set(data):
     uid = data.get("Id", "")
-    rps = _resource_from_scope(_regex_pattern_sets, uid, data.get("Scope", "REGIONAL"))
+    rps = _named_resource(_regex_pattern_sets, data)
     if not rps:
         return _waf_err("WAFNonexistentItemException", f"RegexPatternSet {uid} not found")
     if data.get("LockToken", "") != rps["LockToken"]:
@@ -855,7 +866,7 @@ def _update_regex_pattern_set(data):
 def _delete_regex_pattern_set(data):
     uid = data.get("Id", "")
     scope = data.get("Scope", "REGIONAL")
-    rps = _resource_from_scope(_regex_pattern_sets, uid, scope)
+    rps = _named_resource(_regex_pattern_sets, data)
     if not rps:
         return _waf_err("WAFNonexistentItemException", f"RegexPatternSet {uid} not found")
     if data.get("LockToken", "") != rps["LockToken"]:
@@ -907,7 +918,7 @@ def _create_rule_group(data):
 
 def _get_rule_group(data):
     uid = data.get("Id", "")
-    rg = _resource_from_scope(_rule_groups, uid, data.get("Scope", "REGIONAL"))
+    rg = _named_resource(_rule_groups, data)
     if not rg:
         return _waf_err("WAFNonexistentItemException", f"RuleGroup {uid} not found")
     rg_body = _shape_view(rg, "RuleGroup")
@@ -916,7 +927,7 @@ def _get_rule_group(data):
 
 def _update_rule_group(data):
     uid = data.get("Id", "")
-    rg = _resource_from_scope(_rule_groups, uid, data.get("Scope", "REGIONAL"))
+    rg = _named_resource(_rule_groups, data)
     if not rg:
         return _waf_err("WAFNonexistentItemException", f"RuleGroup {uid} not found")
     if data.get("LockToken", "") != rg["LockToken"]:
@@ -931,7 +942,7 @@ def _update_rule_group(data):
 
 def _delete_rule_group(data):
     uid = data.get("Id", "")
-    rg = _resource_from_scope(_rule_groups, uid, data.get("Scope", "REGIONAL"))
+    rg = _named_resource(_rule_groups, data)
     if not rg:
         return _waf_err("WAFNonexistentItemException", f"RuleGroup {uid} not found")
     arn = rg["ARN"]

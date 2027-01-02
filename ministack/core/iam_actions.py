@@ -1420,11 +1420,17 @@ def extract_resource_arn(service: str, method: str, path: str,
         arn = _safe_json_field(body, "ARN")
         if arn:
             return arn
+        scope = str(_safe_json_field(body, "Scope") or "REGIONAL").upper()
+        prefix = f"arn:aws:wafv2:{region}:{account_id}:{'global' if scope == 'CLOUDFRONT' else 'regional'}"
+        action = _action_from_target(headers) or ""
+        if action == "DescribeManagedRuleGroup":
+            return f"{prefix}/managedruleset/*/*"
         name = _safe_json_field(body, "Name")
-        if name:
-            scope = _safe_json_field(body, "Scope") or "REGIONAL"
-            prefix = "regional" if scope == "REGIONAL" else "global"
-            return f"arn:aws:wafv2:{region}:{account_id}:{prefix}/webacl/{name}/*"
+        operation = re.fullmatch(r"(Create|Get|Update|Delete)(IPSet|RegexPatternSet|RuleGroup|WebACL)", action)
+        if name and operation:
+            verb, resource_type = operation.groups()
+            resource_id = "*" if verb == "Create" else _safe_json_field(body, "Id") or "*"
+            return f"{prefix}/{resource_type.lower()}/{name}/{resource_id}"
         return "*"
 
     if service in ("elasticmapreduce", "emr"):
