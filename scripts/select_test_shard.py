@@ -17,6 +17,47 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+SHARD_COUNTS = {"parallel": 3, "serial": 2, "data_plane": 2}
+PARALLEL_WORKERS = 3
+PROFILE_DIR = Path(__file__).with_name("shard_weights")
+
+
+def profile(mode):
+    path = PROFILE_DIR / f"{mode}.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def file_weights(counts, snapshot):
+    if not snapshot:
+        return counts
+    return {
+        path: snapshot["seconds"].get(path, count * snapshot["seconds_per_test"])
+        for path, count in counts.items()
+    }
+
+
+def elapsed(files, counts, weights, mode):
+    if mode != "parallel":
+        return sum(weights[f] for f in files)
+    # xdist loadfile queues larger test counts first. Approximate its dynamic
+    # dispatch by assigning the next whole file to the first free worker.
+    workers = [0.0] * PARALLEL_WORKERS
+    for f in sorted(files, key=counts.__getitem__, reverse=True):
+        workers[workers.index(min(workers))] += weights[f]
+    return max(workers)
+
+
+def report_shards(shards, counts, weights, mode):
+    totals = []
+    for i, files in enumerate(shards):
+        seconds = elapsed(files, counts, weights, mode)
+        totals.append(seconds)
+        tests = sum(counts[f] for f in files)
+        print(f"{mode} shard {i}: tests={tests}, files={len(files)}, estimated {seconds:.1f}s", file=sys.stderr)
+    spread = (max(totals) - min(totals)) / max(totals) if max(totals) else 0
+    print(f"Estimated imbalance (range / slowest): {spread:.1%}", file=sys.stderr)
+
+
 def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict[str, int]:
     """Collect test counts per file, split by mode, in a single pytest pass.
 
@@ -56,12 +97,28 @@ def collect_by_file(mode: str | None = None) -> dict[str, dict[str, int]] | dict
     return {f: c[mode] for f, c in counts.items() if c.get(mode)}
 
 
-def build_shards(counts: dict[str, int], n: int) -> list[list[str]]:
+def build_shards(weights: dict[str, float], n: int) -> list[list[str]]:
+    """Assign whole files to the lightest shard, breaking equal weights by path."""
     shards, totals = [[] for _ in range(n)], [0] * n
-    for f in sorted(counts, key=counts.__getitem__, reverse=True):
+    for f in sorted(weights, key=lambda path: (-weights[path], path)):
         i = min(range(n), key=totals.__getitem__)
         shards[i].append(f)
-        totals[i] += counts[f]
+        totals[i] += weights[f]
+    return shards
+
+
+def plan(counts, mode, n, snapshot):
+    weights = file_weights(counts, snapshot)
+    if mode != "parallel" or not snapshot:
+        return build_shards(weights, n)
+
+    # Break equal projected finish times by work, then by shard index.
+    shards = [[] for _ in range(n)]
+    for f in sorted(weights, key=lambda path: (-weights[path], path)):
+        def cost(files):
+            return elapsed(files + [f], counts, weights, mode), sum(weights[x] for x in files)
+
+        min(shards, key=cost).append(f)
     return shards
 
 
@@ -69,7 +126,7 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--shard-index", type=int, required=True)
     p.add_argument("--shard-count", type=int, required=True)
-    p.add_argument("--mode", choices=["parallel", "serial", "data_plane"], required=True)
+    p.add_argument("--mode", choices=SHARD_COUNTS, required=True)
     p.add_argument("--exclude", action="append", default=[])
     p.add_argument("--format", choices=["shell", "json"], default="shell")
     args = p.parse_args()
@@ -81,7 +138,10 @@ def main() -> None:
 
     counts = collect_by_file(args.mode)
     counts = {f: c for f, c in counts.items() if f not in args.exclude}
-    shards = build_shards(counts, args.shard_count)
+    snapshot = profile(args.mode)
+    shards = plan(counts, args.mode, args.shard_count, snapshot)
+    if snapshot:
+        report_shards(shards, counts, file_weights(counts, snapshot), args.mode)
     selected = shards[args.shard_index]
 
     if args.format == "json":

@@ -134,10 +134,29 @@ jobs:
             exit 0
           fi
           if [ "${{ matrix.mode }}" = "serial" ]; then
-            pytest ${{ steps.shard.outputs.files }} -v --tb=short -m "serial and not data_plane and not auth_contract" --durations=10
+            pytest ${{ steps.shard.outputs.files }} -v --tb=short -m "serial and not data_plane and not auth_contract" --durations=10 \
+              -o junit_family=xunit1 --junitxml=shard.xml
           else
-            pytest ${{ steps.shard.outputs.files }} -v -n 3 --dist=loadfile -m "not serial and not data_plane and not auth_contract" --durations=25
+            pytest ${{ steps.shard.outputs.files }} -v -n 3 --dist=loadfile -m "not serial and not data_plane and not auth_contract" --durations=25 \
+              -o junit_family=xunit1 --junitxml=shard.xml
           fi
+
+      - name: Summarize shard durations
+        id: timings
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.shard.outputs.files != ''
+        run: python scripts/shard_timings.py shard.xml
+
+      - name: Upload per-file durations
+        if: steps.timings.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: timings-${{ matrix.mode }}-${{ matrix.shard_index }}
+          path: timings.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
 
       - name: Upload MiniStack log
         if: always()
@@ -296,7 +315,25 @@ jobs:
             echo "No tests for this shard"
             exit 0
           fi
-          pytest ${{ steps.shard.outputs.files }} -v --tb=short -m "data_plane and not auth_contract" --durations=25
+          pytest ${{ steps.shard.outputs.files }} -v --tb=short -m "data_plane and not auth_contract" --durations=25 \
+              -o junit_family=xunit1 --junitxml=shard.xml
+
+      - name: Summarize shard durations
+        id: timings
+        continue-on-error: true
+        if: github.event_name == 'push' && steps.shard.outputs.files != ''
+        run: python scripts/shard_timings.py shard.xml
+
+      - name: Upload per-file durations
+        if: steps.timings.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: timings-${{ matrix.mode }}-${{ matrix.shard_index }}
+          path: timings.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
 
       - name: Upload MiniStack log
         if: always()
