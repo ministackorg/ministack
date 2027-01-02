@@ -964,6 +964,29 @@ def test_eventbridge_put_rule_v2(eb):
     assert described["Name"] == "eb-rule-v2"
     assert described["State"] == "ENABLED"
 
+def test_eventbridge_put_rule_update_keeps_no_omitted_values(eb):
+    """State and Description captured on AWS (us-east-1, 2026-12-31), RoleArn from the PutRule API reference."""
+    name = f"eb-rule-update-{_uuid_mod.uuid4().hex[:8]}"
+    target = {"Id": "t", "Arn": "arn:aws:sqs:us-east-1:000000000000:q"}
+    eb.put_rule(Name=name, ScheduleExpression="rate(1 day)", State="DISABLED", Description="first",
+                RoleArn="arn:aws:iam::000000000000:role/eb-update", Tags=[{"Key": "stage", "Value": "dev"}])
+    try:
+        eb.put_targets(Rule=name, Targets=[target])
+        arn = eb.put_rule(Name=name, ScheduleExpression="rate(1 day)")["RuleArn"]
+        rule = eb.describe_rule(Name=name)
+        assert rule["State"] == "ENABLED"
+        assert "Description" not in rule and "RoleArn" not in rule
+        # Targets and tags stay.
+        assert eb.list_targets_by_rule(Rule=name)["Targets"] == [target]
+        assert eb.list_tags_for_resource(ResourceARN=arn)["Tags"] == [{"Key": "stage", "Value": "dev"}]
+
+        eb.put_rule(Name=name, ScheduleExpression="rate(1 day)", State="DISABLED", Description="second")
+        rule = eb.describe_rule(Name=name)
+        assert (rule["State"], rule["Description"]) == ("DISABLED", "second")
+    finally:
+        eb.remove_targets(Rule=name, Ids=["t"])
+        eb.delete_rule(Name=name)
+
 def test_eventbridge_put_targets_v2(eb):
     eb.put_rule(Name="eb-tgt-v2", ScheduleExpression="rate(10 minutes)", State="ENABLED")
     eb.put_targets(

@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **EventBridge — `PutRule` updates** — an update without `State`, `Description` or `RoleArn` kept the old values, so a disabled rule stayed disabled. The rule is now replaced as on AWS (us-east-1, 2026-12-31): it is enabled again and the other two are removed. Contributed by @jankreimeier.
 - **EventBridge — when scheduled rules run** — a new `rate()` rule waited a full interval, and a changed, re-enabled or recreated `cron()` rule ran at once if one of its times had passed. A new or changed `rate()` now runs right away and `cron()` waits for its next time, as on AWS (us-east-1, 2026-12-31). A restart keeps the last run of `rate()` rules. Contributed by @jankreimeier.
 - **EventBridge — invalid schedules** — `PutRule` accepted schedules AWS refuses, such as `cron(0 25 * * ? *)`, and that rule then stopped every scheduled rule after it. `PutRule` and `AWS::Events::Rule` now refuse them, and `PutRule` one without a schedule or pattern, with AWS's errors (us-east-1, 2026-12-31). Rules already saved are skipped. Contributed by @jankreimeier.
 - **Step Functions — JSONata `Succeed` output** — a `Succeed` state under `QueryLanguage: "JSONata"` ignored its `Output` field and passed input through unchanged. It now evaluates `Output` (with `$states.input`, `$states.context`, and workflow variables) in executions, `Parallel`/`Map` branches, and `TestState`, and fails with `States.QueryEvaluationError` on evaluation errors (us-east-1). Contributed by @Areson.

@@ -591,9 +591,10 @@ def _put_rule(data):
         "EventBusName": bus,
         "ScheduleExpression": schedule,
         "EventPattern": event_pattern,
-        "State": data.get("State", existing.get("State", "ENABLED")),
-        "Description": data.get("Description", existing.get("Description", "")),
-        "RoleArn": data.get("RoleArn", existing.get("RoleArn", "")),
+        # An update replaces the rule: values it leaves out are not kept.
+        "State": data.get("State") or "ENABLED",
+        "Description": data.get("Description") or "",
+        "RoleArn": data.get("RoleArn") or "",
         "ManagedBy": existing.get("ManagedBy", ""),
         "CreatedBy": get_account_id(),
         "CreationTime": existing.get("CreationTime", _now_ts()),
