@@ -936,13 +936,18 @@ def _client_credentials_scope_error(pool: dict, client: dict, requested: str | N
     return 400, {"Content-Type": "application/json"}, json.dumps({"error": error}).encode()
 
 
+# The first amr value -> acr, as AWS pairs them (measured): a password, a passkey, a password with a TOTP code.
+_ACR_BY_AMR = {"pwd": "urn:cognito:loa:1", "swk": "urn:cognito:loa:3", "mfa": "urn:cognito:loa:4"}
+
+
 def _fake_token(sub: str, pool_id: str, client_id: str, token_type: str = "access",
                  username: str = "", user_attrs: dict | None = None,
                  groups: list[str] | None = None,
                  nonce: str = "",
                  trigger_source: str = "TokenGeneration_Authentication",
                  client_metadata: dict | None = None, origin_jti: str = "",
-                 scope: str | None = None, expires_at: int | None = None, audience: str = "") -> str:
+                 scope: str | None = None, expires_at: int | None = None, audience: str = "",
+                 amr: list | None = None) -> str:
     """Return a JWT signed with the RSA key when cryptography is available.
 
     For ``access`` and ``id`` tokens, runs the user pool's PreTokenGeneration
@@ -950,7 +955,8 @@ def _fake_token(sub: str, pool_id: str, client_id: str, token_type: str = "acces
     Refresh tokens are opaque in AWS and skip the trigger. ``scope`` is the
     grant's scopes; None for API sign-ins. ``audience`` is the resource the
     sign-in was bound to (RFC 8707): the access token's ``aud``, kept in the
-    refresh token for the tokens it mints.
+    refresh token for the tokens it mints. ``amr`` is how the user signed in,
+    kept there too; None where AWS's value is not known.
     """
     granted = _API_TOKEN_SCOPE if scope is None else scope
     now = int(time.time())
@@ -963,6 +969,9 @@ def _fake_token(sub: str, pool_id: str, client_id: str, token_type: str = "acces
         "exp": expires_at or now + _token_validity(pool_id, client_id, token_type),
         "jti": new_uuid(),
     }
+    if amr:
+        claims["amr"] = amr
+        claims["acr"] = _ACR_BY_AMR[amr[0]]
     if token_type == "id":
         # IdToken uses 'aud' (not 'client_id') per OIDC spec
         claims["aud"] = client_id
@@ -5990,6 +5999,13 @@ def _record_auth_event(pool: dict, user: dict, data: dict, event_type: str, resp
     """Log an auth event with the verdict AWS gives a low-risk request, when the pool logs events."""
     if not _threat_protection_on(pool.get("UserPoolAddOns")):
         return
+    open_event = _open_sign_in_event(user, data) if event_type == "SignIn" else None
+    if open_event:
+        open_event.update(EventResponse=response, _session=session or open_event["_session"])
+        open_event["ChallengeResponses"] += [{"ChallengeName": n, "ChallengeResponse": r} for n, r in challenges]
+        if response == "Pass":
+            del open_event["_session"]
+        return
     event = {
         "EventId": new_uuid(),
         "EventType": event_type,
@@ -6010,6 +6026,13 @@ def _record_auth_event(pool: dict, user: dict, data: dict, event_type: str, resp
         # The challenge session that will answer this InProgress sign-in.
         event["_session"] = session
     user.setdefault("_auth_events", []).append(event)
+
+
+def _open_sign_in_event(user: dict, data: dict):
+    """The event of the sign-in that a challenge response goes on with, or None."""
+    responses = data.get("ChallengeResponses") or {}
+    token = data.get("Session") or responses.get("PASSWORD_CLAIM_SECRET_BLOCK")
+    return next((e for e in user.get("_auth_events", []) if token and e.get("_session") == token), None)
 
 
 def _finish_auth_event(user: dict, session: str | None, challenge: str, passed: bool) -> None:
@@ -6277,7 +6300,7 @@ def _apply_postauth_trigger(pool_id: str, client_id: str, user: dict, client_met
 def _build_auth_result(pool_id: str, client_id: str, user: dict, nonce: str = "",
                         trigger_source: str = "TokenGeneration_Authentication",
                         client_metadata: dict | None = None, origin_jti: str = "",
-                        scope: str | None = None, audience: str = "") -> dict:
+                        scope: str | None = None, audience: str = "", amr: list | None = None) -> dict:
     if trigger_source in ("TokenGeneration_Authentication", "TokenGeneration_NewPasswordChallenge"):
         _apply_postauth_trigger(pool_id, client_id, user, client_metadata,
                                 new_device_used=trigger_source == "TokenGeneration_NewPasswordChallenge")
@@ -6293,13 +6316,13 @@ def _build_auth_result(pool_id: str, client_id: str, user: dict, nonce: str = ""
                                     user_attrs=attrs, groups=groups,
                                     trigger_source=trigger_source,
                                     client_metadata=client_metadata, origin_jti=origin_jti, scope=scope,
-                                    audience=audience),
+                                    audience=audience, amr=amr),
         "IdToken": _fake_token(sub, pool_id, client_id, "id", username=username,
                                user_attrs=attrs, groups=groups, nonce=nonce,
                                trigger_source=trigger_source,
-                               client_metadata=client_metadata, origin_jti=origin_jti, scope=scope),
+                               client_metadata=client_metadata, origin_jti=origin_jti, scope=scope, amr=amr),
         "RefreshToken": _fake_token(sub, pool_id, client_id, "refresh", origin_jti=origin_jti, scope=scope,
-                                    audience=audience),
+                                    audience=audience, amr=amr),
         "TokenType": "Bearer",
         "ExpiresIn": _token_validity(pool_id, client_id, "access"),
     }
@@ -6328,7 +6351,7 @@ def _password_auth_result(pool: dict, pid: str, cid: str, user: dict, username: 
     if mfa_challenge:
         return json_response(mfa_challenge)
     return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
-        pid, cid, user, client_metadata=client_metadata)})
+        pid, cid, user, client_metadata=client_metadata, amr=["pwd"])})
 
 
 def _no_password_error(user: dict):
@@ -6443,12 +6466,16 @@ def _respond_to_password_verifier(data: dict, cid: str):
             return denied
     if session["client_id"] != cid:
         return denied
+    # USER_AUTH answers with a Session, which a right proof spends. A proof without it does not (measured).
+    one_time = bool(data.get("Session")) and not custom
+    if one_time and session.get("used"):
+        return _session_spent()
     pool = _user_pools.get(session["pool_id"])
     if not pool:
         return error_response_json("ResourceNotFoundException",
                                    f"Pool {session['pool_id']} not found.", 400)
     user = _resolve_user(pool, session["username"])[0]
-    # A challenge answers any number of proofs until the session expires, as on AWS.
+    # A USER_SRP_AUTH challenge answers any number of proofs until the session expires, as on AWS.
     if user is None or not _srp_proof_valid(session["pool_id"], user, session["srp"], responses):
         if user is not None and not custom:
             _record_auth_event(pool, user, data, "SignIn", "Fail", (("Password", "Failure"),))
@@ -6461,6 +6488,8 @@ def _respond_to_password_verifier(data: dict, cid: str):
     if user.get("UserStatus") == "RESET_REQUIRED":
         return _password_reset_required()
     client_metadata = data.get("ClientMetadata", {})
+    if one_time and not _spend_session(session):
+        return _session_spent()
     if not custom:
         return _password_auth_result(pool, session["pool_id"], cid, user, user["Username"],
                                      client_metadata, data)
@@ -6496,12 +6525,28 @@ def _available_challenges(pool: dict, user: dict | None) -> list:
     (eu-north-1 capture).
     """
     factors = _available_first_auth_factors(pool)
-    if user is None:
-        return ["EMAIL_OTP"] if "EMAIL_OTP" in factors else ["PASSWORD_SRP", "PASSWORD"]
-    available = ["PASSWORD_SRP", "PASSWORD"] if user.get("_password") else []
-    if "EMAIL_OTP" in factors and _attr_list_to_dict(user.get("Attributes", [])).get("email"):
+    # A user who turned on MFA needs the password. A passkey only stands in for MFA the pool requires (measured).
+    owes_mfa = user is not None and _user_owes_mfa(pool, user)
+    passkey = "WEB_AUTHN" in _first_auth_factors(pool.get("Policies")) and _relying_party_id(pool) and (
+        user is None or _usable_passkeys(pool, user)) and (not owes_mfa or _passkey_replaces_mfa(pool))
+    if user is None and "EMAIL_OTP" in factors:
+        return ["EMAIL_OTP"]
+    available = ["PASSWORD_SRP", "PASSWORD"] if user is None or user.get("_password") else []
+    if user and not owes_mfa and "EMAIL_OTP" in factors and _attr_list_to_dict(user.get("Attributes", [])).get("email"):
         available.append("EMAIL_OTP")
-    return available
+    return [*available, *(["WEB_AUTHN"] if passkey else [])]
+
+
+def _user_owes_mfa(pool: dict, user: dict) -> bool:
+    """Whether the pool requires MFA or the user turned it on, by TOTP or SMS."""
+    mfa = pool.get("MfaConfiguration", "OFF")
+    return mfa == "ON" or (mfa == "OPTIONAL" and (
+        bool(user.get("_mfa_enabled"))
+        or bool(user.get("_totp_secret") and user.get("_totp_hosted"))))
+
+
+def _passkey_replaces_mfa(pool: dict) -> bool:
+    return pool.get("MfaConfiguration") == "ON" and _webauthn_is_multi_factor(pool.get("WebAuthnConfiguration"))
 
 
 def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
@@ -6531,21 +6576,36 @@ def _initiate_user_auth(pool: dict, pid: str, cid: str, data: dict):
         return error_response_json("UserNotConfirmedException", "User is not confirmed.", 400)
 
     # A client that hides users is told of a disabled one by the first factor's answer (measured).
-    available = _available_challenges(pool, None if disabled else user)
+    available = _available_challenges(pool, user)
     if not available:
         return error_response_json("InvalidParameterException", "Invalid input given", 400)
+    # A single factor starts without being chosen.
+    if "WEB_AUTHN" in available and (preferred == "WEB_AUTHN" or (not preferred and len(available) == 1)):
+        return _start_passkey_challenge(pool, pid, cid, user, username, data, AvailableChallenges=available)
+    # So does a lone EMAIL_OTP, unless another challenge was preferred (eu-north-1 capture).
+    if "EMAIL_OTP" in available and (preferred == "EMAIL_OTP" or (not preferred and len(available) == 1)):
+        return _start_email_otp(pool, pid, cid, user, username, data, AvailableChallenges=available)
     if preferred in available:
         return _continue_user_auth(pool, pid, cid, user, username, preferred, params, data)
-    # A lone EMAIL_OTP starts at once, unless another challenge was preferred (eu-north-1 capture).
-    if available == ["EMAIL_OTP"] and not preferred:
-        return _start_email_otp(pool, pid, cid, None if disabled else user, username, offered=True)
     token, _session = _user_auth_session(pid, cid, user, username)
+    _follow_user_auth(pool, user, data, token)
     return json_response({"ChallengeName": "SELECT_CHALLENGE", "Session": token, "ChallengeParameters": {},
                           "AvailableChallenges": available})
 
 
 def _user_disabled():
     return error_response_json("NotAuthorizedException", "User is disabled.", 400)
+
+
+def _session_spent():
+    return error_response_json(
+        "NotAuthorizedException", "Invalid session for the user, session can only be used once.", 400)
+
+
+def _spend_session(session: dict) -> bool:
+    """Use a one-time session up. False when another request, on another thread, got there first."""
+    mine = new_uuid()
+    return session.setdefault("used", mine) == mine
 
 
 def _user_auth_session(pid: str, cid: str, user: dict | None, username: str) -> tuple:
@@ -6555,24 +6615,32 @@ def _user_auth_session(pid: str, cid: str, user: dict | None, username: str) -> 
     return token, session
 
 
-def _start_email_otp(pool: dict, pid: str, cid: str, user: dict | None, username: str, offered: bool = False):
-    """Mail an EMAIL_OTP sign-in code and answer its challenge; an unknown user gets a made-up destination."""
+def _follow_user_auth(pool: dict, user: dict | None, data: dict, token: str) -> None:
+    """Keep one auth event for a USER_AUTH sign-in: open since it started, and carried along to each new session."""
+    if user is not None:
+        _record_auth_event(pool, user, data, "SignIn", "InProgress", session=token)
+
+
+def _start_email_otp(pool: dict, pid: str, cid: str, user: dict | None, username: str, data: dict, **extra):
+    """Mail an EMAIL_OTP sign-in code and answer its challenge. An unknown user gets a made-up destination, and a
+    disabled one of a client that hides users the same answer without a mail."""
     token, session = _user_auth_session(pid, cid, user, username)
+    _follow_user_auth(pool, user, data, token)
     session["challenge"] = "EMAIL_OTP"
     attrs = _attr_list_to_dict(user.get("Attributes", [])) if user else {}
     if attrs.get("email"):
         session["otp_code"] = _EMAIL_OTP_CODE
-        _send_email_otp(pool, user["Username"], attrs, _EMAIL_OTP_CODE, sender={
-            "trigger": "Authentication", "user_name": user["Username"], "user_status": user.get("UserStatus"),
-            "client_id": cid})
+        if user.get("Enabled", True):
+            _send_email_otp(pool, user["Username"], attrs, _EMAIL_OTP_CODE, sender={
+                "trigger": "Authentication", "user_name": user["Username"], "user_status": user.get("UserStatus"),
+                "client_id": cid})
         destination = _masked_destination(attrs["email"])
     else:
         destination = f"{username[:1]}***@{secrets.choice(string.ascii_lowercase)}***"
-    body = {"ChallengeName": "EMAIL_OTP", "Session": token,
-            "ChallengeParameters": {"CODE_DELIVERY_DELIVERY_MEDIUM": "EMAIL", "CODE_DELIVERY_DESTINATION": destination}}
-    if offered:
-        body["AvailableChallenges"] = ["EMAIL_OTP"]
-    return json_response(body)
+    return json_response({
+        "ChallengeName": "EMAIL_OTP", "Session": token,
+        "ChallengeParameters": {"CODE_DELIVERY_DELIVERY_MEDIUM": "EMAIL", "CODE_DELIVERY_DESTINATION": destination},
+        **extra})
 
 
 def _respond_to_email_otp(pool: dict, pid: str, cid: str, data: dict):
@@ -6586,10 +6654,14 @@ def _respond_to_email_otp(pool: dict, pid: str, cid: str, data: dict):
     if not code:
         return _missing_parameter("EMAIL_OTP_CODE")
     if user is None or not hmac.compare_digest(str(code), session.get("otp_code", "")):
+        if user is not None:
+            _record_auth_event(pool, user, data, "SignIn", "Fail", (("OneTimeCode", "Failure"),))
         return error_response_json("CodeMismatchException", "Invalid code or auth state for the user.", 400)
-    session["used"] = True
+    if not _spend_session(session):
+        return _session_spent()
     if not user.get("Enabled", True):
         return _user_disabled()
+    _record_auth_event(pool, user, data, "SignIn", "Pass", (("OneTimeCode", "Success"),))
     return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
         pid, cid, user, client_metadata=data.get("ClientMetadata"))})
 
@@ -6598,12 +6670,13 @@ def _continue_user_auth(pool: dict, pid: str, cid: str, user: dict | None, usern
                         params: dict, data: dict, client_metadata: dict | None = None):
     """Go on with the chosen first factor, whose parameters came along with the choice."""
     if challenge == "EMAIL_OTP":
-        return _start_email_otp(pool, pid, cid, user, username)
+        return _start_email_otp(pool, pid, cid, user, username, data)
     if challenge == "PASSWORD_SRP":
         err = _srp_a_error(params.get("SRP_A"))
         if err:
             return err
         token, srp_params = _start_srp_session(pid, cid, user, user["Username"] if user else username, params["SRP_A"])
+        _follow_user_auth(pool, user, data, token)
         return json_response({"ChallengeName": "PASSWORD_VERIFIER", "Session": token,
                               "ChallengeParameters": srp_params})
     if not params.get("PASSWORD"):
@@ -6631,8 +6704,7 @@ def _open_user_auth_session(pool: dict, cid: str, data: dict) -> tuple:
     if session is None or session.get("auth_flow") != "USER_AUTH":
         return None, None, error_response_json("CodeMismatchException", "Invalid code/session provided", 400)
     if session.get("used"):
-        return None, None, error_response_json(
-            "NotAuthorizedException", "Invalid session for the user, session can only be used once.", 400)
+        return None, None, _session_spent()
     mismatch = error_response_json("CodeMismatchException", "Invalid code or auth state for the user.", 400)
     if session["client_id"] != cid:
         return None, None, mismatch
@@ -6641,10 +6713,17 @@ def _open_user_auth_session(pool: dict, cid: str, data: dict) -> tuple:
     named, err = _sign_in_user(pool, responses["USERNAME"])
     if named is None and _resolve_user(pool, responses["USERNAME"])[0] is not None:  # the sub
         return None, None, _hidden_user_error(pool, cid, err)
+    hides = _hides_user_existence(pool, cid)
+    passkey = data.get("ChallengeName") == "WEB_AUTHN"
+    if named is None and passkey:
+        return None, None, _passkey_failed() if hides else err
     if named is None or named["Username"] != session["username"]:
         return None, None, mismatch
-    if not named.get("Enabled", True) and not _hides_user_existence(pool, cid):
+    if not named.get("Enabled", True) and not hides:
         return None, None, _user_disabled()
+    if not named.get("Enabled", True) and passkey:
+        return None, None, error_response_json(
+            "NotAuthorizedException", "Disabled user cannot authenticate with WebAuthn.", 400)
     return session, named, None
 
 
@@ -6659,12 +6738,110 @@ def _respond_to_select_challenge(pool: dict, pid: str, cid: str, data: dict):
     answer = responses.get("ANSWER")
     if not answer:
         return _missing_parameter("ANSWER")
-    if answer not in _available_challenges(pool, user if user and user.get("Enabled", True) else None):
-        return error_response_json("InvalidParameterException", "The selected challenge is not available.", 400)
+    if answer not in _available_challenges(pool, user):
+        needs_password = answer in ("EMAIL_OTP", "WEB_AUTHN") and user is not None and _user_owes_mfa(pool, user)
+        return error_response_json("InvalidParameterException", "Password Challenge is Required to SignIn."
+                                   if needs_password else "The selected challenge is not available.", 400)
     # An accepted choice uses the session up, even when the password that came with it is wrong or missing (measured).
-    session["used"] = True
+    if not _spend_session(session):
+        return _session_spent()
+    if answer == "WEB_AUTHN":
+        return _start_passkey_challenge(pool, pid, cid, user, session["username"], data)
     return _continue_user_auth(pool, pid, cid, user, session["username"], answer, responses, data,
                                data.get("ClientMetadata"))
+
+
+_PASSKEY_SIGN_IN_ERRORS = {
+    "type": ("InvalidParameterException", "Client data type should be 'get' on authentication"),
+    "challenge": ("InvalidParameterException", "Challenge does not match"),
+    "origin": ("NotAuthorizedException", "Origin is not allowed"),
+    "cross_origin": ("NotAuthorizedException", "Cross origin is not supported"),
+    "rp_id": ("NotAuthorizedException", "RpId is not valid"),
+    "presence": ("NotAuthorizedException", "User should be present"),
+    "verification": ("NotAuthorizedException", "User should be verified"),
+    "signature": ("NotAuthorizedException", "Invalid credential"),
+    "counter": ("NotAuthorizedException", "Invalid credential"),
+    "unknown": ("NotAuthorizedException", "Credential does not exist"),
+    "malformed": ("InvalidParameterException", "Credential data is not valid."),
+    "content": ("InvalidParameterException", "Credential data is not valid"),
+}
+
+
+def _passkey_failed():
+    return error_response_json("NotAuthorizedException", "Failed to authenticate Passkey.", 400)
+
+
+def _start_passkey_challenge(pool: dict, pid: str, cid: str, user: dict | None, username: str, data: dict, **extra):
+    """Answer WEB_AUTHN with the options for navigator.credentials.get().
+
+    AWS pads the list of some users with made-up credential IDs. Here only an unknown user gets one.
+    """
+    token, session = _user_auth_session(pid, cid, user, username)
+    _follow_user_auth(pool, user, data, token)
+    challenge = session["passkey_challenge"] = _b64url(secrets.token_bytes(16))
+    if user is None:
+        made_up = _b64url(hashlib.sha256(f"{pid}:{username}".encode()).digest()[:20])
+        allowed = [{"type": "public-key", "id": made_up, "transports": ["hybrid", "internal"]}]
+    else:
+        allowed = [{"type": "public-key", "id": c["CredentialId"], "transports": c["AuthenticatorTransports"]}
+                   for c in _usable_passkeys(pool, user)]
+    options = {
+        "challenge": challenge,
+        "timeout": int((session["expires_at"] - session["created_at"]) * 1000),
+        "rpId": _relying_party_id(pool),
+        "allowCredentials": allowed,
+        "userVerification": _sign_in_user_verification(pool),
+    }
+    return json_response({"ChallengeName": "WEB_AUTHN", "Session": token, "ChallengeParameters": {
+        "CREDENTIAL_REQUEST_OPTIONS": json.dumps(options, separators=(",", ":"))}, **extra})
+
+
+def _sign_in_user_verification(pool: dict) -> str:
+    return "required" if _passkey_replaces_mfa(pool) else _user_verification(pool)
+
+
+def _respond_to_passkey_challenge(pool: dict, pid: str, cid: str, data: dict):
+    """WEB_AUTHN for RespondToAuthChallenge and its admin variant. A refused passkey leaves the session open."""
+    session, user, err = _open_user_auth_session(pool, cid, data)
+    if err:
+        return err
+    if not session.get("passkey_challenge"):
+        return error_response_json("NotAuthorizedException", "Invalid session for the user", 400)
+    text = data["ChallengeResponses"].get("CREDENTIAL")
+    if not text:
+        return _missing_parameter("CREDENTIAL")
+    if user is None:
+        return _passkey_failed()
+    err = _passkey_library_error()
+    if err:
+        return err
+    try:
+        try:
+            credential = json.loads(text)
+        except (TypeError, ValueError) as e:
+            raise _PasskeyError("malformed") from e
+        handle = _passkey_response(credential).get("userHandle")
+        passkey_id = _b64url(_unb64url(credential.get("rawId")))
+        if not isinstance(handle, (str, type(None))):
+            raise _PasskeyError("malformed")
+        passkey = next((c for c in _usable_passkeys(pool, user) if c["CredentialId"] == passkey_id), None)
+        if passkey is None or handle not in (None, _passkey_user_handle(user)):
+            raise _PasskeyError("unknown")
+        with _passkeys_lock(pool):
+            if session.get("used"):
+                return _session_spent()
+            passkey["_sign_count"] = _verify_passkey_assertion(
+                credential, passkey["RelyingPartyId"], session["passkey_challenge"],
+                _sign_in_user_verification(pool) == "required",
+                base64.b64decode(passkey["_public_key"]), passkey["_sign_count"])
+            if not _spend_session(session):
+                return _session_spent()
+    except _PasskeyError as e:
+        _record_auth_event(pool, user, data, "SignIn", "Fail", (("WebAuthn", "Failure"),))
+        return error_response_json(*_PASSKEY_SIGN_IN_ERRORS[e.reason], 400)
+    _record_auth_event(pool, user, data, "SignIn", "Pass", (("WebAuthn", "Success"),))
+    return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
+        pid, cid, user, client_metadata=data.get("ClientMetadata"), amr=["swk"])})
 
 
 def _admin_initiate_auth(data):
@@ -6864,6 +7041,9 @@ def _admin_respond_to_auth_challenge(data):
     if challenge_name == "EMAIL_OTP":
         return _respond_to_email_otp(pool, pid, cid, data)
 
+    if challenge_name == "WEB_AUTHN":
+        return _respond_to_passkey_challenge(pool, pid, cid, data)
+
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
         new_password = responses.get("NEW_PASSWORD")
@@ -6881,7 +7061,7 @@ def _admin_respond_to_auth_challenge(data):
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
         return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, trigger_source="TokenGeneration_NewPasswordChallenge",
-            client_metadata=client_metadata)})
+            client_metadata=client_metadata, amr=["pwd"])})
 
     if challenge_name == "SMS_MFA":
         username = responses.get("USERNAME")
@@ -6908,7 +7088,7 @@ def _admin_respond_to_auth_challenge(data):
                 "CodeMismatchException", "Invalid code received for user", 400)
         _finish_auth_event(user, data.get("Session"), "Mfa", True)
         return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
-            pid, cid, user, client_metadata=client_metadata)})
+            pid, cid, user, client_metadata=client_metadata, amr=["mfa", "otp", "pwd"])})
 
     if challenge_name == "MFA_SETUP":
         return _mfa_setup_response(pool, pid, cid, data, responses)
@@ -6942,7 +7122,7 @@ def _next_refresh_token(pid, cid, grace, refresh_token, claims):
     origin = claims.get("origin_jti") or refresh_token
     minted = _fake_token(claims.get("sub", ""), pid, cid, "refresh",
                          origin_jti=claims.get("origin_jti", ""), scope=claims.get("scope"),
-                         expires_at=claims.get("exp"), audience=claims.get("aud", ""))
+                         expires_at=claims.get("exp"), audience=claims.get("aud", ""), amr=claims.get("amr"))
     with _refresh_token_families_lock:
         family = _refresh_token_families.setdefault(
             origin, {"latest": refresh_token, "rotated": None, "rotated_at": 0})
@@ -7021,7 +7201,7 @@ def _refresh_auth_result(pool, pid, cid, refresh_token, reused=_refresh_token_re
     claims = _token_claims(refresh_token)
     result = _build_auth_result(pid, cid, user, trigger_source="TokenGeneration_RefreshTokens",
                                 origin_jti=claims.get("origin_jti", ""),
-                                scope=claims.get("scope"), audience=claims.get("aud", ""))
+                                scope=claims.get("scope"), audience=claims.get("aud", ""), amr=claims.get("amr"))
     grace = _rotation_grace(pool, cid)
     rotated = None
     if grace is not None:
@@ -7253,6 +7433,9 @@ def _respond_to_auth_challenge(data):
     if challenge_name == "EMAIL_OTP":
         return _respond_to_email_otp(pool, pid, cid, data)
 
+    if challenge_name == "WEB_AUTHN":
+        return _respond_to_passkey_challenge(pool, pid, cid, data)
+
     if challenge_name == "NEW_PASSWORD_REQUIRED":
         username = responses.get("USERNAME")
         new_password = responses.get("NEW_PASSWORD") or responses.get("PASSWORD")
@@ -7270,7 +7453,7 @@ def _respond_to_auth_challenge(data):
         _record_auth_event(pool, user, data, "PasswordChange", "Pass")
         return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
             pid, cid, user, trigger_source="TokenGeneration_NewPasswordChallenge",
-            client_metadata=client_metadata)})
+            client_metadata=client_metadata, amr=["pwd"])})
 
     if challenge_name == "MFA_SETUP":
         return _mfa_setup_response(pool, pid, cid, data, responses)
@@ -7289,7 +7472,7 @@ def _respond_to_auth_challenge(data):
                 "CodeMismatchException", "Invalid code received for user", 400)
         _finish_auth_event(user, data.get("Session"), "Mfa", True)
         return json_response({"ChallengeParameters": {}, "AuthenticationResult": _build_auth_result(
-            pid, cid, user, client_metadata=client_metadata)})
+            pid, cid, user, client_metadata=client_metadata, amr=["mfa", "otp", "pwd"])})
 
     return error_response_json("InvalidParameterException", f"Unsupported challenge: {challenge_name}", 400)
 
@@ -7704,7 +7887,8 @@ _PASSKEY_ATTESTED_CREDENTIAL = 0x40
 
 
 class _PasskeyError(Exception):
-    """A check that failed: malformed, type, challenge, origin, cross_origin, rp_id, presence or verification."""
+    """A check that failed: malformed, content (malformed inside the client or authenticator data), type, challenge,
+    origin, cross_origin, rp_id, presence, verification, signature or counter."""
 
     def __init__(self, reason: str):
         super().__init__(reason)
@@ -7759,6 +7943,25 @@ def _verify_passkey_registration(credential: dict, rp_id: str, challenges, requi
             "challenge": client_data["challenge"]}
 
 
+def _verify_passkey_assertion(credential: dict, rp_id: str, challenge: str, require_verification: bool,
+                              public_key: bytes, sign_count: int) -> int:
+    """Check a navigator.credentials.get() result and return the new signature counter."""
+    response = _passkey_response(credential)
+    client_data = _passkey_client_data(response, "webauthn.get")
+    if client_data.get("challenge") != challenge:
+        raise _PasskeyError("challenge")
+    _check_passkey_origin(client_data, rp_id)
+    auth_data = _unb64url(response.get("authenticatorData"))
+    _flags, new_count = _check_passkey_authenticator_data(auth_data, rp_id, require_verification)
+    signed = auth_data + hashlib.sha256(_unb64url(response["clientDataJSON"])).digest()
+    if not _passkey_signature_valid(public_key, _unb64url(response.get("signature")), signed):
+        raise _PasskeyError("signature")
+    # An authenticator without a counter always sends 0.
+    if (new_count or sign_count) and new_count <= sign_count:
+        raise _PasskeyError("counter")
+    return new_count
+
+
 def _passkey_response(credential) -> dict:
     response = credential.get("response") if isinstance(credential, dict) else None
     if not isinstance(response, dict):
@@ -7770,13 +7973,13 @@ def _passkey_client_data(response: dict, expected_type: str) -> dict:
     try:
         client_data = json.loads(_unb64url(response.get("clientDataJSON")))
     except ValueError as e:
-        raise _PasskeyError("malformed") from e
+        raise _PasskeyError("content") from e
     if not isinstance(client_data, dict) or not all(
             isinstance(client_data.get(k), str) for k in ("type", "challenge", "origin")):
-        raise _PasskeyError("malformed")
+        raise _PasskeyError("content")
     cross_origin = client_data.get("crossOrigin")
     if not (cross_origin is None or isinstance(cross_origin, int) or cross_origin in ("true", "false")):
-        raise _PasskeyError("malformed")
+        raise _PasskeyError("content")
     if client_data["type"] != expected_type:
         raise _PasskeyError("type")
     return client_data
@@ -7803,7 +8006,7 @@ def _check_passkey_authenticator_data(auth_data: bytes, rp_id: str, require_veri
     try:
         rp_id_hash, flags, sign_count = struct.unpack_from(">32sBI", auth_data)
     except struct.error as e:
-        raise _PasskeyError("malformed") from e
+        raise _PasskeyError("content") from e
     if rp_id_hash != hashlib.sha256(rp_id.encode()).digest():
         raise _PasskeyError("rp_id")
     if not flags & _PASSKEY_USER_PRESENT:
@@ -7830,6 +8033,22 @@ def _passkey_public_key(cose: dict) -> bytes:
     return key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
 
 
+def _passkey_signature_valid(public_key: bytes, signature: bytes, signed: bytes) -> bool:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, padding
+
+    key = serialization.load_der_public_key(public_key)
+    try:
+        if isinstance(key, ec.EllipticCurvePublicKey):
+            key.verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+        else:
+            key.verify(signature, signed, padding.PKCS1v15(), hashes.SHA256())
+    except InvalidSignature:
+        return False
+    return True
+
+
 _MAX_PASSKEYS = 20
 # MiniStack's own bound: AWS still took a challenge after 320 seconds, whatever the 60 second timeout it advertises.
 _PASSKEY_CHALLENGE_TTL = 3600
@@ -7849,6 +8068,7 @@ _PASSKEY_REGISTRATION_ERRORS = {
     "presence": ("WebAuthnCredentialNotSupportedException", "User presence is required"),
     "verification": ("WebAuthnCredentialNotSupportedException", "User verification is required"),
     "malformed": ("InvalidParameterException", "Credential data is not valid"),
+    "content": ("InvalidParameterException", "Credential data is not valid"),
 }
 
 
@@ -8039,7 +8259,8 @@ def _list_web_authn_credentials(data):
         except (_PasskeyError, TypeError, ValueError):
             return error_response_json("InvalidParameterException", "Invalid code/session provided", 400)
     page = passkeys[:limit]
-    out = {"Credentials": [{k: v for k, v in c.items() if not k.startswith("_")} for c in page]}
+    # AWS leaves out AuthenticatorTransports when there are none (measured).
+    out = {"Credentials": [{k: v for k, v in c.items() if not k.startswith("_") and v != []} for c in page]}
     if limit < len(passkeys):
         out["NextToken"] = _b64url(json.dumps([_passkey_user_handle(user), *_passkey_position(page[-1])]).encode())
     return json_response(out)

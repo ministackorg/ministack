@@ -2633,6 +2633,32 @@ def test_scheduler_cron_skips_before_scheduled_time(isolated_scheduler):
     isolated_scheduler.assert_not_called()
 
 
+@_pytest.mark.parametrize("schedule", [
+    "cron(75 * * * ? *)",
+    "cron(0 25 * * ? *)",
+    "cron(0 0 1 13 ? *)",
+    "cron(0 99999999999 * * ? *)",
+])
+def test_scheduler_out_of_range_cron_does_not_stop_later_rules(isolated_scheduler, schedule):
+    """A rule whose next run cannot be computed is skipped; the rules after it still run."""
+    from datetime import datetime as _dt
+    from datetime import timezone as _tz
+    # 23:59, so that no field matches before the one out of range is reached
+    last = _dt(2024, 12, 31, 23, 59, tzinfo=_tz.utc).timestamp()
+    bad_key = _seed_rule(schedule=schedule)
+    good_key = (_ACCOUNT, _REGION, "default|later-rule")
+    _eb._rules._data[good_key] = {
+        **_eb._rules._data[bad_key],
+        "Name": "later-rule",
+        "ScheduleExpression": "rate(1 minute)",
+        "Arn": "arn:aws:events:us-east-1:000000000000:rule/later-rule",
+    }
+    _eb._targets._data[good_key] = [{**_DUMMY_TARGET[0], "Id": "later"}]
+    _eb._rule_last_fired.update({bad_key: last, good_key: last})
+    _eb._tick_scheduled_rules()
+    assert [call.args[0]["Id"] for call in isolated_scheduler.call_args_list] == ["later"]
+
+
 def test_scheduler_cron_last_day_of_month():
     """cron(0 0 L * ? *): next fire after Jan 30 is Jan 31 (last day)."""
     from datetime import datetime as _dt
@@ -2698,6 +2724,62 @@ def test_scheduler_validate_rejects_dom_and_dow_both_non_question_mark():
     # Valid: at least one of DoM/DoW is '?'.
     assert _eb._validate_schedule_expression("cron(0 12 * * ? *)") is True
     assert _eb._validate_schedule_expression("cron(0 12 ? * MON *)") is True
+
+
+@_pytest.mark.parametrize("expression", [
+    "rate(1 minutes)", "rate(5 minute)", "rate(0 minutes)", "rate(5  minutes)", "rate(99999999999 days)",
+    "cron(60 * * * ? *)", "cron(0-90 * * * ? *)", "cron(0 24 * * ? *)", "cron(0 99999999999 * * ? *)",
+    "cron(0 0 0 * ? *)", "cron(0 0 32 * ? *)", "cron(0 0 1 0 ? *)", "cron(0 0 1 1,13 ? *)", "cron(0 0 ? * 0 *)",
+    "cron(0 0 ? * 8 *)", "cron(0 12 ? * ? *)", "cron(? 12 * * ? *)", "cron(0  12 * * ? *)", "cron( 0 12 * * ? * )",
+])
+def test_put_rule_refuses_invalid_schedules(eb, expression):
+    """Captured on AWS (us-east-1, 2026-12-31)."""
+    name = f"bad-schedule-{_uuid_mod.uuid4().hex[:8]}"
+    with _pytest.raises(ClientError) as exc:
+        eb.put_rule(Name=name, ScheduleExpression=expression)
+    error = exc.value.response["Error"]
+    assert (error["Code"], error["Message"]) == ("ValidationException", "Parameter ScheduleExpression is not valid.")
+    with _pytest.raises(ClientError):
+        eb.describe_rule(Name=name)
+
+
+@_pytest.mark.parametrize("expression", [
+    "rate(1 minute)", "rate(05 minutes)", "rate(400 days)", "cron(0/75 * * * ? *)", "cron(*/5 * * * ? *)",
+    "cron(0 0 1 NOV-FEB ? *)", "cron(0 0 30 2 ? *)", "cron(0 0 LW * ? *)", "cron(0 0 ? * 6#3 *)",
+    "cron(0 0 1 1 ? 1969)", "cron(0 0 1 1 ? 2200)",
+])
+def test_put_rule_accepts_the_schedules_aws_does(eb, expression):
+    """Captured on AWS (us-east-1, 2026-12-31)."""
+    name = f"good-schedule-{_uuid_mod.uuid4().hex[:8]}"
+    eb.put_rule(Name=name, ScheduleExpression=expression, State="DISABLED")
+    assert eb.describe_rule(Name=name)["ScheduleExpression"] == expression
+    eb.delete_rule(Name=name)
+
+
+@_pytest.mark.parametrize("params, message", [
+    ({"ScheduleExpression": ""}, "Parameter(s) EventPattern or ScheduleExpression must be specified."),
+    ({"ScheduleExpression": "x" * 257},
+     f"1 validation error detected: Value '{'x' * 257}' at 'scheduleExpression' failed to satisfy constraint: "
+     "Member must have length less than or equal to 256"),
+])
+def test_put_rule_refuses_an_empty_or_long_schedule(params, message):
+    """Captured on AWS (us-east-1, 2026-12-31). In-process, because boto3 refuses the long one itself."""
+    _eb._ensure_default_bus()
+    status, _, body = _eb._put_rule({"Name": "schedule-length", **params})
+    assert (status, json.loads(body)["message"]) == (400, message)
+
+
+def test_null_schedule_counts_as_none(isolated_scheduler):
+    """A null ScheduleExpression is accepted next to a pattern, and one saved before doesn't stop the ticker."""
+    _eb._ensure_default_bus()
+    rule = {"Name": "null-schedule", "EventPattern": '{"source": ["x"]}', "ScheduleExpression": None}
+    assert _eb._put_rule(rule)[0] == 200
+    assert _eb._rules["default|null-schedule"]["ScheduleExpression"] == ""
+    _eb._rules["default|null-schedule"]["ScheduleExpression"] = None
+    _seed_rule()
+    _eb._rule_last_fired[_STATE_KEY] = _eb._now_ts() - 120
+    _eb._tick_scheduled_rules()
+    isolated_scheduler.assert_called_once()
 
 
 def test_scheduler_no_error_without_targets(isolated_scheduler):
