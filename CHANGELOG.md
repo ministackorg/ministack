@@ -7,6 +7,8 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **Step Functions — JSONata `Succeed` output** — a `Succeed` state under `QueryLanguage: "JSONata"` ignored its `Output` field and passed input through unchanged. It now evaluates `Output` (with `$states.input`, `$states.context`, and workflow variables) in executions, `Parallel`/`Map` branches, and `TestState`, and fails with `States.QueryEvaluationError` on evaluation errors (us-east-1). Contributed by @Areson.
 ### Added
 - **Cognito — passkey sign-in** — `USER_AUTH` offers `WEB_AUTHN` to a user with a passkey for the pool's relying party and verifies the signed challenge, with AWS's errors, signature counter check and MFA rules (us-east-1, 2026-12-30). The hosted UI does not offer passkeys. Contributed by @davidarnarsson.
 - **Cognito — `amr` and `acr` claims** — access and ID tokens from a password, passkey or TOTP sign-in through the API now carry them, and refreshed tokens keep them (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
