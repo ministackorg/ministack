@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- **S3 — `ListObjectVersions` over more than one page** — with a `Delimiter`, the common prefixes came before the versions, so pages skipped versions and repeated prefixes. An object uploaded without versioning was listed again on the next page. Every entry is now listed once, in key order, as on AWS (us-west-2). Contributed by @yyoungjin.
+
 ## [1.6.6] — 2026-12-30
 
 ### Added
