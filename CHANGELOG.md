@@ -9,6 +9,15 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - **Step Functions — JSONata `Succeed` output** — a `Succeed` state under `QueryLanguage: "JSONata"` ignored its `Output` field and passed input through unchanged. It now evaluates `Output` (with `$states.input`, `$states.context`, and workflow variables) in executions, `Parallel`/`Map` branches, and `TestState`, and fails with `States.QueryEvaluationError` on evaluation errors (us-east-1). Contributed by @Areson.
+### Added
+- **Cognito — passkey sign-in** — `USER_AUTH` offers `WEB_AUTHN` to a user with a passkey for the pool's relying party and verifies the signed challenge, with AWS's errors, signature counter check and MFA rules (us-east-1, 2026-12-30). The hosted UI does not offer passkeys. Contributed by @davidarnarsson.
+- **Cognito — `amr` and `acr` claims** — access and ID tokens from a password, passkey or TOTP sign-in through the API now carry them, and refreshed tokens keep them (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+
+### Fixed
+- **Cognito — auth events of `USER_AUTH`** — with threat protection on, a sign-in is one event from its start: `InProgress`, then the result of the chosen factor, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+- **Cognito — `USER_AUTH` with MFA turned on** — a user who turned on optional MFA was still offered `EMAIL_OTP`, which skipped it. They are now offered only the password factors, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+- **Cognito — one-time `USER_AUTH` sessions** — two simultaneous answers could both sign in, and a password proof could be repeated. A session now works once, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
+- **Cognito — `ListWebAuthnCredentials` without transports** — a passkey registered with none now has no `AuthenticatorTransports`, as on AWS (us-east-1, 2026-12-30). Contributed by @davidarnarsson.
 
 ## [1.6.6] — 2026-12-30
 
