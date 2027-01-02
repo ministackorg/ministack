@@ -170,7 +170,19 @@ def get_state():
         "event_bus_policies": copy.deepcopy(_event_bus_policies),
         "connections": copy.deepcopy(_connections),
         "api_destinations": copy.deepcopy(_api_destinations),
+        "last_fired": _last_fired_state(),
     }
+
+
+def _last_fired_state():
+    """The last runs of the rate() rules, without which they would all run at once after a restart.
+    A cron() rule starts over, so it does not make up for missed runs."""
+    last_fired = AccountRegionScopedDict()
+    for state_key, fired_at in list(_rule_last_fired.items()):
+        rule = _rules._data.get(state_key)
+        if rule and rule.get("ScheduleExpression", "").startswith("rate("):
+            last_fired._data[state_key] = fired_at
+    return last_fired
 
 
 def load_persisted_state(data):
@@ -189,6 +201,8 @@ def _restore_state(data):
         _event_bus_policies.update(data.get("event_bus_policies", {}))
         _connections.update(data.get("connections", {}))
         _api_destinations.update(data.get("api_destinations", {}))
+        if "last_fired" in data:
+            _rule_last_fired.update(data["last_fired"]._data)
         pe = data.get("partner_event_sources")
         if pe is not None:
             _partner_event_sources.clear()
@@ -529,6 +543,20 @@ def _schedule_error(schedule, event_pattern):
     return None
 
 
+def _restart_schedule_if_changed(key, old, schedule):
+    """A new or changed schedule starts over: rate() runs at the next tick, cron() at its next time. A cron() rule
+    that was disabled does not make up for missed runs either. The same schedule sent again changes nothing.
+    Captured on AWS (us-east-1, 2026-12-31)."""
+    is_cron = (schedule or "").startswith("cron(")
+    if schedule == old.get("ScheduleExpression") and not (is_cron and old.get("State") != "ENABLED"):
+        return
+    state_key = (get_account_id(), get_region(), key)
+    if is_cron:
+        _rule_last_fired[state_key] = _now_ts()
+    else:
+        _rule_last_fired.pop(state_key, None)
+
+
 def _put_rule(data):
     name = data.get("Name")
     if not name:
@@ -556,6 +584,7 @@ def _put_rule(data):
     key = _rule_key(name, bus)
 
     existing = _rules.get(key, {})
+    _restart_schedule_if_changed(key, existing, schedule)
     _rules[key] = {
         "Name": name,
         "Arn": arn,
@@ -657,6 +686,7 @@ def _enable_rule(data):
     bus = data.get("EventBusName", "default")
     key = _rule_key(name, bus)
     if key in _rules:
+        _restart_schedule_if_changed(key, _rules[key], _rules[key].get("ScheduleExpression", ""))
         _rules[key]["State"] = "ENABLED"
     return json_response({})
 
@@ -4999,18 +5029,15 @@ def _tick_scheduled_rules():
         schedule = rule.get("ScheduleExpression") or ""
         state_key = (account_id, region, rule_key)
 
+        last_run = now
         interval = _parse_rate_seconds(schedule)
-        if interval is not None:
-            # rate() — fire every `interval` seconds.
-            if state_key not in _rule_last_fired:
-                # AWS doc: "the countdown begins when you create the rule" — anchor
-                # to CreationTime so a rule restored from persistence fires on the
-                # first tick if its interval has already elapsed.
-                _rule_last_fired[state_key] = rule.get("CreationTime", now)
-                if now - _rule_last_fired[state_key] < interval:
+        if interval:  # an older version could save rate(0 minutes)
+            # rate() — fire right away, then every `interval` seconds from the first run (AWS capture).
+            since = _rule_last_fired.get(state_key)
+            if since is not None:
+                if now - since < interval:
                     continue
-            if now - _rule_last_fired[state_key] < interval:
-                continue
+                last_run = now - (now - since) % interval
         else:
             fields = _parse_cron_fields(schedule)
             if fields is None:
@@ -5028,7 +5055,7 @@ def _tick_scheduled_rules():
             if next_fire is None or now_dt < next_fire:
                 continue
 
-        _rule_last_fired[state_key] = now
+        _rule_last_fired[state_key] = last_run
         targets = _targets._data.get((account_id, region, rule_key), [])
         if not targets:
             continue

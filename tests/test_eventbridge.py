@@ -2490,12 +2490,13 @@ def _seed_rule(schedule="rate(1 minute)", state="ENABLED", region=_REGION):
 
 
 
-def test_scheduler_first_sight_initializes_countdown(isolated_scheduler):
-    """First tick records the timestamp but must NOT dispatch."""
+def test_scheduler_first_sight_runs_rate_rule_once(isolated_scheduler):
+    """The first tick runs a rate() rule, the one after it does not."""
     _seed_rule()
     _eb._tick_scheduled_rules()
+    _eb._tick_scheduled_rules()
     assert _STATE_KEY in _eb._rule_last_fired
-    isolated_scheduler.assert_not_called()
+    isolated_scheduler.assert_called_once()
 
 
 def test_scheduler_fires_after_interval(isolated_scheduler):
@@ -2797,37 +2798,164 @@ def test_scheduler_reset_clears_last_fired(isolated_scheduler):
     assert _eb._rule_last_fired == {}
 
 
-def test_scheduler_first_sight_with_old_creation_time_fires_immediately(isolated_scheduler):
-    """AWS doc: 'the countdown begins when you create the rule'. A rule whose
-    CreationTime is already older than the interval must fire on the first
-    scheduler tick that observes it, not wait another full interval."""
-    _eb._rules._data[_STATE_KEY] = {
-        "Name": "old-rule",
-        "ScheduleExpression": "rate(1 minute)",
-        "State": "ENABLED",
-        "EventBusName": "default",
-        "Arn": "arn:aws:events:us-east-1:000000000000:rule/old-rule",
-        "CreationTime": _eb._now_ts() - 120,  # created 2 min ago, interval = 1 min
-    }
-    _eb._targets._data[_STATE_KEY] = list(_DUMMY_TARGET)
-    _eb._tick_scheduled_rules()
-    isolated_scheduler.assert_called_once()
+@_pytest.fixture()
+def rule_clock(isolated_scheduler, monkeypatch):
+    """Call the API and run the ticker at a given minute after midnight on 2026-12-31."""
+    from datetime import datetime as _dt
+    from datetime import timezone as _tz
+    midnight = _dt(2026, 12, 31, tzinfo=_tz.utc).timestamp()
+
+    class Clock:
+        now = midnight
+
+        def at(self, minute):
+            self.now = midnight + minute * 60
+            return self
+
+        def put(self, schedule, state="ENABLED"):
+            _eb._ensure_default_bus()
+            assert _eb._put_rule({"Name": "unit-test-rule", "ScheduleExpression": schedule, "State": state})[0] == 200
+            _eb._put_targets({"Rule": "unit-test-rule", "Targets": _DUMMY_TARGET})
+
+        def runs(self, first, last):
+            """The minutes from ``first`` to ``last`` in which the rule ran, with a tick every 10 seconds."""
+            ran = []
+            for tick in range(first * 6, last * 6 + 1):
+                isolated_scheduler.reset_mock()
+                self.at(tick / 6)
+                _eb._tick_scheduled_rules()
+                ran += [tick // 6] * isolated_scheduler.call_count
+            return ran
+
+    clock = Clock()
+    monkeypatch.setattr(_eb, "_now_ts", lambda: clock.now)
+    return clock
 
 
-def test_scheduler_first_sight_with_recent_creation_time_waits(isolated_scheduler):
-    """A rule created within the last interval must NOT fire on first sight —
-    AWS countdown begins at PutRule, so the first fire is one full interval later."""
-    _eb._rules._data[_STATE_KEY] = {
-        "Name": "fresh-rule",
-        "ScheduleExpression": "rate(1 minute)",
-        "State": "ENABLED",
-        "EventBusName": "default",
-        "Arn": "arn:aws:events:us-east-1:000000000000:rule/fresh-rule",
-        "CreationTime": _eb._now_ts() - 5,  # created 5s ago, interval = 60s
-    }
-    _eb._targets._data[_STATE_KEY] = list(_DUMMY_TARGET)
+_NEVER_IN_TEST = "cron(0 0 1 6 ? *)"
+_AT_3_AND_11 = "cron(3,11 * * * ? *)"
+
+
+def test_new_rate_rule_runs_right_away(rule_clock):
+    """AWS runs a new rate() rule at once and counts from there (us-east-1, 2026-12-31)."""
+    rule_clock.at(0).put("rate(5 minutes)")
+    assert rule_clock.runs(0, 14) == [0, 5, 10]
+
+
+def test_rate_rule_keeps_its_interval_when_ticks_are_late(rule_clock):
+    rule_clock.at(0).put("rate(5 minutes)")
+    assert rule_clock.runs(0, 1) == [0]
+    assert rule_clock.runs(7, 14) == [7, 10]
+
+
+def test_changed_rate_runs_right_away(rule_clock):
+    rule_clock.at(0).put("rate(1 hour)")
+    assert rule_clock.runs(0, 5) == [0]
+    rule_clock.at(6).put("rate(5 minutes)")
+    assert rule_clock.runs(6, 14) == [6, 11]
+
+
+def test_same_rate_sent_again_changes_nothing(rule_clock):
+    rule_clock.at(0).put("rate(5 minutes)")
+    assert rule_clock.runs(0, 2) == [0]
+    rule_clock.at(3).put("rate(5 minutes)")
+    assert rule_clock.runs(3, 14) == [5, 10]
+
+
+def test_recreated_rate_rule_runs_right_away(rule_clock):
+    rule_clock.at(0).put("rate(5 minutes)")
+    assert rule_clock.runs(0, 1) == [0]
+    _eb._remove_targets({"Rule": "unit-test-rule", "Ids": ["t1"]})
+    _eb._delete_rule({"Name": "unit-test-rule"})
+    rule_clock.at(2).put("rate(5 minutes)")
+    assert rule_clock.runs(2, 8) == [2, 7]
+
+
+def test_changed_cron_waits_for_its_next_time(rule_clock):
+    """A time of the new cron() that passed before the change is not made up for (AWS capture, as below)."""
+    rule_clock.at(0).put(_NEVER_IN_TEST)
+    assert rule_clock.runs(0, 5) == []
+    rule_clock.at(6).put(_AT_3_AND_11)
+    assert rule_clock.runs(6, 14) == [11]
+
+
+@_pytest.mark.parametrize("enable", ["PutRule", "EnableRule"])
+def test_enabled_cron_waits_for_its_next_time(rule_clock, enable):
+    rule_clock.at(0).put(_AT_3_AND_11)
+    assert rule_clock.runs(0, 1) == []
+    rule_clock.at(2).put(_AT_3_AND_11, "DISABLED")
+    assert rule_clock.runs(2, 5) == []
+    rule_clock.at(6)
+    if enable == "PutRule":
+        rule_clock.put(_AT_3_AND_11)
+    else:
+        _eb._enable_rule({"Name": "unit-test-rule"})
+    assert rule_clock.runs(6, 14) == [11]
+
+
+def test_recreated_cron_waits_for_its_next_time(rule_clock):
+    rule_clock.at(0).put(_NEVER_IN_TEST)
+    assert rule_clock.runs(0, 5) == []
+    _eb._remove_targets({"Rule": "unit-test-rule", "Ids": ["t1"]})
+    _eb._delete_rule({"Name": "unit-test-rule"})
+    rule_clock.at(6).put(_AT_3_AND_11)
+    assert rule_clock.runs(6, 14) == [11]
+
+
+@_pytest.mark.parametrize("resend", ["PutRule", "EnableRule"])
+def test_unchanged_cron_still_runs_a_time_that_is_due(rule_clock, resend):
+    """The same rule sent again between its time and the next tick does not lose that run."""
+    rule_clock.at(0).put(_AT_3_AND_11)
+    assert rule_clock.runs(0, 2) == []
+    rule_clock.at(3.1)
+    if resend == "PutRule":
+        rule_clock.put(_AT_3_AND_11)
+    else:
+        _eb._enable_rule({"Name": "unit-test-rule"})
+    rule_clock.at(3.2)
     _eb._tick_scheduled_rules()
-    isolated_scheduler.assert_not_called()
+    _eb._invoke_target.assert_called_once()
+
+
+def test_new_cron_runs_a_time_before_the_first_tick(rule_clock):
+    rule_clock.at(2.95).put(_AT_3_AND_11)
+    assert rule_clock.runs(3, 4) == [3]
+
+
+@_pytest.mark.parametrize("expression, expected", [("rate(5 minutes)", [2, 7]), (_AT_3_AND_11, [11])])
+def test_stack_rule_recreated_under_the_same_name_starts_over(rule_clock, expression, expected):
+    from ministack.services.cloudformation import provisioners as _prov
+    props = {"Name": "unit-test-rule", "ScheduleExpression": expression, "Targets": _DUMMY_TARGET}
+    rule_clock.at(0)
+    _prov._eb_rule_create("Rule", props, "stack")
+    rule_clock.runs(0, 1)
+    _prov._eb_rule_delete("unit-test-rule", props)
+    start = expected[0] if expression.startswith("rate(") else 6
+    rule_clock.at(start)
+    _prov._eb_rule_create("Rule", props, "stack")
+    assert rule_clock.runs(start, 12 if expected == [11] else 8) == expected
+
+
+@_pytest.mark.parametrize("expression, before, after", [
+    ("rate(5 minutes)", [0], [5, 10]),
+    (_AT_3_AND_11, [], [11]),  # no run for the time missed while MiniStack was stopped
+])
+def test_restart_keeps_the_schedule(rule_clock, expression, before, after):
+    from ministack.core import persistence as _persistence
+    rule_clock.at(0).put(expression)
+    assert rule_clock.runs(0, 2) == before
+    saved = json.dumps(_eb.get_state(), default=_persistence._json_default)
+    for store in (_eb._rules._data, _eb._targets._data, _eb._rule_last_fired):
+        store.clear()
+    _eb.load_persisted_state(json.loads(saved, object_hook=_persistence._json_object_hook))
+    assert rule_clock.runs(4, 13) == after
+
+
+def test_rule_with_a_null_schedule_is_accepted(isolated_scheduler):
+    _eb._ensure_default_bus()
+    rule = {"Name": "unit-test-rule", "EventPattern": '{"source": ["x"]}', "ScheduleExpression": None}
+    assert _eb._put_rule(rule)[0] == 200
+    assert _eb._enable_rule(rule)[0] == 200
 
 
 # -- EventBridge → FIFO SQS target requires MessageGroupId --------------

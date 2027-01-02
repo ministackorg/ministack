@@ -4178,6 +4178,7 @@ def _eb_rule_create(logical_id, props, stack_name):
     if schedule_error:
         raise ValueError(f"AWS::Events::Rule: {schedule_error}")
 
+    _eb._restart_schedule_if_changed(key, {}, props.get("ScheduleExpression", ""))
     _eb._rules[key] = {
         "Name": name,
         "Arn": arn,
