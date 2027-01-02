@@ -8,6 +8,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **EventBridge — invalid schedules** — `PutRule` accepted schedules AWS refuses, such as `cron(0 25 * * ? *)`, and that rule then stopped every scheduled rule after it. `PutRule` and `AWS::Events::Rule` now refuse them, and `PutRule` one without a schedule or pattern, with AWS's errors (us-east-1, 2026-12-31). Rules already saved are skipped. Contributed by @jankreimeier.
 - **Step Functions — JSONata `Succeed` output** — a `Succeed` state under `QueryLanguage: "JSONata"` ignored its `Output` field and passed input through unchanged. It now evaluates `Output` (with `$states.input`, `$states.context`, and workflow variables) in executions, `Parallel`/`Map` branches, and `TestState`, and fails with `States.QueryEvaluationError` on evaluation errors (us-east-1). Contributed by @Areson.
 ### Added
 - **Cognito — passkey sign-in** — `USER_AUTH` offers `WEB_AUTHN` to a user with a passkey for the pool's relying party and verifies the signed challenge, with AWS's errors, signature counter check and MFA rules (us-east-1, 2026-12-30). The hosted UI does not offer passkeys. Contributed by @davidarnarsson.

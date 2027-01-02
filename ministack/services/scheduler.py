@@ -290,9 +290,6 @@ def _tag_resource_arn(arn):
 _AT_EXPRESSION_RE = re.compile(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)")
 
 
-_CRON_LIMITS = ((0, 59), (0, 23), (1, 31), (1, 12), (1, 7), (1970, 2199))
-
-
 def _cron_fields(expression):
     """The parsed fields of a cron() expression, or None; AWS accepts one without the year (AWS capture)."""
     from ministack.services import eventbridge as _eb
@@ -303,10 +300,8 @@ def _cron_fields(expression):
     parts = match.group(1).split()
     if len(parts) == 5:
         parts.append("*")
-    # _parse_cron_fields doesn't check ranges. The number after / or # is not a value of the field.
-    for part, (low, high) in zip(parts, _CRON_LIMITS):
-        if any(not low <= int(value) <= high for value in re.findall(r"(?<![/#\d])\d{1,9}", part)):
-            return None
+    if not _eb._cron_in_range(parts):
+        return None
     return _eb._parse_cron_fields(f"cron({' '.join(parts)})")
 
 
