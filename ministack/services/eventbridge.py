@@ -170,7 +170,19 @@ def get_state():
         "event_bus_policies": copy.deepcopy(_event_bus_policies),
         "connections": copy.deepcopy(_connections),
         "api_destinations": copy.deepcopy(_api_destinations),
+        "last_fired": _last_fired_state(),
     }
+
+
+def _last_fired_state():
+    """The last runs of the rate() rules, without which they would all run at once after a restart.
+    A cron() rule starts over, so it does not make up for missed runs."""
+    last_fired = AccountRegionScopedDict()
+    for state_key, fired_at in list(_rule_last_fired.items()):
+        rule = _rules._data.get(state_key)
+        if rule and rule.get("ScheduleExpression", "").startswith("rate("):
+            last_fired._data[state_key] = fired_at
+    return last_fired
 
 
 def load_persisted_state(data):
@@ -189,6 +201,8 @@ def _restore_state(data):
         _event_bus_policies.update(data.get("event_bus_policies", {}))
         _connections.update(data.get("connections", {}))
         _api_destinations.update(data.get("api_destinations", {}))
+        if "last_fired" in data:
+            _rule_last_fired.update(data["last_fired"]._data)
         pe = data.get("partner_event_sources")
         if pe is not None:
             _partner_event_sources.clear()
@@ -492,7 +506,7 @@ def _rule_key(rule_name: str, bus_name: str) -> str:
     return f"{bus_name}|{rule_name}"
 
 
-_RATE_RE = re.compile(r"^rate\(\d+\s+(minute|minutes|hour|hours|day|days)\)$")
+_RATE_RE = re.compile(r"rate\((\d+) (?:minute|hour|day)(s?)\)")
 
 # Captured on AWS: PutRule accepts a 2048-character pattern and refuses 2049. It counts the characters of the
 # string as sent, whitespace included; 2048 characters of 2148 UTF-8 bytes pass.
@@ -500,15 +514,47 @@ _EVENT_PATTERN_MAX_SIZE = 2048
 
 
 def _validate_schedule_expression(expr: str) -> bool:
+    """Whether PutRule accepts it, as captured on AWS (us-east-1, 2026-12-31). Scheduler is less strict."""
     if not expr:
         return True
-    if _RATE_RE.match(expr):
-        return True
-    if expr.startswith("cron("):
-        # Reuses the structural parser so PutRule rejects bad cron syntax (DoM/DoW
-        # both non-'?', unknown tokens, malformed L/W/#) the same way real AWS does.
-        return _parse_cron_fields(expr) is not None
-    return False
+    rate = _RATE_RE.fullmatch(expr)
+    if rate:
+        # rate(1 minute) but rate(5 minutes). AWS refuses 99999999999 days; its exact limit was not captured.
+        value = int(rate.group(1))
+        return 0 < value < 2**31 and (value == 1) == (not rate.group(2))
+    cron = re.fullmatch(r"cron\((\S+(?: \S+){5})\)", expr)
+    if not cron:
+        return False
+    parts = cron.group(1).split(" ")
+    # AWS also accepts years outside 1970-2199.
+    return (parts.count("?") == 1 and _cron_in_range(parts, years=(0, 9999))
+            and _parse_cron_fields(expr) is not None)
+
+
+def _schedule_error(schedule, event_pattern):
+    """PutRule's message for a schedule it refuses, or None. Captured on AWS (us-east-1, 2026-12-31)."""
+    if not schedule and not event_pattern:
+        return "Parameter(s) EventPattern or ScheduleExpression must be specified."
+    if schedule and len(schedule) > 256:
+        return (f"1 validation error detected: Value '{schedule}' at 'scheduleExpression' failed to satisfy "
+                "constraint: Member must have length less than or equal to 256")
+    if not _validate_schedule_expression(schedule):
+        return "Parameter ScheduleExpression is not valid."
+    return None
+
+
+def _restart_schedule_if_changed(key, old, schedule):
+    """A new or changed schedule starts over: rate() runs at the next tick, cron() at its next time. A cron() rule
+    that was disabled does not make up for missed runs either. The same schedule sent again changes nothing.
+    Captured on AWS (us-east-1, 2026-12-31)."""
+    is_cron = (schedule or "").startswith("cron(")
+    if schedule == old.get("ScheduleExpression") and not (is_cron and old.get("State") != "ENABLED"):
+        return
+    state_key = (get_account_id(), get_region(), key)
+    if is_cron:
+        _rule_last_fired[state_key] = _now_ts()
+    else:
+        _rule_last_fired.pop(state_key, None)
 
 
 def _put_rule(data):
@@ -520,13 +566,10 @@ def _put_rule(data):
     if bus not in _event_buses:
         return error_response_json("ResourceNotFoundException", f"Event bus {bus} does not exist.", 400)
 
-    schedule = data.get("ScheduleExpression", "")
-    if schedule and not _validate_schedule_expression(schedule):
-        return error_response_json(
-            "ValidationException",
-            "Parameter ScheduleExpression is not valid.",
-            400,
-        )
+    schedule = data.get("ScheduleExpression") or ""
+    schedule_error = _schedule_error(schedule, data.get("EventPattern"))
+    if schedule_error:
+        return error_response_json("ValidationException", schedule_error, 400)
 
     event_pattern = data.get("EventPattern", "")
     pattern_error = _event_pattern_error(event_pattern)
@@ -541,6 +584,7 @@ def _put_rule(data):
     key = _rule_key(name, bus)
 
     existing = _rules.get(key, {})
+    _restart_schedule_if_changed(key, existing, schedule)
     _rules[key] = {
         "Name": name,
         "Arn": arn,
@@ -642,6 +686,7 @@ def _enable_rule(data):
     bus = data.get("EventBusName", "default")
     key = _rule_key(name, bus)
     if key in _rules:
+        _restart_schedule_if_changed(key, _rules[key], _rules[key].get("ScheduleExpression", ""))
         _rules[key]["State"] = "ENABLED"
     return json_response({})
 
@@ -4843,6 +4888,14 @@ def _parse_dow_field(field: str) -> dict | None:
     return {"days": frozenset(days), "last_of": last_of, "nth": nth}
 
 
+def _cron_in_range(parts, years=(1970, 2199)) -> bool:
+    """Whether every value of the cron fields is in its field's range, which _parse_cron_fields doesn't check."""
+    limits = ((0, 59), (0, 23), (1, 31), (1, 12), (1, 7), years)
+    # The number after / or # is not a value of the field.
+    return all(low <= int(value) <= high for part, (low, high) in zip(parts, limits)
+               for value in re.findall(r"(?<![/#\d])\d{1,9}", part))
+
+
 def _parse_cron_fields(expr: str):
     """Parse AWS cron(Min Hr DoM Mon DoW Year) into expanded field sets, or return None.
 
@@ -4973,21 +5026,18 @@ def _tick_scheduled_rules():
     for (account_id, region, rule_key), rule in list(_rules._data.items()):
         if rule.get("State") != "ENABLED":
             continue
-        schedule = rule.get("ScheduleExpression", "")
+        schedule = rule.get("ScheduleExpression") or ""
         state_key = (account_id, region, rule_key)
 
+        last_run = now
         interval = _parse_rate_seconds(schedule)
-        if interval is not None:
-            # rate() — fire every `interval` seconds.
-            if state_key not in _rule_last_fired:
-                # AWS doc: "the countdown begins when you create the rule" — anchor
-                # to CreationTime so a rule restored from persistence fires on the
-                # first tick if its interval has already elapsed.
-                _rule_last_fired[state_key] = rule.get("CreationTime", now)
-                if now - _rule_last_fired[state_key] < interval:
+        if interval:  # an older version could save rate(0 minutes)
+            # rate() — fire right away, then every `interval` seconds from the first run (AWS capture).
+            since = _rule_last_fired.get(state_key)
+            if since is not None:
+                if now - since < interval:
                     continue
-            if now - _rule_last_fired[state_key] < interval:
-                continue
+                last_run = now - (now - since) % interval
         else:
             fields = _parse_cron_fields(schedule)
             if fields is None:
@@ -4997,11 +5047,15 @@ def _tick_scheduled_rules():
                 _rule_last_fired[state_key] = now
                 continue
             last_dt = datetime.fromtimestamp(_rule_last_fired[state_key], tz=timezone.utc)
-            next_fire = _cron_next_fire(fields, last_dt)
+            try:
+                next_fire = _cron_next_fire(fields, last_dt)
+            except (ValueError, OverflowError) as e:  # a value out of range, such as hour 25
+                logger.warning("EventBridge scheduler: skipping rule %s with %s: %s", rule_key, schedule, e)
+                continue
             if next_fire is None or now_dt < next_fire:
                 continue
 
-        _rule_last_fired[state_key] = now
+        _rule_last_fired[state_key] = last_run
         targets = _targets._data.get((account_id, region, rule_key), [])
         if not targets:
             continue

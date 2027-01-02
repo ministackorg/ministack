@@ -4172,7 +4172,13 @@ def _eb_rule_create(logical_id, props, stack_name):
     for resp in (*map(_eb._validate_target_arn, targets), _eb._validate_event_bus_targets(bus, targets)):
         if resp:
             raise ValueError(f"AWS::Events::Rule PutTargets failed: {resp[2]!r}")
+    pattern = props.get("EventPattern", "")
+    pattern = json.dumps(pattern) if isinstance(pattern, dict) else pattern
+    schedule_error = _eb._schedule_error(props.get("ScheduleExpression", ""), pattern)
+    if schedule_error:
+        raise ValueError(f"AWS::Events::Rule: {schedule_error}")
 
+    _eb._restart_schedule_if_changed(key, {}, props.get("ScheduleExpression", ""))
     _eb._rules[key] = {
         "Name": name,
         "Arn": arn,
@@ -4180,7 +4186,7 @@ def _eb_rule_create(logical_id, props, stack_name):
         "State": props.get("State", "ENABLED"),
         "Description": props.get("Description", ""),
         "ScheduleExpression": props.get("ScheduleExpression", ""),
-        "EventPattern": json.dumps(props["EventPattern"]) if isinstance(props.get("EventPattern"), dict) else props.get("EventPattern", ""),
+        "EventPattern": pattern,
         "RoleArn": props.get("RoleArn", ""),
     }
 

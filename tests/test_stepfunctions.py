@@ -9394,6 +9394,239 @@ def test_sfn_jsonata_tomillis_still_parses_iso(sfn):
         sfn.delete_state_machine(stateMachineArn=sm)
 
 
+_JSONATA_SUCCEED = {
+    "Type": "Succeed",
+    "QueryLanguage": "JSONata",
+    "Output": {
+        "status": "ok",
+        "domain": "{% $states.input.domainName %}",
+        "upper": "{% $uppercase($states.input.domainName) %}",
+        "stateName": "{% $states.context.State.Name %}",
+    },
+}
+
+
+def test_sfn_jsonata_succeed_evaluates_output(sfn):
+    """A Succeed state in a JSONata state machine evaluates Output with
+    $states.input, $states.context, and workflow variables, and records the
+    transformed output in SucceedStateExited."""
+    defn = {
+        "QueryLanguage": "JSONata",
+        "StartAt": "Prepare",
+        "States": {
+            "Prepare": {
+                "Type": "Pass",
+                "Assign": {"env": "{% $states.input.env %}"},
+                "Output": {"domainName": "{% $states.input.domainName %}"},
+                "Next": "Done",
+            },
+            "Done": {
+                "Type": "Succeed",
+                "Output": {
+                    "status": "ok",
+                    "domain": "{% $states.input.domainName %}",
+                    "env": "{% $env %}",
+                    "stateName": "{% $states.context.State.Name %}",
+                },
+            },
+        },
+    }
+    arn = sfn.create_state_machine(
+        name=f"sfn-jsonata-succeed-{_uuid_mod.uuid4().hex}",
+        roleArn="arn:aws:iam::000000000000:role/R",
+        definition=json.dumps(defn),
+    )["stateMachineArn"]
+    try:
+        exec_arn = sfn.start_execution(
+            stateMachineArn=arn,
+            input=json.dumps({"domainName": "orders", "env": "prod", "extra": 123}),
+        )["executionArn"]
+        desc = _wait_sfn(sfn, exec_arn)
+        expected = {"status": "ok", "domain": "orders", "env": "prod", "stateName": "Done"}
+        assert desc["status"] == "SUCCEEDED"
+        assert json.loads(desc["output"]) == expected
+
+        history = sfn.get_execution_history(executionArn=exec_arn)["events"]
+        exited = [e for e in history if e["type"] == "SucceedStateExited"]
+        assert len(exited) == 1
+        assert json.loads(exited[0]["stateExitedEventDetails"]["output"]) == expected
+    finally:
+        sfn.delete_state_machine(stateMachineArn=arn)
+
+
+def test_sfn_jsonata_succeed_passthrough_null_and_error(sfn_sync):
+    """JSONata Succeed passes input through when Output is omitted, preserves
+    explicit null Output, and fails with States.QueryEvaluationError on runtime
+    evaluation errors."""
+    payload = json.dumps({"keep": "me", "n": 1})
+
+    with _machine(sfn_sync, "Done", {"Done": {"Type": "Succeed", "QueryLanguage": "JSONata"}}) as arn:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert resp["status"] == "SUCCEEDED"
+        assert json.loads(resp["output"]) == {"keep": "me", "n": 1}
+
+    with _machine(sfn_sync, "Done", {
+        "Done": {"Type": "Succeed", "QueryLanguage": "JSONata", "Output": None},
+    }) as arn:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert (resp["status"], resp["output"]) == ("SUCCEEDED", "null")
+
+    with _machine(sfn_sync, "Done", {
+        "Done": {"Type": "Succeed", "QueryLanguage": "JSONata", "Output": "{% null %}"},
+    }) as arn:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert (resp["status"], resp["output"]) == ("SUCCEEDED", "null")
+
+    with _machine(sfn_sync, "Done", {
+        "Done": {
+            "Type": "Succeed",
+            "QueryLanguage": "JSONata",
+            "Output": "{% $states.input.missing %}",
+        },
+    }) as arn:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert (resp["status"], resp["error"]) == ("FAILED", "States.QueryEvaluationError")
+
+
+def test_sfn_jsonata_succeed_in_parallel_and_map(sfn_sync):
+    """JSONata Succeed evaluates Output in Parallel branches and Map iterations."""
+    payload = json.dumps({"domainName": "orders", "extra": 1})
+    expected = {"status": "ok", "domain": "orders", "upper": "ORDERS", "stateName": "Done"}
+
+    branch = {"StartAt": "Done", "States": {"Done": _JSONATA_SUCCEED}}
+    with _machine(sfn_sync, "Fan", {
+        "Fan": {"Type": "Parallel", "Branches": [branch], "End": True},
+    }) as arn:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert resp["status"] == "SUCCEEDED"
+        assert json.loads(resp["output"]) == [expected]
+
+    map_defn = {
+        "QueryLanguage": "JSONata",
+        "StartAt": "Each",
+        "States": {
+            "Each": {
+                "Type": "Map",
+                "Items": "{% $states.input.items %}",
+                "ItemProcessor": {
+                    "ProcessorConfig": {"Mode": "INLINE"},
+                    "StartAt": "Done",
+                    "States": {
+                        "Done": {
+                            "Type": "Succeed",
+                            "Output": "{% {'upper': $uppercase($states.input)} %}",
+                        },
+                    },
+                },
+                "End": True,
+            },
+        },
+    }
+    arn = sfn_sync.create_state_machine(
+        name=f"sfn-jsonata-succeed-map-{_uuid_mod.uuid4().hex}",
+        roleArn="arn:aws:iam::000000000000:role/R",
+        type="EXPRESS",
+        definition=json.dumps(map_defn),
+    )["stateMachineArn"]
+    try:
+        resp = sfn_sync.start_sync_execution(
+            stateMachineArn=arn,
+            input=json.dumps({"items": ["a", "b"]}),
+        )
+        assert resp["status"] == "SUCCEEDED"
+        assert json.loads(resp["output"]) == [{"upper": "A"}, {"upper": "B"}]
+    finally:
+        sfn_sync.delete_state_machine(stateMachineArn=arn)
+
+
+def test_sfn_jsonata_succeed_test_state(sfn_sync):
+    """TestState evaluates JSONata Succeed Output for single-state and
+    full-definition inputs and reports States.QueryEvaluationError on errors."""
+    payload = json.dumps({"domainName": "orders", "extra": 1})
+
+    single_resp = sfn_sync.test_state(
+        definition=json.dumps(_JSONATA_SUCCEED),
+        input=payload,
+        roleArn="arn:aws:iam::000000000000:role/r",
+    )
+    assert single_resp["status"] == "SUCCEEDED"
+    assert json.loads(single_resp["output"]) == {
+        "status": "ok",
+        "domain": "orders",
+        "upper": "ORDERS",
+        "stateName": "TestState",
+    }
+
+    full_resp = sfn_sync.test_state(
+        definition=json.dumps({
+            "QueryLanguage": "JSONata",
+            "StartAt": "Done",
+            "States": {
+                "Done": {
+                    "Type": "Succeed",
+                    "Output": "{% {'id': $states.input.id, 'state': $states.context.State.Name} %}",
+                },
+            },
+        }),
+        stateName="Done",
+        input=json.dumps({"id": 7, "unused": True}),
+        roleArn="arn:aws:iam::000000000000:role/r",
+    )
+    assert full_resp["status"] == "SUCCEEDED"
+    assert json.loads(full_resp["output"]) == {"id": 7, "state": "Done"}
+
+    err_resp = sfn_sync.test_state(
+        definition=json.dumps({
+            "Type": "Succeed",
+            "QueryLanguage": "JSONata",
+            "Output": "{% $states.input.missing %}",
+        }),
+        input=json.dumps({"a": 1}),
+        roleArn="arn:aws:iam::000000000000:role/r",
+    )
+    assert (err_resp["status"], err_resp["error"]) == ("FAILED", "States.QueryEvaluationError")
+
+
+def test_sfn_jsonpath_succeed_input_and_output_path(sfn_sync):
+    """A JSONPath Succeed state still applies InputPath and OutputPath,
+    including when overriding top-level QueryLanguage: JSONata."""
+    defn = {
+        "QueryLanguage": "JSONata",
+        "StartAt": "Done",
+        "States": {
+            "Done": {
+                "Type": "Succeed",
+                "QueryLanguage": "JSONPath",
+                "InputPath": "$.nested",
+                "OutputPath": "$.value",
+            },
+        },
+    }
+    payload = json.dumps({"nested": {"value": {"ok": True}, "drop": 1}, "other": 2})
+
+    arn = sfn_sync.create_state_machine(
+        name=f"sfn-jsonpath-succeed-{_uuid_mod.uuid4().hex}",
+        roleArn="arn:aws:iam::000000000000:role/R",
+        type="EXPRESS",
+        definition=json.dumps(defn),
+    )["stateMachineArn"]
+    try:
+        resp = sfn_sync.start_sync_execution(stateMachineArn=arn, input=payload)
+        assert resp["status"] == "SUCCEEDED"
+        assert json.loads(resp["output"]) == {"ok": True}
+    finally:
+        sfn_sync.delete_state_machine(stateMachineArn=arn)
+
+    ts_resp = sfn_sync.test_state(
+        definition=json.dumps(defn),
+        stateName="Done",
+        input=payload,
+        roleArn="arn:aws:iam::000000000000:role/r",
+    )
+    assert ts_resp["status"] == "SUCCEEDED"
+    assert json.loads(ts_resp["output"]) == {"ok": True}
+
+
 _JSONATA_FAIL = {
     "Type": "Fail",
     "QueryLanguage": "JSONata",
