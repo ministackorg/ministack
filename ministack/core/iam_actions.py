@@ -62,6 +62,7 @@ SERVICE_TO_IAM_NAMESPACE: dict[str, str] = {
     "cognito-idp": "cognito-idp",
     "config": "config",
     "cur": "cur",
+    "dms": "dms",
     "dsql": "dsql",
     "dynamodb": "dynamodb",
     "dynamodbstreams": "dynamodb",

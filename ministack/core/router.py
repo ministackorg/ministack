@@ -363,6 +363,11 @@ SERVICE_PATTERNS = {
         "host_patterns": [r"codedeploy\."],
         "credential_scope": "codedeploy",
     },
+    "dms": {
+        "target_prefixes": ["AmazonDMSv20160101"],
+        "host_patterns": [r"dms\."],
+        "credential_scope": "dms",
+    },
     "transfer": {
         "target_prefixes": ["TransferService"],
         "host_patterns": [r"transfer\."],
@@ -893,6 +898,7 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "cloudfront": "cloudfront",
                 "codebuild": "codebuild",
                 "codedeploy": "codedeploy",
+                "dms": "dms",
                 "transfer": "transfer",
                 "iot": "iot",
                 "iotdata": "iot-data",

@@ -653,6 +653,43 @@ def test_backup_round_trip():
     _round_trip("backup", "backup", populate, observe)
 
 
+def test_dms_round_trip():
+    tags = [{"Key": "Name", "Value": "example"}]
+    calls = {"_subnet_groups": "_describe_replication_subnet_groups", "_instances": "_describe_replication_instances",
+             "_endpoints": "_describe_endpoints", "_tasks": "_describe_replication_tasks"}
+    before = {}
+
+    def answers(mod):
+        return {name: json.loads(getattr(mod, call)({})[2]) for name, call in calls.items()}
+
+    def populate(mod):
+        def create(kind, **params):
+            status, _, body = getattr(mod, f"_create_{kind}")({**params, "Tags": tags})
+            assert status == 200
+            return next(iter(json.loads(body).values()))
+
+        mod._subnet_groups["persisted"] = {
+            "ReplicationSubnetGroupIdentifier": "persisted", "VpcId": "vpc-1",
+            "Subnets": [{"SubnetAvailabilityZone": {"Name": "us-east-1a"}, "SubnetIdentifier": "subnet-1"}]}
+        instance = create("replication_instance", ReplicationInstanceIdentifier="persisted",
+                          ReplicationSubnetGroupIdentifier="persisted")
+        source, target = (
+            create("endpoint", EndpointIdentifier=kind, EndpointType=kind, EngineName="postgres", Password="secret",
+                   PostgreSQLSettings={"Password": "secret"}) for kind in ("source", "target"))
+        assert "secret" not in str(mod.get_state())
+        create("replication_task", ReplicationTaskIdentifier="persisted", SourceEndpointArn=source["EndpointArn"],
+               TargetEndpointArn=target["EndpointArn"], ReplicationInstanceArn=instance["ReplicationInstanceArn"])
+        before.update(answers(mod), arn=instance["ReplicationInstanceArn"])
+
+    def observe(mod):
+        after = answers(mod)
+        assert all(next(iter(answer.values())) for answer in after.values())
+        assert after == {name: before[name] for name in calls}
+        assert json.loads(mod._list_tags_for_resource({"ResourceArn": before["arn"]})[2])["TagList"] == tags
+
+    _round_trip("dms", "dms", populate, observe)
+
+
 def test_route53_private_zone_vpcs_round_trip():
     vpc = {"VPCRegion": "us-west-2", "VPCId": "vpc-0123456789abcdef0"}
     body = (
