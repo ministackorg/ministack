@@ -28238,6 +28238,27 @@ def test_cfn_events_rule_move_to_a_missing_bus_rolls_back(cfn, eb, sqs):
         sqs.delete_queue(QueueUrl=url)
 
 
+@pytest.mark.parametrize("schedule, message", [
+    ({"ScheduleExpression": "cron(0 25 * * ? *)"}, "Parameter ScheduleExpression is not valid."),
+    ({"ScheduleExpression": f"cron({','.join(map(str, range(60)))} {','.join(map(str, range(24)))} "
+                            f"{','.join(map(str, range(1, 32)))} * ? *)"},
+     "Member must have length less than or equal to 256"),
+    ({}, "Parameter(s) EventPattern or ScheduleExpression must be specified."),
+])
+def test_cfn_events_rule_with_an_invalid_schedule_fails(cfn, eb, schedule, message):
+    """The stack fails with PutRule's message and leaves no rule behind, as an update of the rule would."""
+    name = f"cfn-rule-schedule-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=name, TemplateBody=json.dumps({"Resources": {"Rule": {
+        "Type": "AWS::Events::Rule", "Properties": {"Name": name, **schedule}}}}))
+    try:
+        assert _wait_stack(cfn, name)["StackStatus"] == "ROLLBACK_COMPLETE"
+        assert message in _stack_event_reasons(cfn, name)
+        with pytest.raises(ClientError):
+            eb.describe_rule(Name=name)
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
 def test_cfn_events_rule_tags_apply_on_create_and_update(cfn, eb):
     """Tags update with no interruption per the resource reference: the
     template's tags are on the rule after create, a changed value and a new

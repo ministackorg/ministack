@@ -1693,8 +1693,7 @@ def _test_state(data):
                 result["nextState"] = next_state
 
         elif state_type == "Succeed":
-            output = _apply_input_path(state_def, input_data, ctx)
-            output = _apply_output_path(state_def, output, ctx)
+            output = _execute_succeed(state_def, input_data, ctx)
             result = {"status": "SUCCEEDED", "output": json.dumps(output)}
 
         elif state_type == "Fail":
@@ -2030,8 +2029,7 @@ def _run_execution(exec_arn):
                 _check_inline_map_fields(state_def, current_name, entered["id"])
 
             if state_type == "Succeed":
-                current_input = _apply_input_path(state_def, current_input, ctx)
-                current_input = _apply_output_path(state_def, current_input, ctx)
+                current_input = _execute_succeed(state_def, current_input, ctx)
                 _add_event(execution, "SucceedStateExited", {
                     "stateExitedEventDetails": {
                         "name": current_name,
@@ -2800,6 +2798,18 @@ def _sleep_until(iso_ts, execution=None):
 
 
 # ---------------------------------------------------------------------------
+# Succeed state
+# ---------------------------------------------------------------------------
+
+def _execute_succeed(state_def, raw_input, ctx=None):
+    """Compute a Succeed state's output for JSONata or JSONPath."""
+    if _state_query_language(state_def, ctx) == "JSONata":
+        return _apply_jsonata_output(state_def, raw_input, ctx, default=raw_input)
+    output = _apply_input_path(state_def, raw_input, ctx)
+    return _apply_output_path(state_def, output, ctx)
+
+
+# ---------------------------------------------------------------------------
 # Fail state
 # ---------------------------------------------------------------------------
 
@@ -3266,8 +3276,7 @@ def _run_sub_machine(states, start_at, input_data, execution, ctx):
             _check_inline_map_fields(state_def, current_name, entered["id"])
 
         if state_type == "Succeed":
-            current_input = _apply_input_path(state_def, current_input, ctx)
-            current_input = _apply_output_path(state_def, current_input, ctx)
+            current_input = _execute_succeed(state_def, current_input, ctx)
             _add_event(execution, "SucceedStateExited", {
                 "stateExitedEventDetails": {
                     "name": current_name,

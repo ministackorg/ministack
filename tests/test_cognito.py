@@ -28,7 +28,8 @@ from urllib.parse import urlparse
 import cbor2
 import pytest
 from botocore.exceptions import ClientError
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
 from ministack.core import persistence
 
@@ -2340,9 +2341,8 @@ def _idp_in_process(monkeypatch, auth):
 def _password_client_with_users(call, *usernames, **client_options):
     """A pool, a USER_PASSWORD_AUTH client and confirmed users; returns (pool id, client id, sign-in)."""
     pid = call("CreateUserPool", PoolName="AccessTokenPool")["UserPool"]["Id"]
-    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="app",
-               ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"],
-               **client_options)["UserPoolClient"]["ClientId"]
+    client_options.setdefault("ExplicitAuthFlows", ["ALLOW_USER_PASSWORD_AUTH", "ALLOW_REFRESH_TOKEN_AUTH"])
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="app", **client_options)["UserPoolClient"]["ClientId"]
     for name in usernames:
         call("AdminCreateUser", UserPoolId=pid, Username=name, MessageAction="SUPPRESS")
         call("AdminSetUserPassword", UserPoolId=pid, Username=name, Password="Passw0rd!", Permanent=True)
@@ -14072,19 +14072,26 @@ def test_refresh_token_rotation_only_the_newest_token_refreshes(cognito_idp):
         cognito_idp.delete_user_pool(UserPoolId=pid)
 
 
-def test_refresh_token_rotation_grace_period_runs_from_the_first_refresh(cognito_idp):
-    pid, cid = _rotation_pool(cognito_idp, grace=2)
-    try:
-        first = _signed_in_refresh_token(cognito_idp, cid)
-        _refreshed(cognito_idp, cid, first)
-        started = time.time()
-        time.sleep(1.2)
-        retried = _refreshed(cognito_idp, cid, first)["RefreshToken"]
-        time.sleep(max(0, started + 2.2 - time.time()))
-        assert _refresh_error(cognito_idp, cid, first)[0] == "RefreshTokenReuseException"
-        assert _refreshed(cognito_idp, cid, retried)["RefreshToken"]
-    finally:
-        cognito_idp.delete_user_pool(UserPoolId=pid)
+def test_refresh_token_rotation_grace_period_runs_from_the_first_refresh(monkeypatch):
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    monkeypatch.setattr(mod, "_refresh_token_families", {})
+    _, cid, sign_in = _password_client_with_users(
+        call, "rotator", ExplicitAuthFlows=["ALLOW_USER_PASSWORD_AUTH"],
+        RefreshTokenRotation={"Feature": "ENABLED", "RetryGracePeriodSeconds": 2},
+    )
+
+    def refresh(token):
+        return call("GetTokensFromRefreshToken", ClientId=cid, RefreshToken=token)
+
+    first = sign_in("rotator")["RefreshToken"]
+    now = mod._now_epoch()
+    monkeypatch.setattr(mod, "_now_epoch", lambda: now)
+    assert refresh(first)["AuthenticationResult"]["RefreshToken"]
+    now += 1.25
+    retried = refresh(first)["AuthenticationResult"]["RefreshToken"]
+    now += 1  # Outside the original grace period, but still within two seconds of the retry.
+    assert refresh(first) == ("RefreshTokenReuseException", "Refresh token reuse detected")
+    assert refresh(retried)["AuthenticationResult"]["RefreshToken"]
 
 
 def test_refresh_token_rotation_grace_period(cognito_idp):
@@ -17083,6 +17090,20 @@ class _Authenticator:
             "transports": list(transports),
         }, attachment)
 
+    def get(self, options, flags=_USER_PRESENT | _USER_VERIFIED, count=None, tamper=False, **client_data):
+        """The assertion as the JSON string RespondToAuthChallenge takes."""
+        if count is None:
+            self.count = count = self.count + 1
+        data = self._client_data(options, "webauthn.get", client_data)
+        auth_data = self._auth_data(flags, count)
+        signed = auth_data + hashlib.sha256(data).digest() + (b"!" if tamper else b"")
+        signature = (self.key.sign(signed, ec.ECDSA(hashes.SHA256())) if self.algorithm == -7
+                     else self.key.sign(signed, padding.PKCS1v15(), hashes.SHA256()))
+        response = {"clientDataJSON": _b64url(data), "authenticatorData": _b64url(auth_data), "signature": _b64url(signature)}
+        if self.user_handle:
+            response["userHandle"] = self.user_handle
+        return json.dumps(self._credential(response, "platform"))
+
 
 _INVALID_PARAMETER = "InvalidParameterException"
 _TOTP_ON = {"Enabled": True}
@@ -17509,7 +17530,7 @@ def test_registration_accepts_loose_credentials(passkeys):
     assert listed(rawId="AAAA", id=5)["CredentialId"] == "AAAA"
     assert listed(attachment="foo")["AuthenticatorAttachment"] == "foo"
     assert listed(attachment="")["FriendlyCredentialName"] == "Passkey"
-    assert listed(transports=())["AuthenticatorTransports"] == []
+    assert listed(transports=())["AuthenticatorTransports"] is None
     assert listed(transports=("usb", "usb"))["AuthenticatorTransports"] == ["usb"]
     for cross_origin in (None, "false"):
         credential = _Authenticator().create(p.options(), crossOrigin=cross_origin)
@@ -17696,3 +17717,507 @@ def test_passkey_calls_need_a_valid_access_token(cognito_idp):
             assert _error(call, AccessToken="abc", **kwargs) == ("NotAuthorizedException", "Invalid Access Token")
     finally:
         cognito_idp.delete_user_pool(UserPoolId=p.id)
+
+
+# -- Sign-in
+
+def _passkey_challenge(p, username="alice", client=None):
+    """A WEB_AUTHN challenge as (session, options for the authenticator)."""
+    started = p.initiate(username, client=client, PREFERRED_CHALLENGE="WEB_AUTHN")
+    assert started["ChallengeName"] == "WEB_AUTHN"
+    return started["Session"], json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+
+
+def _passkey_sign_in(p, authenticator, **overrides):
+    session, options = _passkey_challenge(p)
+    return p.respond(session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options, **overrides))[
+        "AuthenticationResult"]
+
+
+def _amr_acr(result):
+    claims = [_decode_jwt_claims(result[k]) for k in ("AccessToken", "IdToken")]
+    assert claims[0]["amr"] == claims[1]["amr"] and claims[0]["acr"] == claims[1]["acr"]
+    return claims[0]["amr"], claims[0]["acr"]
+
+
+def test_passkey_is_offered_once_registered(passkeys):
+    p = passkeys()
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+    assert p.initiate(PREFERRED_CHALLENGE="WEB_AUTHN")["ChallengeName"] == "SELECT_CHALLENGE"
+    assert _error(p.respond, session=p.initiate()["Session"], ANSWER="WEB_AUTHN") == (
+        _INVALID_PARAMETER, "The selected challenge is not available.")
+    p.register()
+    offered = ["PASSWORD_SRP", "PASSWORD", "WEB_AUTHN"]
+    assert p.initiate()["AvailableChallenges"] == offered
+    assert p.initiate(PREFERRED_CHALLENGE="WEB_AUTHN")["AvailableChallenges"] == offered
+    p.configure(RelyingPartyId="example.com")
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+    p.configure()
+    p.idp.update_user_pool(UserPoolId=p.id, Policies=_first_factor_policies("PASSWORD"))
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+
+
+@pytest.mark.parametrize("algorithm", [-7, -257])
+def test_passkey_sign_in_after_choosing_it(passkeys, algorithm):
+    p = passkeys()
+    authenticator = p.register(_Authenticator(algorithm=algorithm))
+    started = p.respond(p.initiate()["Session"], ANSWER="WEB_AUTHN")
+    assert started["ChallengeName"] == "WEB_AUTHN"
+    assert "AvailableChallenges" not in started
+    options = json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+    assert {k: v for k, v in options.items() if k != "challenge"} == {
+        "timeout": 180000, "rpId": "localhost", "userVerification": "preferred",
+        "allowCredentials": [{"type": "public-key", "id": authenticator.id, "transports": ["internal"]}]}
+    credential = authenticator.get(options)
+    result = p.respond(started["Session"], challenge="WEB_AUTHN", CREDENTIAL=credential)["AuthenticationResult"]
+    assert p.idp.get_user(AccessToken=result["AccessToken"])["Username"] == "alice"
+    assert _error(p.respond, session=started["Session"], challenge="WEB_AUTHN", CREDENTIAL=credential) == (
+        "NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+
+
+def test_passkey_sign_in_through_the_admin_calls(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    started = p.idp.admin_initiate_auth(UserPoolId=p.id, **p.start(PREFERRED_CHALLENGE="WEB_AUTHN"))
+    options = json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+    done = p.idp.admin_respond_to_auth_challenge(UserPoolId=p.id, **p.answer(
+        started["Session"], challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options)))
+    assert "AccessToken" in done["AuthenticationResult"]
+
+
+@pytest.mark.parametrize("overrides,code,message", [
+    ({"tamper": True}, "NotAuthorizedException", "Invalid credential"),
+    ({"origin": "https://evil.com"}, "NotAuthorizedException", "Origin is not allowed"),
+    ({"crossOrigin": True}, "NotAuthorizedException", "Cross origin is not supported"),
+    ({"challenge": "eHh4eHh4eHh4eHh4eHh4eA"}, _INVALID_PARAMETER, "Challenge does not match"),
+    ({"type": "webauthn.create"}, _INVALID_PARAMETER, "Client data type should be 'get' on authentication"),
+    ({"flags": 0}, "NotAuthorizedException", "User should be present"),
+])
+def test_refused_passkey_leaves_the_session_open(passkeys, overrides, code, message):
+    p = passkeys()
+    authenticator = p.register()
+    session, options = _passkey_challenge(p)
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options, **overrides)) == (
+        code, message)
+    assert "AuthenticationResult" in p.respond(session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options))
+
+
+def test_passkey_response_errors(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    authenticator, stranger = p.register(), _Authenticator()
+    session, options = _passkey_challenge(p)
+    good = authenticator.get(options)
+    stranger.user_handle = authenticator.user_handle
+    unknown = ("NotAuthorizedException", "Credential does not exist")
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=stranger.get(options)) == unknown
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN") == (_INVALID_PARAMETER, "Missing required parameter CREDENTIAL")
+    assert _error(p.respond, session=session, username="bob", challenge="WEB_AUTHN", CREDENTIAL=good) == (
+        "CodeMismatchException", "Invalid code or auth state for the user.")
+    assert _error(p.respond, session=p.initiate()["Session"], challenge="WEB_AUTHN", CREDENTIAL=good) == (
+        "NotAuthorizedException", "Invalid session for the user")
+    authenticator.rp_id = "evil.com"
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options)) == (
+        "NotAuthorizedException", "RpId is not valid")
+    # The password still works on a session that started with the passkey.
+    assert "AuthenticationResult" in p.respond(session, ANSWER="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)
+
+
+@pytest.mark.parametrize("changes,response_changes,error", [
+    ({"id": "drop"}, {}, None),
+    ({"id": 5}, {}, None),
+    ({"id": "AAAA"}, {}, None),
+    ({}, {"userHandle": "drop"}, None),
+    ({}, {"userHandle": None}, None),
+    ({"rawId": "AAAA"}, {}, "Credential does not exist"),
+    ({}, {"userHandle": "c29tZW9uZQ"}, "Credential does not exist"),
+    ({}, {"userHandle": ""}, "Credential does not exist"),
+    ({"rawId": "drop"}, {}, "Credential data is not valid."),
+    ({"rawId": 5}, {}, "Credential data is not valid."),
+    ({"response": "drop"}, {}, "Credential data is not valid."),
+    ({}, {"userHandle": 5}, "Credential data is not valid."),
+    ({}, {"signature": "drop"}, "Credential data is not valid."),
+    ({}, {"signature": "!!"}, "Credential data is not valid."),
+    ({}, {"signature": "AAAA"}, "Invalid credential"),
+    ({}, {"authenticatorData": "drop"}, "Credential data is not valid."),
+    ({}, {"authenticatorData": "AAAA"}, "Credential data is not valid"),
+    ({}, {"clientDataJSON": "drop"}, "Credential data is not valid."),
+    ({}, {"clientDataJSON": _b64url(b"[]")}, "Credential data is not valid"),
+    ({}, {"clientDataJSON": _b64url(b'{"type": [], "challenge": "", "origin": ""}')}, "Credential data is not valid"),
+])
+def test_passkey_answer_with_a_part_changed(passkeys, changes, response_changes, error):
+    p = passkeys()
+    authenticator = p.register()
+    session, options = _passkey_challenge(p)
+    credential = json.loads(authenticator.get(options))
+    for target, changed in ((credential["response"], response_changes), (credential, changes)):
+        target.update(changed)
+        for key in [k for k, v in target.items() if v == "drop"]:
+            del target[key]
+    answer = {"session": session, "challenge": "WEB_AUTHN", "CREDENTIAL": json.dumps(credential)}
+    if error:
+        assert _error(p.respond, **answer)[1] == error
+    else:
+        assert "AuthenticationResult" in p.respond(**answer)
+
+
+def test_passkey_is_found_by_its_raw_id(passkeys):
+    p = passkeys()
+    authenticator, other = p.register(), p.register()
+    for text in ("nope", "[]", "{}"):
+        assert _error(p.respond, session=_passkey_challenge(p)[0], challenge="WEB_AUTHN", CREDENTIAL=text) == (
+            _INVALID_PARAMETER, "Credential data is not valid.")
+    session, options = _passkey_challenge(p)
+    credential = json.loads(authenticator.get(options))
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN",
+                  CREDENTIAL=json.dumps({**credential, "rawId": other.id})) == ("NotAuthorizedException", "Invalid credential")
+    assert "AuthenticationResult" in p.respond(session, challenge="WEB_AUTHN",
+                                               CREDENTIAL=json.dumps({**credential, "id": other.id}))
+
+
+def test_passkey_user_verification(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    _passkey_sign_in(p, authenticator, flags=_USER_PRESENT)
+    p.configure(UserVerification="required")
+    assert _passkey_challenge(p)[1]["userVerification"] == "required"
+    assert _error(_passkey_sign_in, p=p, authenticator=authenticator, flags=_USER_PRESENT) == (
+        "NotAuthorizedException", "User should be verified")
+
+
+def test_passkey_signature_counter(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    refused = ("NotAuthorizedException", "Invalid credential")
+    for count, accepted in [(0, True), (0, True), (50, True), (50, False), (51, True), (49, False), (0, False)]:
+        if accepted:
+            _passkey_sign_in(p, authenticator, count=count)
+        else:
+            assert _error(_passkey_sign_in, p=p, authenticator=authenticator, count=count) == refused
+
+
+def test_deleted_passkey_and_disabled_user_cannot_sign_in(passkeys):
+    p = passkeys()
+    deleted, kept = p.register(), p.register()
+    session, options = _passkey_challenge(p)
+    p.idp.delete_web_authn_credential(AccessToken=p.token, CredentialId=deleted.id)
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=deleted.get(options)) == (
+        "NotAuthorizedException", "Credential does not exist")
+    p.idp.admin_disable_user(UserPoolId=p.id, Username="alice")
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=kept.get(options)) == (
+        "NotAuthorizedException", "User is disabled.")
+
+
+def test_unknown_user_gets_a_stable_made_up_passkey(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED", AuthSessionValidity=5)
+    assert p.initiate("ghost", client=hiding)["AvailableChallenges"] == p.initiate(client=hiding)["AvailableChallenges"]
+    session, options = _passkey_challenge(p, "ghost", hiding)
+    assert options["timeout"] == 300000
+    assert len(options["allowCredentials"]) == 1
+    assert _passkey_challenge(p, "ghost", hiding)[1]["allowCredentials"] == options["allowCredentials"]
+    assert _error(p.respond, session=session, username="ghost", client=hiding, challenge="WEB_AUTHN",
+                  CREDENTIAL=authenticator.get(options)) == ("NotAuthorizedException", "Failed to authenticate Passkey.")
+
+
+def test_hiding_client_and_a_user_gone_or_disabled_during_the_passkey(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    answers = {}
+    for name, token in (("alice", p.token), ("bob", p.sign_in("bob"))):
+        authenticator = p.register(token=token)
+        session, options = _passkey_challenge(p, name, hiding)
+        answers[name] = {"session": session, "username": name, "client": hiding, "challenge": "WEB_AUTHN",
+                         "CREDENTIAL": authenticator.get(options)}
+    p.idp.admin_delete_user(UserPoolId=p.id, Username="alice")
+    p.idp.admin_disable_user(UserPoolId=p.id, Username="bob")
+    disabled = ("NotAuthorizedException", "Disabled user cannot authenticate with WebAuthn.")
+    assert _error(p.respond, **answers["alice"]) == ("NotAuthorizedException", "Failed to authenticate Passkey.")
+    assert _error(p.respond, **answers["bob"]) == disabled
+    # AWS offers a disabled user their own passkeys, and says so only after the answer.
+    session, options = _passkey_challenge(p, "bob", hiding)
+    assert json.loads(answers["bob"]["CREDENTIAL"])["id"] in [c["id"] for c in options["allowCredentials"]]
+    assert _error(p.respond, **{**answers["bob"], "session": session}) == disabled
+    chosen = p.respond(p.initiate("bob", client=hiding)["Session"], username="bob", client=hiding, ANSWER="WEB_AUTHN")
+    assert json.loads(chosen["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])["allowCredentials"] == options[
+        "allowCredentials"]
+    p.add_user("carol")
+    p.idp.admin_disable_user(UserPoolId=p.id, Username="carol")
+    assert p.initiate("carol", client=hiding, PREFERRED_CHALLENGE="WEB_AUTHN")["AvailableChallenges"] == [
+        "PASSWORD_SRP", "PASSWORD"]
+
+
+def test_passkey_answer_for_a_deleted_or_unknown_user(passkeys):
+    p = passkeys()
+    p.add_user("bob")
+    authenticator = p.register()
+    session, options = _passkey_challenge(p)
+    answer = {"session": session, "challenge": "WEB_AUTHN", "CREDENTIAL": authenticator.get(options)}
+    missing = ("UserNotFoundException", "User does not exist.")
+    assert _error(p.respond, username="nobody", **answer) == missing
+    p.idp.admin_delete_user(UserPoolId=p.id, Username="alice")
+    assert _error(p.respond, **answer) == missing
+
+
+def test_choosing_the_passkey_again_starts_a_new_challenge(passkeys):
+    """AWS ignores a CREDENTIAL that comes with SELECT_CHALLENGE."""
+    p = passkeys()
+    authenticator = p.register()
+    session, options = _passkey_challenge(p)
+    credential = authenticator.get(options)
+    again = p.respond(session, ANSWER="WEB_AUTHN", CREDENTIAL=credential)
+    assert again["ChallengeName"] == "WEB_AUTHN"
+    assert _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=credential)[1].endswith("only be used once.")
+
+
+def test_passkey_sign_ins_are_auth_events(passkeys):
+    p = passkeys(UserPoolTier="PLUS", UserPoolAddOns={"AdvancedSecurityMode": "AUDIT"})
+    authenticator = p.register()
+
+    def newest():
+        events = p.idp.admin_list_user_auth_events(UserPoolId=p.id, Username="alice")["AuthEvents"]
+        assert not any(k.startswith("_") for e in events for k in e)
+        return len(events), events[0]["EventResponse"], [
+            (c["ChallengeName"], c["ChallengeResponse"]) for c in events[0]["ChallengeResponses"]]
+
+    failure, success = ("WebAuthn", "Failure"), ("WebAuthn", "Success")
+    before = newest()[0]
+    session, options = _passkey_challenge(p)
+    assert newest() == (before + 1, "InProgress", [])
+    _error(p.respond, session=session, challenge="WEB_AUTHN")
+    assert newest() == (before + 1, "InProgress", [])
+    for credential in (authenticator.get(options, tamper=True), authenticator.get(options, challenge="eHh4"), "nope"):
+        _error(p.respond, session=session, challenge="WEB_AUTHN", CREDENTIAL=credential)
+    assert newest() == (before + 1, "Fail", [failure] * 3)
+    p.respond(session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options))
+    assert newest() == (before + 1, "Pass", [failure] * 3 + [success])
+
+    # A sign-in is one event from the start, whatever the user chooses.
+    session = p.initiate()["Session"]
+    assert newest() == (before + 2, "InProgress", [])
+    started = p.respond(session, ANSWER="WEB_AUTHN")
+    assert newest() == (before + 2, "InProgress", [])
+    options = json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+    p.respond(started["Session"], challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options))
+    assert newest() == (before + 2, "Pass", [success])
+    p.respond(_passkey_challenge(p)[0], ANSWER="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)
+    assert newest() == (before + 3, "Pass", [("Password", "Success")])
+    _error(p.respond, session=p.initiate()["Session"], ANSWER="PASSWORD", PASSWORD="Wrong1!x")
+    assert newest() == (before + 4, "Fail", [("Password", "Failure")])
+    a, big_a = _srp_a()
+    started = p.respond(p.initiate()["Session"], ANSWER="PASSWORD_SRP", SRP_A=format(big_a, "x"))
+    p.idp.respond_to_auth_challenge(**_srp_answer(p.id, p.client, started, a, big_a, _USER_AUTH_PASSWORD))
+    assert newest() == (before + 5, "Pass", [("Password", "Success")])
+
+
+def test_auth_event_of_a_finished_sign_in_stays(passkeys):
+    p = passkeys(UserPoolTier="PLUS", UserPoolAddOns={"AdvancedSecurityMode": "AUDIT"},
+                 Policies=_first_factor_policies("PASSWORD", "EMAIL_OTP"))
+    p.idp.admin_update_user_attributes(UserPoolId=p.id, Username="alice", UserAttributes=[
+        {"Name": "email", "Value": "alice@example.com"}, {"Name": "email_verified", "Value": "true"}])
+    failure, success = ("Password", "Failure"), ("Password", "Success")
+
+    def newest():
+        events = p.idp.admin_list_user_auth_events(UserPoolId=p.id, Username="alice")["AuthEvents"]
+        return len(events), events[0]["EventResponse"], [
+            (c["ChallengeName"], c["ChallengeResponse"]) for c in events[0]["ChallengeResponses"]]
+
+    before = newest()[0]
+    a, big_a = _srp_a()
+    started = p.initiate(PREFERRED_CHALLENGE="PASSWORD_SRP", SRP_A=format(big_a, "x"))
+
+    def prove(password):
+        return p.idp.respond_to_auth_challenge(
+            Session=started["Session"], **_srp_answer(p.id, p.client, started, a, big_a, password))
+
+    wrong = ("NotAuthorizedException", "Incorrect username or password.")
+    spent = ("NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+    assert _error(prove, password="Wrong1!x") == wrong
+    assert newest() == (before + 1, "Fail", [failure])
+    prove(_USER_AUTH_PASSWORD)
+    for password in ("Wrong1!x", _USER_AUTH_PASSWORD):
+        assert _error(prove, password=password) == spent
+        assert newest() == (before + 1, "Pass", [failure, success])
+
+    session = p.initiate(PREFERRED_CHALLENGE="EMAIL_OTP")["Session"]
+    for _ in range(2):
+        _error(p.respond, session=session, challenge="EMAIL_OTP", EMAIL_OTP_CODE="000000")
+    assert newest() == (before + 2, "Fail", [("OneTimeCode", "Failure")] * 2)
+    p.respond(session, challenge="EMAIL_OTP", EMAIL_OTP_CODE="123456")
+    assert newest() == (before + 2, "Pass", [("OneTimeCode", "Failure")] * 2 + [("OneTimeCode", "Success")])
+
+
+@pytest.mark.parametrize("answer", ["passkey", "choice"])
+def test_user_auth_session_is_spent_once_by_simultaneous_answers(monkeypatch, answer):
+    """The second of two answers arrives while the first is being checked."""
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    pid = call("CreateUserPool", PoolName="twice", Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))["UserPool"]["Id"]
+    call("SetUserPoolMfaConfig", UserPoolId=pid, WebAuthnConfiguration={"RelyingPartyId": "localhost"})
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="c", ExplicitAuthFlows=["ALLOW_USER_AUTH"])[
+        "UserPoolClient"]["ClientId"]
+    call("AdminCreateUser", UserPoolId=pid, Username="alice", MessageAction="SUPPRESS")
+    call("AdminSetUserPassword", UserPoolId=pid, Username="alice", Password=_USER_AUTH_PASSWORD, Permanent=True)
+
+    def start(**params):
+        return call("InitiateAuth", ClientId=cid, AuthFlow="USER_AUTH", AuthParameters={"USERNAME": "alice", **params})
+
+    token = start(PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)["AuthenticationResult"]["AccessToken"]
+    authenticator = _Authenticator()
+    call("CompleteWebAuthnRegistration", AccessToken=token, Credential=authenticator.create(
+        call("StartWebAuthnRegistration", AccessToken=token)["CredentialCreationOptions"]))
+    if answer == "passkey":
+        started = start(PREFERRED_CHALLENGE="WEB_AUTHN")
+        options = json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+        request = {"ChallengeName": "WEB_AUTHN", "ChallengeResponses": {
+            "USERNAME": "alice", "CREDENTIAL": authenticator.get(options, count=0)}}
+    else:
+        started = start()
+        request = {"ChallengeName": "SELECT_CHALLENGE", "ChallengeResponses": {
+            "USERNAME": "alice", "ANSWER": "PASSWORD", "PASSWORD": _USER_AUTH_PASSWORD}}
+    request.update(ClientId=cid, Session=started["Session"])
+    real = mod._open_user_auth_session
+    opened_twice = [real(mod._user_pools[pid], cid, request) for _ in range(2)]
+    assert all(err is None for _session, _user, err in opened_twice)
+    monkeypatch.setattr(mod, "_open_user_auth_session", lambda *args: opened_twice.pop())
+    assert "AuthenticationResult" in call("RespondToAuthChallenge", **request)
+    assert call("RespondToAuthChallenge", **request) == (
+        "NotAuthorizedException", "Invalid session for the user, session can only be used once.")
+
+
+def test_user_auth_with_mfa_turned_on_needs_the_password(passkeys):
+    p = passkeys(Policies=_first_factor_policies("PASSWORD", "EMAIL_OTP", "WEB_AUTHN"))
+    p.idp.admin_update_user_attributes(UserPoolId=p.id, Username="alice", UserAttributes=[
+        {"Name": "email", "Value": "alice@example.com"}, {"Name": "email_verified", "Value": "true"}])
+    authenticator = p.register()
+    _set_passkey_mfa(p, "OPTIONAL", "SINGLE_FACTOR")
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD", "EMAIL_OTP", "WEB_AUTHN"]
+    session, options = _passkey_challenge(p)
+    _enrol_passkey_totp(p)
+    # AWS still takes the passkey of a sign-in that started before.
+    assert "AuthenticationResult" in p.respond(session, challenge="WEB_AUTHN", CREDENTIAL=authenticator.get(options))
+    started = p.initiate(PREFERRED_CHALLENGE="EMAIL_OTP")
+    assert (started["ChallengeName"], started["AvailableChallenges"]) == ("SELECT_CHALLENGE", ["PASSWORD_SRP", "PASSWORD"])
+    for answer in ("EMAIL_OTP", "WEB_AUTHN"):
+        assert _error(p.respond, session=started["Session"], ANSWER=answer) == (
+            _INVALID_PARAMETER, "Password Challenge is Required to SignIn.")
+
+
+def test_user_auth_disabled_user_gets_no_email_code(user_auth_pool):
+    p = user_auth_pool(users=(), Policies=_first_factor_policies("PASSWORD", "EMAIL_OTP"))
+    address = f"off-{_uuid_mod.uuid4().hex[:8]}@example.com"
+    p.idp.admin_create_user(UserPoolId=p.id, Username="off", MessageAction="SUPPRESS", TemporaryPassword=_USER_AUTH_PASSWORD,
+                            UserAttributes=[{"Name": "email", "Value": address}, {"Name": "email_verified", "Value": "true"}])
+    p.idp.admin_set_user_password(UserPoolId=p.id, Username="off", Password=_USER_AUTH_PASSWORD, Permanent=True)
+    hiding = p.add_client(PreventUserExistenceErrors="ENABLED")
+    p.initiate("off", client=hiding, PREFERRED_CHALLENGE="EMAIL_OTP")
+    sent = len(_messages_to(address))
+    assert sent == 1
+    p.idp.admin_disable_user(UserPoolId=p.id, Username="off")
+    offered = ["PASSWORD_SRP", "PASSWORD", "EMAIL_OTP"]
+    preferred = p.initiate("off", client=hiding, PREFERRED_CHALLENGE="EMAIL_OTP")
+    assert (preferred["ChallengeName"], preferred["AvailableChallenges"]) == ("EMAIL_OTP", offered)
+    chosen = p.respond(p.initiate("off", client=hiding)["Session"], username="off", client=hiding, ANSWER="EMAIL_OTP")
+    for started in (preferred, chosen):
+        assert started["ChallengeParameters"]["CODE_DELIVERY_DESTINATION"] == "o***@e***"
+        assert _error(p.respond, session=started["Session"], username="off", client=hiding, challenge="EMAIL_OTP",
+                      EMAIL_OTP_CODE="000000") == ("CodeMismatchException", "Invalid code or auth state for the user.")
+    assert len(_messages_to(address)) == sent
+
+
+def _enrol_passkey_totp(p):
+    secret = p.idp.associate_software_token(AccessToken=p.token)["SecretCode"]
+    p.idp.verify_software_token(AccessToken=p.token, UserCode=_totp_code(secret))
+    p.idp.set_user_mfa_preference(AccessToken=p.token, SoftwareTokenMfaSettings={"Enabled": True, "PreferredMfa": True})
+    return secret
+
+
+def _set_passkey_mfa(p, mfa, factor_configuration):
+    p.idp.set_user_pool_mfa_config(
+        UserPoolId=p.id, MfaConfiguration=mfa, SoftwareTokenMfaConfiguration=_TOTP_ON,
+        WebAuthnConfiguration={"RelyingPartyId": "localhost", "FactorConfiguration": factor_configuration})
+
+
+@pytest.mark.parametrize("factor_configuration", ["SINGLE_FACTOR", _MULTI_FACTOR])
+def test_optional_mfa_a_user_turned_on_rules_out_passkeys(passkeys, factor_configuration):
+    p = passkeys()
+    p.register()
+    _set_passkey_mfa(p, "OPTIONAL", factor_configuration)
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD", "WEB_AUTHN"]
+    _enrol_passkey_totp(p)
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+
+
+def test_sms_mfa_a_user_turned_on_rules_out_passkeys(passkeys):
+    p = passkeys()
+    p.register()
+    _set_passkey_mfa(p, "OPTIONAL", "SINGLE_FACTOR")
+    p.idp.admin_set_user_mfa_preference(UserPoolId=p.id, Username="alice", SMSMfaSettings={"Enabled": True})
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD"]
+
+
+def test_required_mfa_takes_a_verified_passkey_alone(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    _set_passkey_mfa(p, "ON", _MULTI_FACTOR)
+    assert p.initiate()["AvailableChallenges"] == ["PASSWORD_SRP", "PASSWORD", "WEB_AUTHN"]
+    # Verification is required whatever UserVerification says.
+    assert _passkey_challenge(p)[1]["userVerification"] == "required"
+    assert _error(_passkey_sign_in, p=p, authenticator=authenticator, flags=_USER_PRESENT) == (
+        "NotAuthorizedException", "User should be verified")
+    assert "AccessToken" in _passkey_sign_in(p, authenticator)
+
+
+def test_tokens_say_how_the_user_signed_in(passkeys):
+    p = passkeys()
+    authenticator = p.register()
+    passkey = (["swk"], "urn:cognito:loa:3")
+    password = p.idp.initiate_auth(ClientId=p.client, AuthFlow="USER_PASSWORD_AUTH",
+                                   AuthParameters={"USERNAME": "alice", "PASSWORD": _USER_AUTH_PASSWORD})["AuthenticationResult"]
+    assert _amr_acr(password) == (["pwd"], "urn:cognito:loa:1")
+    p.add_user("temp", permanent=False)
+    changed = p.initiate("temp", PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)
+    done = p.respond(changed["Session"], username="temp", challenge="NEW_PASSWORD_REQUIRED", NEW_PASSWORD="Changed1!")
+    assert _amr_acr(done["AuthenticationResult"]) == (["pwd"], "urn:cognito:loa:1")
+    result = _passkey_sign_in(p, authenticator)
+    assert _amr_acr(result) == passkey
+    assert _amr_acr(p.idp.initiate_auth(
+        ClientId=p.client, AuthFlow="REFRESH_TOKEN_AUTH",
+        AuthParameters={"REFRESH_TOKEN": result["RefreshToken"]})["AuthenticationResult"]) == passkey
+    _set_passkey_mfa(p, "OPTIONAL", "SINGLE_FACTOR")
+    secret = _enrol_passkey_totp(p)
+    challenge = p.initiate(PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)
+    done = p.respond(challenge["Session"], challenge="SOFTWARE_TOKEN_MFA", SOFTWARE_TOKEN_MFA_CODE=_totp_code(secret))
+    assert _amr_acr(done["AuthenticationResult"]) == (["mfa", "otp", "pwd"], "urn:cognito:loa:4")
+
+
+@pytest.mark.usefixtures("_enable_persistence")
+def test_passkeys_survive_a_restart(monkeypatch):
+    mod, call = _idp_in_process(monkeypatch, auth=False)
+    pid = call("CreateUserPool", PoolName="restart", Policies=_first_factor_policies("PASSWORD", "WEB_AUTHN"))["UserPool"]["Id"]
+    call("SetUserPoolMfaConfig", UserPoolId=pid, WebAuthnConfiguration={"RelyingPartyId": "localhost"})
+    cid = call("CreateUserPoolClient", UserPoolId=pid, ClientName="c",
+               ExplicitAuthFlows=["ALLOW_USER_AUTH"])["UserPoolClient"]["ClientId"]
+    call("AdminCreateUser", UserPoolId=pid, Username="alice", MessageAction="SUPPRESS")
+    call("AdminSetUserPassword", UserPoolId=pid, Username="alice", Password=_USER_AUTH_PASSWORD, Permanent=True)
+
+    def start(**params):
+        return call("InitiateAuth", ClientId=cid, AuthFlow="USER_AUTH", AuthParameters={"USERNAME": "alice", **params})
+
+    token = start(PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)["AuthenticationResult"]["AccessToken"]
+    authenticator = _Authenticator()
+    call("CompleteWebAuthnRegistration", AccessToken=token, Credential=authenticator.create(
+        call("StartWebAuthnRegistration", AccessToken=token)["CredentialCreationOptions"]))
+    _cognito_round_trip(mod)
+    started = start(PREFERRED_CHALLENGE="WEB_AUTHN")
+    options = json.loads(started["ChallengeParameters"]["CREDENTIAL_REQUEST_OPTIONS"])
+    done = call("RespondToAuthChallenge", ClientId=cid, ChallengeName="WEB_AUTHN", Session=started["Session"],
+                ChallengeResponses={"USERNAME": "alice", "CREDENTIAL": authenticator.get(options)})
+    assert "AccessToken" in done["AuthenticationResult"]
+
+    # Without a password the passkey is the only factor, and starts without being chosen.
+    mod._user_pools[pid]["_users"]["alice"]["_password"] = ""
+    only = start()
+    assert (only["ChallengeName"], only["AvailableChallenges"]) == ("WEB_AUTHN", ["WEB_AUTHN"])
+    assert start(PREFERRED_CHALLENGE="PASSWORD", PASSWORD=_USER_AUTH_PASSWORD)["ChallengeName"] == "SELECT_CHALLENGE"
